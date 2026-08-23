@@ -36,6 +36,25 @@
                  [:enum {:name "shell-type"} "bash" "zsh" "fish"]]]
    :task (task! (alias/instructions parsed))}
 
+  backend-publish
+  {:doc "Publish the backend/ Kotlin artifacts to the local Maven repository, so tools.deps can resolve them."
+   :examples [["./bin/mage backend-publish" "Publish clojure-compat and the shaded bookmarks module jar to the local Maven repository"]
+              ["./bin/mage backend-publish -- --offline --no-daemon" "Forward everything after -- to Gradle verbatim"]
+              ["GRADLE_OPTS=-Dmaven.repo.local=/tmp/m2 ./bin/mage backend-publish"
+               "Publish into another local Maven repository: babashka eats -D arguments, so pass system properties in GRADLE_OPTS"]]
+   ;; `deps.edn` depends on metabase.backend/clojure-compat, so this has to run before any Clojure entry point
+   ;; builds a basis on a clean checkout: `clojure -M:run`, `bin/test-agent`, `./bin/mage` and `bun run generate-openapi`.
+   ;; Uses the committed wrapper (backend/gradlew), so no pre-installed Gradle is needed and nothing prompts; a failed
+   ;; publish exits non-zero. The published version hashes the backend/ sources, so when those change, commit the
+   ;; coordinate that `cd backend && ./gradlew -q printBackendVersion` prints into the deps.edn `:deps` entry.
+   :requires [[mage.util :as u]]
+   :arg-schema [:sequential [:string {:name "gradle-arg"
+                                      :description "Extra arguments forwarded verbatim to Gradle (pass them after --)"}]]
+   :task (task! (apply babashka.tasks/shell
+                       {:dir (str u/project-root-directory "/backend")}
+                       "./gradlew" "publishToMavenLocal"
+                       (:arguments parsed)))}
+
   cljfmt-staged
   {:doc "Runs cljfmt on staged files"
    :requires [[mage.format :as format]]
