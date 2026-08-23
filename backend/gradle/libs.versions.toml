@@ -1,0 +1,417 @@
+# =============================================================================
+# Gradle version catalog -- Metabase Kotlin/JVM backend pilot (`backend/`)
+# =============================================================================
+#
+# Single source of truth for every third-party version the Kotlin sub-tree uses.
+# `backend/settings.gradle.kts` picks this file up by convention and binds it as
+# the `libs` accessor; the four build scripts -- `backend/build.gradle.kts`,
+# `backend/clojure-compat/build.gradle.kts`,
+# `backend/bookmarks/build.gradle.kts` and
+# `backend/module-verification/build.gradle.kts` -- consume `libs.*` accessors
+# only. A version literal inlined in a build script is a defect: every version
+# below is stated here exactly once, and nowhere else.
+#
+# This build is purely ADDITIVE. Nothing here reads, affects or re-versions any
+# entry in `deps.edn`, and nothing here touches `src/`, `test/` or
+# `enterprise/`. The retained Clojure application keeps building under
+# tools.deps unchanged, from `:paths ["src" "resources"]`. The `clojure` entry
+# below MIRRORS `deps.edn` (org.clojure/clojure 1.12.3) so the two agree; it
+# does not set or change it.
+#
+# -----------------------------------------------------------------------------
+# Determinism is a hard requirement here, not a style preference
+# -----------------------------------------------------------------------------
+# `backend/build.gradle.kts` computes the publication version
+# `0.0.0-<git-describe>-<sha256-12>` at configuration time by hashing the module
+# sources, the build scripts, `gradle/wrapper/gradle-wrapper.properties` and
+# THIS FILE. `deps.edn` then names the resulting coordinate literally, and CI
+# recomputes the hash and fails the build if the two disagree. So:
+#   * no timestamps, no generator banners, no machine- or user-specific values;
+#   * stable declaration order -- [versions], then [libraries], then [plugins],
+#     alphabetical within each table;
+#   * a deliberate edit here MOVES the published coordinate and therefore
+#     requires the matching `deps.edn` rewrite in the same commit.
+# Two checkouts on two machines must produce byte-identical content.
+#
+# -----------------------------------------------------------------------------
+# Resolution: Maven Central only, and there is no escape hatch
+# -----------------------------------------------------------------------------
+# `backend/settings.gradle.kts` declares `mavenCentral()` and nothing else in
+# BOTH `pluginManagement` and `dependencyResolutionManagement`, with
+# `RepositoriesMode.FAIL_ON_PROJECT_REPOS`. No module can add a repository to
+# rescue a bad coordinate, so every library below and every plugin marker
+# (`<id>:<id>.gradle.plugin:<version>`) must resolve from Maven Central, which
+# Gradle's `mavenCentral()` reaches at https://repo.maven.apache.org/maven2/
+# (the same service historically published as repo1.maven.org). Verified from a
+# cold cache: every artifact this catalog resolves, including all four plugin
+# markers, is fetched from that host and no other.
+# Clojars is deliberately absent: the only
+# retained-Clojure artifact this build compiles against is org.clojure:clojure,
+# which is on Central, and the retained-Clojure TEST classpath is supplied by
+# `clojure -Spath` rather than resolved by Gradle.
+#
+# A version catalog cannot declare a repository, and this one does not try.
+#
+# -----------------------------------------------------------------------------
+# A catalog entry is NOT a constraint -- read this before trusting the pins
+# -----------------------------------------------------------------------------
+# Spring Boot 4.1.0 MANAGES Kotlin 2.3.21. A `[versions]` entry does not
+# override a BOM, and a project property does not override a BOM imported
+# through Gradle's native `platform(...)`. `kotlin = "2.3.20"` below therefore
+# does NOT by itself make 2.3.20 stick. The override lives in
+# `backend/build.gradle.kts`, which (a) does not import the Boot BOM as a
+# platform for the Kotlin coordinates and (b) declares `strictly("2.3.20")`
+# constraints on kotlin-stdlib, kotlin-reflect and the Kotlin test artifacts.
+# The compiler plugins are pinned here, in [plugins].
+#
+# The evidence for a pin is therefore RESOLUTION, not declaration:
+# `./gradlew :bookmarks:dependencies --configuration runtimeClasspath` shows
+# what the module was actually built against. The shaded module's own POM is
+# intentionally empty -- it must declare no dependencies, or Spring and Servlet
+# 6.1 would reappear on the parent classpath -- so that POM is not evidence of
+# anything. `clojure-compat` publishes an ordinary POM and is checked directly.
+#
+# -----------------------------------------------------------------------------
+# Gradle itself is deliberately not catalogued
+# -----------------------------------------------------------------------------
+# The build tool is pinned at 9.5.1 in `gradle/wrapper/gradle-wrapper.properties`
+# (`distributionUrl` plus `distributionSha256Sum`) and nowhere else. It is
+# consumed as a vendor DISTRIBUTION rather than as a Maven artifact -- no Gradle
+# distribution has ever been published to Maven Central -- so it has no
+# coordinate to declare. A key here would create two sources of truth for one
+# fact, and a second hash input for it.
+#
+# Toolchain: Temurin 25.0.3+9.0.LTS, per `mise.toml`. `jvmToolchain(25)` in
+# `backend/build.gradle.kts` selects by MAJOR version only; exactness comes from
+# the provisioned JDK, not from Gradle. `backend/gradle.properties` sets
+# `org.gradle.java.installations.auto-download=false`, so no toolchain-resolver
+# plugin and no JDK coordinate belongs in this file either.
+#
+# Nothing in this file is sensitive: it holds no credential of any kind, and
+# every URL it mentions is public and unauthenticated. Building and running the
+# pilot locally needs none.
+#
+# -----------------------------------------------------------------------------
+# Consumer contract -- which module takes which alias, in which configuration
+# -----------------------------------------------------------------------------
+# Aliases become accessors by turning dashes into dots: `spring-boot-webmvc` is
+# `libs.spring.boot.webmvc`, `kotlin-test-junit5` is `libs.kotlin.test.junit5`,
+# `exposed-java-time` is `libs.exposed.java.time`. An alias that is a strict
+# prefix of another (`spring-boot` alongside `spring-boot-webmvc`) is supported
+# and used deliberately below.
+#
+# One consequence of that prefix pair, verified against Gradle 9.5.1 so nobody
+# has to rediscover it: because `spring-boot` also has children, Gradle
+# generates `libs.spring.boot` as a group accessor that implements
+# `ProviderConvertible` rather than as a plain `Provider`. Inside a
+# `dependencies { }` block `implementation(libs.spring.boot)` works exactly as
+# written; anywhere a `Provider<MinimalExternalModuleDependency>` is required
+# -- a constraint helper, a version lookup -- write
+# `libs.spring.boot.asProvider()`. Every other alias here is a leaf and needs
+# neither form.
+#
+#   clojure-compat        libs.clojure                        compileOnly
+#                         libs.kotlin.stdlib                  api -- so it lands
+#                                                             in the published POM
+#                         libs.kotlin.test.junit5             test
+#
+#   bookmarks             libs.spring.boot
+#                         libs.spring.boot.autoconfigure
+#                         libs.spring.boot.webmvc
+#                         libs.spring.boot.jackson
+#                         libs.spring.boot.starter.validation
+#                         libs.jackson.module.kotlin
+#                         libs.exposed.core
+#                         libs.exposed.jdbc
+#                         libs.exposed.java.time
+#                         libs.jakarta.servlet.api            RUNTIME, not
+#                                                             compileOnly -- see
+#                                                             the entry's note
+#                         libs.kotlin.reflect
+#                         libs.kotlin.test.junit5             test
+#                         libs.spring.test                    test
+#                         alias(libs.plugins.shadow)
+#                         org.clojure:clojure is deliberately ABSENT here
+#
+#   module-verification   libs.kotlin.test.junit5             test
+#                         libs.spring.test                    test
+#                         and nothing else from Gradle. Its Clojure, Toucan 2
+#                         and Metabase classpath comes from `clojure -Spath`
+#                         with `-A:dev:test:ee:ee-dev`, plus clojure-compat and
+#                         the SHADED bookmarks jar. It must never resolve Spring
+#                         through Gradle: its whole purpose is to exercise the
+#                         packaged artifact in a child-first classloader, and a
+#                         parent-loaded Spring would make that test pass while
+#                         proving nothing.
+#
+#   backend (root)        alias(libs.plugins.kotlin.jvm)
+#                         alias(libs.plugins.kotlin.spring)
+#                         alias(libs.plugins.detekt)
+#                         plus the Kotlin coordinates its strictly("2.3.20")
+#                         constraints target.
+#
+# =============================================================================
+
+[versions]
+
+# Mirrors `deps.edn` (org.clojure/clojure 1.12.3) and `mise.toml`. Consumed by
+# clojure-compat only, and only at compile time.
+clojure = "1.12.3"
+
+# Static analysis for fast in-editor feedback on the one-seam rule. Newest
+# release; note it must ANALYSE with an older jvmTarget than the JDK 25
+# toolchain compiles for, which the root build script configures.
+detekt = "1.23.8"
+
+# Pinned by the port request. Replaces Toucan 2 + HoneySQL for bookmark-owned
+# SQL. DSL only -- see the omissions on exposed-dao.
+exposed = "1.3.0"
+
+# Jackson 3, under the `tools.jackson.*` groups. See the jackson-module-kotlin
+# entry for why annotations are NOT catalogued and stay at the host's 2.21.
+jacksonKotlin = "3.1.4"
+
+# The Servlet API Spring Framework 7 compiles against, carried INSIDE the shaded
+# module jar. The parent classpath keeps Jetty's Servlet 5.0; the two coexist by
+# classloader, never by convergence.
+jakartaServlet = "6.1.0"
+
+# Pinned by the port request. NOT self-enforcing -- Spring Boot 4.1.0 manages
+# 2.3.21, and only the `strictly("2.3.20")` constraints in
+# `backend/build.gradle.kts` beat a managed version. See the header.
+kotlin = "2.3.20"
+
+# Produces the single no-transitive-dependency module artifact that keeps the
+# module's dependency graph off the tools.deps classpath.
+shadow = "9.6.1"
+
+# Pinned by the port request. WebMVC and auto-configuration, container-free.
+springBoot = "4.1.0"
+
+# The Spring Framework version Spring Boot 4.1.0 manages. Named explicitly so
+# `spring-test` asserts one version rather than leaving it to be inferred.
+springFramework = "7.0.8"
+
+[libraries]
+
+# `compileOnly` in clojure-compat ONLY, and deliberately absent from the
+# bookmarks module's configurations. That absence is the first of the three seam
+# controls: with no Clojure on its compile classpath, a Clojure type cannot be
+# compiled into the module at all. On Maven Central, which is why Clojars is not
+# needed. Version mirrors `deps.edn`; it does not change it.
+clojure = { module = "org.clojure:clojure", version.ref = "clojure" }
+
+# The SQL DSL replacing HoneySQL for every statement the module issues: the
+# duplicate check, the insert and read-back, the delete, the ordering
+# replacement, and the five-branch UNION ALL list query.
+exposed-core = { module = "org.jetbrains.exposed:exposed-core", version.ref = "exposed" }
+
+# Required for the `created_at` mapping, which has to be dialect-aware: MySQL
+# stores a naive `timestamp(6)` while PostgreSQL and H2 store a zoned value. The
+# column is both projected and sorted -- see the ORDER BY at
+# `src/metabase/bookmarks/models/bookmark.clj:177` -- so it cannot be handled as
+# an opaque string, and the serialized form is asserted for parity.
+exposed-java-time = { module = "org.jetbrains.exposed:exposed-java-time", version.ref = "exposed" }
+
+# JDBC transport for the DSL. It carries no driver and opens no pool: every
+# connection comes from the host DataSource handed in at init.
+exposed-jdbc = { module = "org.jetbrains.exposed:exposed-jdbc", version.ref = "exposed" }
+
+# NOTE THE GROUP: `tools.jackson.module` is Jackson 3; `com.fasterxml.jackson.module`
+# is Jackson 2. Spring Boot 4 wires Jackson 3, so the 2.x coordinate would not
+# participate in that wiring. Required for Kotlin data-class serialization and
+# for constructor deserialization of the `PUT /ordering` body -- without it Boot
+# 4 cannot bind a Kotlin data class through its primary constructor.
+#
+# The adjacent fact that is easiest to get wrong: Jackson 3's databind depends
+# on ANNOTATIONS at the 2.x groupId (com.fasterxml.jackson.core:jackson-annotations),
+# and that type is SHARED with the retained host and delegated parent-first.
+# `deps.edn` pins jackson-core and jackson-databind at 2.21.5 but does NOT pin
+# annotations, and no 2.21.5 release of annotations exists -- the host resolves
+# 2.21 transitively, and 2.21 is the version the convergence check asserts.
+# Hence there is no annotations entry in this catalog.
+jackson-module-kotlin = { module = "tools.jackson.module:jackson-module-kotlin", version.ref = "jacksonKotlin" }
+
+# Declared RUNTIME in the bookmarks module, NOT `compileOnly`. This is the
+# single most consequential dependency-scope decision in the pilot: the
+# child-first classloader must physically CARRY Servlet 6.1 inside the shaded
+# jar, because Spring Framework 7 compiles against it, while the parent
+# classpath keeps Jetty's Servlet 5.0 (`deps.edn` pins jetty-ee9-servlet and the
+# EE9 websocket server at 12.1.11, and the EE9 artifact cannot be dropped
+# because the websocket server needs it). Two versions of the same
+# `jakarta.servlet.*` packages coexist BY LOADER, never by convergence -- a
+# `compileOnly` scope would compile fine and then fail at runtime inside the
+# child loader, which is the worst available outcome.
+jakarta-servlet-api = { module = "jakarta.servlet:jakarta.servlet-api", version.ref = "jakartaServlet" }
+
+# Constructor and parameter metadata Spring requires in order to bind and proxy
+# Kotlin types.
+kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref = "kotlin" }
+
+# A REAL runtime dependency of clojure-compat, declared `api` there so it
+# appears in the published POM. It is the only jar besides clojure-compat that
+# the tools.deps classpath gains. `kotlin.**` delegates parent-first, so a
+# single 2.3.20 runtime serves both loaders and shared Kotlin types stay one
+# type.
+kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
+
+# Test-only. The JUnit Platform is selected explicitly by `useJUnitPlatform()`
+# in `backend/build.gradle.kts` rather than inferred from what happens to be on
+# the classpath.
+kotlin-test-junit5 = { module = "org.jetbrains.kotlin:kotlin-test-junit5", version.ref = "kotlin" }
+
+# `SpringApplication` and the application context. The module runs a real Boot
+# application with `WebApplicationType.SERVLET` and binds NO port: a no-op
+# `ServletWebServerFactory` satisfies Boot's servlet lifecycle instead.
+spring-boot = { module = "org.springframework.boot:spring-boot", version.ref = "springBoot" }
+
+# The auto-configuration the container-free bootstrap relies on -- dispatcher
+# servlet, WebMVC, Jackson and validation. Hand-wiring a context instead would
+# leave `application.properties` unbound and the exception-resolver chain
+# dependent on manual registration.
+spring-boot-autoconfigure = { module = "org.springframework.boot:spring-boot-autoconfigure", version.ref = "springBoot" }
+
+# A reader will assume otherwise, so it is stated here: `spring-boot-webmvc`
+# does NOT bring Jackson -- verified against the spring-boot-webmvc 4.1.0 POM.
+# This must be declared explicitly or response serialization has no converter.
+spring-boot-jackson = { module = "org.springframework.boot:spring-boot-jackson", version.ref = "springBoot" }
+
+# `jakarta.validation` plus Hibernate Validator, both child-loaded. Replaces the
+# Malli request validation of the Clojure endpoints -- the five-member `Models`
+# enum and `ms/PositiveInt` become an enum plus constraint annotations.
+spring-boot-starter-validation = { module = "org.springframework.boot:spring-boot-starter-validation", version.ref = "springBoot" }
+
+# WebMVC WITHOUT the Tomcat starter, which is why `spring-boot-starter-web` is
+# not used -- see the omissions block.
+spring-boot-webmvc = { module = "org.springframework.boot:spring-boot-webmvc", version.ref = "springBoot" }
+
+# Test-only. 7.0.8 is the Spring Framework version Spring Boot 4.1.0 manages.
+spring-test = { module = "org.springframework:spring-test", version.ref = "springFramework" }
+
+[plugins]
+
+# Backed by io.gitlab.arturbosch.detekt:detekt-gradle-plugin:1.23.8.
+# `ForbiddenImport` gives fast in-editor feedback on the one-seam rule, and that
+# is all it is for. The GATE is the bytecode reference check in
+# `backend/build.gradle.kts`, which reads compiled class files and so catches an
+# import, a fully-qualified reference, a type used only as a local and a method
+# signature alike -- none of which a source-level import rule sees.
+detekt = { id = "io.gitlab.arturbosch.detekt", version.ref = "detekt" }
+
+# Backed by org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.20.
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+
+# Backed by org.jetbrains.kotlin:kotlin-allopen:2.3.20 -- this is the all-open
+# plugin. Kotlin classes are final by default, while `@Configuration` classes
+# and Spring components must be NON-FINAL for CGLIB proxying. Where proxying is
+# unnecessary the module uses `@Configuration(proxyBeanMethods = false)`.
+kotlin-spring = { id = "org.jetbrains.kotlin.plugin.spring", version.ref = "kotlin" }
+
+# Backed by com.gradleup.shadow:shadow-gradle-plugin:9.6.1. Not a packaging
+# convenience: it is the mechanism that keeps the module's dependency graph OFF
+# the tools.deps classpath, producing one artifact published with NO transitive
+# dependencies. Publishing Spring and Servlet 6.1 as ordinary transitive
+# dependencies instead would put Servlet 6.1 beside Jetty's 5.0 in the same
+# packages on the parent classpath, which is exactly the collision the
+# child-first loader exists to avoid.
+shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }
+
+# =============================================================================
+# Deliberate omissions -- do NOT "fix" this file by adding any of these
+# =============================================================================
+#
+# Every coordinate below looks obviously necessary and is not. Each one is
+# absent because of a decision the pilot depends on, so each is recorded with
+# its reason. Adding one silently undoes that decision.
+#
+# org.springframework.boot:spring-boot-starter-web
+#     Transitively pulls spring-boot-starter-tomcat. Nothing in this design
+#     binds a port, so the module depends on spring-boot-webmvc directly.
+#
+# spring-boot-starter-tomcat, or any Tomcat artifact
+#     Excluded in `backend/bookmarks/build.gradle.kts` so that no real
+#     `ServletWebServerFactory` can be auto-configured in place of the no-op
+#     one. A container that actually started would open a second listener
+#     beside the host's Jetty.
+#
+# Any Logback binding
+#     Excluded so the module's logs reach the host's Log4j 2 provider through
+#     the parent-first `org.slf4j.**` delegation. A shaded Logback binding
+#     would capture them instead, and the module's output would vanish from
+#     the application log.
+#
+# org.jetbrains.exposed:exposed-spring-boot-starter
+#     Its 1.3.0 POM declares spring-boot-starter-jdbc and
+#     spring-boot-autoconfigure at 3.5.8 -- the wrong Spring Boot generation
+#     against the pinned 4.1.0. Exposed is wired by hand instead: one
+#     `Database.connect` over the host DataSource.
+#
+# org.jetbrains.exposed:spring-transaction
+#     Its 1.3.0 POM declares spring-jdbc and spring-context at 6.2.18, against
+#     the managed Spring Framework 7.0.8. Work is scoped with Exposed's own
+#     `transaction { }` blocks, so there is no `PlatformTransactionManager`, no
+#     `@Transactional` proxying question, and no two-manager conflict.
+#
+# org.jetbrains.exposed:exposed-dao
+#     The DSL suffices, and a DAO layer would introduce an entity-identity
+#     concept the Clojure code does not have: the six registrations in
+#     `src/metabase/bookmarks/models/bookmark.clj:13-25` are plain
+#     `t2/table-name` methods, and a bookmark is a (model, model-id) tuple
+#     rather than a row identified by its own id.
+#
+# com.fasterxml.jackson.core:jackson-annotations
+#     Shared with the retained host and delegated parent-first, at the host's
+#     transitively resolved 2.21 -- `deps.edn` pins jackson-core and
+#     jackson-databind at 2.21.5 but not annotations, and no 2.21.5 release of
+#     annotations exists. Declaring it here would risk shading a second copy of
+#     a type that must be ONE type on both sides of the seam. See the
+#     jackson-module-kotlin entry above.
+#
+# Any JDBC driver (H2, MySQL/MariaDB, PostgreSQL), any connection pool
+# (com.zaxxer:HikariCP, com.mchange:c3p0), spring-boot-starter-jdbc
+#     The module never opens a database of its own. It receives a
+#     `javax.sql.DataSource` at init and acquires connections from the host's
+#     ApplicationDB, which is itself a DataSource and takes a reentrant read
+#     lock around every acquisition (`src/metabase/app_db/connection.clj`).
+#     Bypassing that lock would keep handing out connections during an
+#     application-database restore. `DataSourceAutoConfiguration` and
+#     `HibernateJpaAutoConfiguration` are excluded at runtime so Boot cannot
+#     build a second pool from properties it does not have. The host already
+#     owns both the drivers and the pool in `deps.edn`, and modifying or
+#     replacing a driver jar is explicitly out of bounds for this port.
+#     `javax.sql.DataSource` is a JDK type delegated parent-first, so it needs
+#     no coordinate at all.
+#
+# Any DDL-generating or schema-managing dependency
+#     The application-database schema is Liquibase-managed and this port does
+#     not touch it. The Exposed `Table` objects MIRROR that schema and never
+#     author it, which is why nothing in the runtime can generate DDL.
+#
+# org.clojure:clojure in the bookmarks module
+#     The `clojure` alias above exists for clojure-compat only. The SCOPING is
+#     the build scripts' job, not this file's: keeping the coordinate out of the
+#     bookmarks compile and runtime configurations is what makes a Clojure type
+#     impossible to compile there, which is the first of the three seam
+#     controls.
+#
+# A `gradle` version key, a toolchain-resolver plugin, or a JDK coordinate
+#     See the header: the build tool is a vendor distribution pinned in
+#     `gradle/wrapper/gradle-wrapper.properties`, and
+#     `org.gradle.java.installations.auto-download=false` means Gradle never
+#     fetches a JDK.
+#
+# A [bundles] table
+#     The three modules need different subsets, so any bundle would either go
+#     unused or over-supply a module. The explicit per-module lists in the
+#     consumer contract above are the contract.
+#
+# Any repository, mirror or Clojars declaration
+#     A version catalog cannot declare repositories; they belong to
+#     `backend/settings.gradle.kts`, which declares Maven Central and nothing
+#     else. The retained-Clojure test classpath comes from `clojure -Spath`,
+#     not from Gradle, which is why Central alone suffices.
+#
+# gradle/verification-metadata.xml, an init script, or a second catalog
+#     None is part of this pilot. `backend/gradle` holds exactly three paths:
+#     this catalog and the two wrapper files. The properties file lives at
+#     `backend/gradle.properties`, one level up.
