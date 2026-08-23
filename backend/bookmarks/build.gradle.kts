@@ -119,6 +119,14 @@ dependencies {
     // DispatcherServletAutoConfiguration, WebMvcAutoConfiguration,
     // JacksonAutoConfiguration and ValidationAutoConfiguration all applying.
     implementation(libs.spring.boot.autoconfigure)
+    // The `ServletWebServerFactory` SPI and the servlet application context. Declared
+    // explicitly because the `spring-boot-tomcat` exclusion below — which exists to stop a
+    // REAL container being auto-configured — also severs the only transitive path to this
+    // artifact, taking the interface `NoOpWebServerFactory` implements with it. Verified from
+    // its POM: it brings only `spring-boot` and `spring-web`, both already here, so it
+    // reintroduces no container, no listener and no port. See the catalog entry for the full
+    // account.
+    implementation(libs.spring.boot.web.server)
     implementation(libs.spring.boot.webmvc)
     // `spring-boot-webmvc` does NOT bring Jackson (verified from its POM), so the
     // message converters would be missing without this.

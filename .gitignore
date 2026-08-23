@@ -209,3 +209,9 @@ __pycache__/
 # dependency-cruiser output
 dependency-graph.json
 .playwright-cli/
+
+# Gradle (backend/ Kotlin modules): ignore build output, keep the committed wrapper jar
+backend/**/build/
+backend/**/.kotlin/
+backend/.gradle/
+!backend/gradle/wrapper/gradle-wrapper.jar

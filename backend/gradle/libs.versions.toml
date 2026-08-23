@@ -281,6 +281,21 @@ spring-boot-jackson = { module = "org.springframework.boot:spring-boot-jackson",
 # enum and `ms/PositiveInt` become an enum plus constraint annotations.
 spring-boot-starter-validation = { module = "org.springframework.boot:spring-boot-starter-validation", version.ref = "springBoot" }
 
+# The `ServletWebServerFactory` SPI and `AnnotationConfigServletWebServerApplicationContext`.
+# It has to be declared explicitly, and the reason is a trap worth spelling out: in Boot 4
+# this artifact normally arrives transitively through `spring-boot-tomcat`, so the module's
+# deliberate `exclude(group = "org.springframework.boot", module = "spring-boot-tomcat")` --
+# which exists to stop a REAL servlet container being auto-configured -- also removes the
+# very interface the no-op factory implements. Verified on the resolved classpath: without
+# this entry neither type is present, `WebApplicationType.SERVLET` cannot even construct its
+# application context, and `NoOpWebServerFactory` cannot compile.
+#
+# Adding it re-introduces nothing that was excluded on purpose: the spring-boot-web-server
+# 4.1.0 POM declares exactly two dependencies, `spring-boot` and `spring-web`, both already
+# present. No Tomcat, no listener, no port -- so the Scope A audit's Tomcat and Logback
+# prohibitions are untouched.
+spring-boot-web-server = { module = "org.springframework.boot:spring-boot-web-server", version.ref = "springBoot" }
+
 # WebMVC WITHOUT the Tomcat starter, which is why `spring-boot-starter-web` is
 # not used -- see the omissions block.
 spring-boot-webmvc = { module = "org.springframework.boot:spring-boot-webmvc", version.ref = "springBoot" }
