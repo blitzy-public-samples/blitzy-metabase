@@ -685,9 +685,10 @@ private class MountingRingHandler(private val mount: ModuleMount) : AFn() {
      * unexpected one raises Clojure's own `ArityException`, naming the arity attempted, rather
      * than being served by a code path that never considered it.
      *
-     * Returns whatever the chain returns. A three-arity Ring handler's return value is not the
-     * response -- the response travels through `respond` -- so `null` on the failure path is
-     * correct rather than a missing value.
+     * Returns whatever the chain returns, and on the mount-failure path whatever `raise`
+     * returned. The retained chain propagates this value and Metabase's test client uses the
+     * outermost one as the response (`test/metabase/test/http_client.clj:407`), so it is passed
+     * through here rather than replaced with `null`.
      */
     @Suppress("TooGenericExceptionCaught")
     override fun invoke(request: Any?, respond: Any?, raise: Any?): Any? {
@@ -705,8 +706,7 @@ private class MountingRingHandler(private val mount: ModuleMount) : AFn() {
                 // problem, a malformed operation list or anything the module's own
                 // initialization raises, and every one of those must reach the host's failure
                 // channel intact rather than be narrowed away or swallowed here.
-                raiseContinuation.invoke(failure)
-                return null
+                return raiseContinuation.invoke(failure)
             }
         return chain.invoke(request, respond, raise)
     }
@@ -763,18 +763,21 @@ private class ModuleDispatchHandler(
      * host that ever called a different shape is reported by [ringContinuation] with the type
      * it actually passed -- instead of as a `ClassCastException` from inside the conversion.
      *
-     * Returns `null`: [RingTypes.dispatch] has already invoked exactly one of the two
-     * continuations by the time it returns, and a three-arity Ring handler's return value is
-     * not the response.
+     * Returns whatever the single invoked continuation returned, which [RingTypes.dispatch]
+     * propagates. A three-arity Ring handler's return value is not the response to a real
+     * adapter -- Jetty reads the response off `respond` -- so returning `null` here is
+     * invisible under HTTP and still wrong: every handler in the retained chain ends in its
+     * inner call, and Metabase's test client takes the outermost return value AS the response
+     * (`test/metabase/test/http_client.clj:407`). Dropping it makes a mounted module answer
+     * `nil` to the entire Clojure API suite while raising nothing. Propagating it is what makes
+     * this handler substitutable for the `defendpoint` namespace it replaces under BOTH callers.
      */
-    override fun invoke(request: Any?, respond: Any?, raise: Any?): Any? {
+    override fun invoke(request: Any?, respond: Any?, raise: Any?): Any? =
         RingTypes.dispatch(
             request,
             ringContinuation(respond, ROLE_RESPOND),
             ringContinuation(raise, ROLE_RAISE),
         ) { hostRequest -> loader.withContextClassLoader { module.handle(hostRequest) } }
-        return null
-    }
 
     /** Names the module and where it was loaded from. */
     override fun toString(): String =

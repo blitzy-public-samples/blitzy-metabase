@@ -87,6 +87,31 @@ dependencies {
     // constraints, so no `constraints { }` block appears here.
     api(libs.kotlin.stdlib)
 
+    // `api` for the same reason, and it is NOT optional. `ModuleClassLoader` delegates `kotlin.`
+    // PARENT_FIRST so both loaders share one Kotlin 2.3.20 runtime, which means the runtime the
+    // parent supplies has to be COMPLETE -- a partial one cannot be completed from the child,
+    // because a parent loader cannot see into its child. `kotlin-stdlib` alone is partial:
+    // `kotlin.jvm.internal.Reflection` decides once, in its static initialiser, whether Kotlin
+    // reflection is available by looking up `kotlin.reflect.jvm.internal.ReflectionFactoryImpl`
+    // through ITS OWN loader. Resolved from the parent with only the stdlib present, that lookup
+    // misses and every `KClass` member query throws `KotlinReflectionNotSupportedError` -- while
+    // `kotlin.reflect.full.KClasses` still resolves, by parent-first fall-through into the shaded
+    // jar, so Spring's `KotlinDetector.isKotlinReflectPresent()` reports true and takes the Kotlin
+    // path anyway. The two halves of one runtime then come from two loaders and the mismatch is
+    // fatal: `MethodParameter` cannot introspect a Kotlin handler method, so the module's Boot
+    // context fails to refresh and `/api/bookmark` cannot be served at all. Shading reflect into
+    // the module (which the module does) cannot fix it, precisely because parent-first means the
+    // parent's copy is the one that answers.
+    //
+    // This is why the omission note below no longer lists `kotlin-reflect`: Spring is indeed what
+    // needs it, but under PARENT_FIRST delegation the parent is where it has to live. It conflicts
+    // with nothing the host ships -- the same argument that makes `kotlin-stdlib` safe here -- and
+    // it holds the seam invariants that actually matter unchanged: no Spring, no servlet API, no
+    // Jackson and no Exposed reach the parent classpath. The tools.deps classpath consequently
+    // gains three jars rather than two (this jar, kotlin-stdlib, kotlin-reflect), all at the
+    // pinned 2.3.20.
+    api(libs.kotlin.reflect)
+
     // The only test dependency this module needs: kotlin-test-junit5 2.3.20 already brings
     // junit-jupiter-api, junit-jupiter-engine and junit-platform-launcher transitively (verified on
     // the resolved testRuntimeClasspath). JUnit Platform selection and the
@@ -116,8 +141,9 @@ dependencies {
     //     nothing in this design binds a port;
     //   * any JDBC driver or connection pool -- connections come from the host's `ApplicationDB`,
     //     which is itself a `javax.sql.DataSource` and gates every acquisition behind a read lock;
-    //   * `kotlin-reflect` -- nothing here reflects over Kotlin metadata; Spring is what needs it,
-    //     and Spring is not here.
+    //   * `kotlin-reflect` is NOT in this list -- see the `api(libs.kotlin.reflect)` declaration
+    //     above. Nothing in this module reflects over Kotlin metadata, but PARENT_FIRST `kotlin.`
+    //     delegation makes the parent the only loader that can supply a working one.
 }
 
 // =====================================================================================

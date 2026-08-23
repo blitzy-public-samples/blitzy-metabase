@@ -501,14 +501,32 @@ public object RingTypes {
      * compiles cleanly, throws nothing, and answers wrongly -- the facade would see the unbound
      * defaults and decide permissions for an anonymous caller.
      *
+     * ### The continuation's own return value is propagated, and that is load-bearing
+     *
+     * Whichever continuation is invoked, THIS METHOD RETURNS WHAT IT RETURNED. A three-arity Ring
+     * handler's return value is not the response as far as a real adapter is concerned -- Jetty
+     * reads the response off `respond` and discards the return -- so returning `null` here looks
+     * harmless and is not. Every handler in the retained chain propagates it: `enforce-authentication`
+     * (`src/metabase/api/routes/common.clj`), `-route-map-handler`
+     * (`src/metabase/api/util/handlers.clj:18-25`), `ensure-scopes-checked`
+     * (`src/metabase/api/macros/scope.clj:72-82`) and `HandlerWithOpenAPISpec.invoke`
+     * (`src/metabase/api/open_api.clj:41-42`) all end in the inner call, so the value travels back
+     * out to whoever invoked the outermost handler. Metabase's own test client is that caller and it
+     * uses the returned value AS the response: `test/metabase/test/http_client.clj:407` invokes the
+     * composed handler with `coerce-mock-response-body` as `respond` and a throwing `raise`, and
+     * takes the expression's value. Dropping it makes every assertion in
+     * `test/metabase/bookmarks/api_test.clj` read a nil response and report `status null` -- with no
+     * exception anywhere, because nothing actually failed. Returning it costs nothing and keeps a
+     * mounted module indistinguishable from a `defendpoint` namespace under both callers.
+     *
      * @param ringRequest the host's request map.
      * @param respond the Ring success continuation; invoked with the response map.
      * @param raise the Ring failure continuation; invoked with the escaping throwable.
      * @param handler the module to dispatch to.
+     * @return whatever the single invoked continuation returned.
      */
-    public fun dispatch(ringRequest: Any?, respond: IFn, raise: IFn, handler: ModuleHandler) {
+    public fun dispatch(ringRequest: Any?, respond: IFn, raise: IFn, handler: ModuleHandler): Any? =
         dispatch(ringRequest, respond, raise, handler::handle)
-    }
 
     /**
      * [dispatch] over a function rather than a whole [ModuleHandler].
@@ -518,7 +536,7 @@ public object RingTypes {
      * implementation for both is what makes "`respond` is invoked in exactly one place" checkable by
      * reading this file.
      */
-    public fun dispatch(ringRequest: Any?, respond: IFn, raise: IFn, handle: (HostRequest) -> HostResponse) {
+    public fun dispatch(ringRequest: Any?, respond: IFn, raise: IFn, handle: (HostRequest) -> HostResponse): Any? {
         val ringResponse: Any =
             try {
                 toRingResponse(handle(toHostRequest(ringRequest)))
@@ -527,10 +545,10 @@ public object RingTypes {
                 // failure continuation and the retained handler wrappers hand it every `Throwable`
                 // they catch (`src/metabase/api/common.clj:321-326`). Narrowing to `Exception` would
                 // leave an `Error` to kill the request thread with no response at all.
-                raise.invoke(failure)
-                return
+                // Returned, not discarded: see the return-value contract on the overload above.
+                return raise.invoke(failure)
             }
-        respond.invoke(ringResponse)
+        return respond.invoke(ringResponse)
     }
 
     // =============================================================================================

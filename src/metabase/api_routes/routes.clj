@@ -78,7 +78,11 @@
    [metabase.util.i18n :refer [deferred-tru]]
    [metabase.warehouse-schema-rest.api]
    [metabase.warehouses-rest.api]
-   [metabase.xrays.api]))
+   [metabase.xrays.api])
+  (:import
+   (metabase.compat RingEntryPoint)))
+
+(set! *warn-on-reflection* true)
 
 (comment metabase.actions-rest.api/keep-me
          metabase.activity-feed.api/keep-me
@@ -179,7 +183,9 @@
    "/analytics-proxy"      (+public-exceptions 'metabase.analytics.api.proxy)
    "/api-key"              (+auth 'metabase.api-keys.api)
    "/automagic-dashboards" (+auth metabase.xrays.api/automagic-dashboards-routes)
-   "/bookmark"             (+auth 'metabase.bookmarks.api)
+   "/bookmark"             (+auth (if (= "clojure" (System/getProperty "mb.bookmarks.impl"))
+                                    'metabase.bookmarks.api
+                                    (RingEntryPoint/ringHandler "/bookmark")))
    "/bug-reporting"        (+auth 'metabase.bug-reporting.api)
    "/cache"                (+auth 'metabase.cache.api)
    "/card"                 (+auth metabase.queries-rest.api/card-routes)

@@ -78,6 +78,7 @@ package metabase.bookmarks.config
 
 import javax.sql.DataSource
 import org.jetbrains.exposed.v1.core.DatabaseConfig
+import org.jetbrains.exposed.v1.core.ExperimentalKeywordApi
 import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.slf4j.Logger
@@ -321,6 +322,11 @@ class ExposedConfig(private val applicationDataSource: DataSource) {
      * @throws IllegalStateException if the connect call did not leave this [Database] as the one an
      *   argument-less `transaction { }` would resolve. See [verifyResolvableByBareTransaction].
      */
+    // `preserveKeywordCasing` is Exposed's opt-in-gated switch for exactly this decision, and
+    // the opt-in is required to select anything other than its default. Scoped to this one
+    // function rather than the file or the module, so the acknowledgement covers only the
+    // single setting it is about.
+    @OptIn(ExperimentalKeywordApi::class)
     @Bean(name = [EXPOSED_DATABASE_BEAN_NAME])
     fun exposedDatabase(): Database {
         // The `DataSource` is passed positionally and unwrapped; `databaseConfig` is named
@@ -330,7 +336,29 @@ class ExposedConfig(private val applicationDataSource: DataSource) {
         // configure.
         val database = Database.connect(
             applicationDataSource,
-            databaseConfig = DatabaseConfig { defaultMaxAttempts = ATTEMPTS_PER_TRANSACTION },
+            databaseConfig = DatabaseConfig {
+                defaultMaxAttempts = ATTEMPTS_PER_TRANSACTION
+                // Identifier casing is the engine's to decide, not this module's.
+                //
+                // Three of the columns the list query projects are SQL keywords -- `name` and
+                // `type` on the item tables, `ordering` on `bookmark_ordering` -- and Exposed
+                // quotes a keyword identifier. Left at the default `true`, it quotes it with the
+                // casing declared in `BookmarkTables.kt`, emitting `card."name"`. A quoted
+                // identifier is case-SENSITIVE, and the Liquibase-managed schema stores these
+                // columns under each engine's own unquoted folding: H2 folds to upper case, so the
+                // real column is `NAME` and `card."name"` fails outright with
+                // `Column "CARD.name" not found`. Non-keyword columns never showed the fault
+                // because Exposed leaves them unquoted and the engine folds them correctly.
+                //
+                // Setting this to `false` makes Exposed apply the connection metadata's own
+                // storesUpperCase/storesLowerCase rules before quoting, so the same table
+                // definitions emit `card."NAME"` on H2 and `card."name"` on PostgreSQL and MySQL.
+                // That is the per-engine quoting the retained implementation already relies on
+                // (`quoting-style` in src/metabase/app_db/connection.clj) and it keeps the
+                // engine-specific knowledge where AAP 0.4.5 puts it -- in the dialect layer --
+                // rather than freezing one engine's folding into the shared table definitions.
+                preserveKeywordCasing = false
+            },
         )
         verifyResolvableByBareTransaction(database)
         return database
