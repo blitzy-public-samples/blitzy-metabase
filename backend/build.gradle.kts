@@ -577,8 +577,22 @@ val extractClojureJvmOpts = tasks.register<ExtractClojureJvmOpts>("extractClojur
 // bookmarks jar through `modules.properties` and the local repository at run time, which
 // is the same resolution order `metabase.compat.ModuleClassLoader` uses in production.
 // (No cycle: publishing depends on jar/shadowJar tasks, never on tests.)
-extractClojureClasspath.configure {
-    dependsOn(rootProject.subprojects.map { "${it.path}:publishToMavenLocal" })
+//
+// BOTH extraction tasks need this ordering, not just the classpath one, and the reason is
+// easy to miss. `deps.edn` lists `metabase.backend/clojure-compat` in its top-level
+// `:deps` map (AAP §0.6.3), so tools.deps must RESOLVE that coordinate before it will do
+// anything at all -- including answer `-Sdescribe`. Any `clojure` invocation therefore
+// fails while the coordinate is unpublished, and `extractClojureJvmOpts` invokes `clojure`
+// exactly as `extractClojureClasspath` does. Because the version is a hash of the
+// `backend/` sources, the coordinate changes whenever those sources change, so the very
+// first build after any edit here is the one that would fail -- observed as
+// "Process 'command 'clojure'' finished with non-zero exit value 1" from
+// `:extractClojureJvmOpts`, which names neither the coordinate nor the publication as the
+// cause. Ordering both tasks the same way removes the hazard rather than documenting it.
+listOf(extractClojureClasspath, extractClojureJvmOpts).forEach { extraction ->
+    extraction.configure {
+        dependsOn(rootProject.subprojects.map { "${it.path}:publishToMavenLocal" })
+    }
 }
 
 /**

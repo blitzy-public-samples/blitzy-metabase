@@ -1,0 +1,2849 @@
+/*
+ * backend/bookmarks/src/test/kotlin/metabase/bookmarks/BookmarkControllerTest.kt
+ *
+ * The executable home of 31 of the 36 assertions the AAP section 0.10 test-suite gate counts, plus the
+ * failure contracts and servlet-adapter obligations that gate names on top of them. It is the fourth and
+ * heaviest file of the four in this package (AAP section 0.4.1: 24 sources + 4 tests), and there is
+ * deliberately no fifth: every fake, recorder, request builder and JSON helper below is a private
+ * declaration inside this file rather than a shared fixture.
+ *
+ * ---------------------------------------------------------------------------------------------------
+ * Rules position
+ * ---------------------------------------------------------------------------------------------------
+ * `review_rules` returns exactly one line -- "No user rules provided." -- which is the complete
+ * document, confirming AAP sections 0.8 and 0.11.2. No user rule governs this file, nothing entered its
+ * scope on a rule's behalf, and the absence is not licence to lower the bar: enterprise-standard best
+ * practice applies, and this file carries the heaviest fidelity burden in the module's source set.
+ *
+ * ---------------------------------------------------------------------------------------------------
+ * What this file is allowed to touch, and why that is checked on bytecode
+ * ---------------------------------------------------------------------------------------------------
+ * AAP section 0.2.4, "one seam, enforced on bytecode": the root build's `:verifySeamBytecode` reads the
+ * constant pool of every class this module compiles -- test classes included -- and fails on any
+ * `metabase.compat` name outside the eight SPI types, or on any retained-language type at all.
+ * `:verifySeamStringLiterals` does the same for string literals, which is the one thing bytecode cannot
+ * show. Seven of the eight are used here (`HostServices`, `HostRequest`, `HostResponse`,
+ * `BoundaryFacade`, `TargetKind`, `AccessResult`, `ContentCheck`); nothing else from that package is
+ * named, in an import, a signature, a local or a literal. Provenance is cited as `api_test.clj:18` and
+ * `api/common.clj:310-312` throughout for the same reason.
+ *
+ * ---------------------------------------------------------------------------------------------------
+ * Hermeticism, and what a stand-in may and may not decide
+ * ---------------------------------------------------------------------------------------------------
+ * AAP section 0.9.1.2: `:bookmarks:test` is the module's own output plus its Gradle-resolved
+ * dependencies, parent-loaded, with no JDBC driver, no connection pool and none of the retained test
+ * harness. Beyond the module's dependencies the only test-scoped artifacts are `kotlin-test-junit5` and
+ * `spring-test`; the version catalog declares no driver, no pool and no mocking library, and
+ * `FAIL_ON_PROJECT_REPOS` stops a module adding a repository to fetch one. So the collaborators here are
+ * hand-written: a recording [BoundaryFacade], hand-written fakes over the three substitutable data-access
+ * interfaces, and a stub `DataSource` that is asserted never to be asked for a connection.
+ *
+ * Two limits on those stand-ins are worth stating, because they are what keeps the ported assertions
+ * meaningful rather than circular:
+ *
+ *  1. The recording facade holds no permission logic of any kind -- no administrator shortcut, no
+ *     hierarchy walk, no collection lookup. It records the call and returns a scripted answer. AAP
+ *     section 0.2.4, "delegate decisions, never replicate them": a Kotlin restatement of a permission
+ *     rule is how a port acquires a permission bug, and a test that restates one is how the port
+ *     acquires it undetected. Where a row needs a 403 the answer is scripted [AccessResult.Denied].
+ *  2. [FakeApplicationDb] models the six bookmark tables and the five item tables as data, and emulates
+ *     exactly two things the retained SQL does and the module does not: the archived predicate
+ *     (`models/bookmark.clj:163-166`) and the `ORDER BY bookmark_ordering.ordering, created_at DESC`
+ *     (`models/bookmark.clj:172-177`). Without those two, rows 16, 18, 20, 26, 27, 33 and 34 would have
+ *     nothing to observe. The SQL's own fidelity is *not* claimed here -- it is the golden-dataset
+ *     comparison in `backend/module-verification`, on all three engines -- and neither is database
+ *     truth. What this file proves is wire-shape and dispatch fidelity.
+ *
+ * ---------------------------------------------------------------------------------------------------
+ * Every assertion travels the production dispatch route
+ * ---------------------------------------------------------------------------------------------------
+ * AAP section 0.4.4 requires that each of the four routes resolves and that every error path travels
+ * production dispatch rather than a test shortcut, "because a silently unregistered exception resolver is
+ * the failure mode this design is most exposed to". So there is no standalone mock-dispatch setup, no direct
+ * controller-method call and no hand-built exception resolver anywhere below. Every request is a real
+ * [HostRequest] converted by the production `HostServletRequest`, dispatched through the real
+ * `DispatcherServlet` of a real Spring Boot context, and read back through the production
+ * `HostServletResponse` -- the same four steps `BookmarksModule.handle` performs, on the calling thread.
+ *
+ * The context is started through the sanctioned factory, `BookmarksApplication.start(host, loader,
+ * configure)`, and the customizer hook does exactly two things: it activates the `test` profile (the
+ * activation site the already-created `src/test/resources/application-test.properties` documents, since
+ * Spring rejects a profile-activation key inside a profile-specific document), and it registers the three
+ * persistence stand-ins. No key of that properties file is duplicated or contradicted here.
+ *
+ * Registration is by the *scanned* bean name. `ClassPathBeanDefinitionScanner` treats an explicitly
+ * registered definition as compatible with its own candidate and skips it, so exactly one bean of each
+ * type exists and injection is unambiguous; `isPrimary` is set as well so that a future rename of a
+ * component cannot silently produce two candidates instead of one substitution.
+ *
+ * ---------------------------------------------------------------------------------------------------
+ * The prefix-relative path model
+ * ---------------------------------------------------------------------------------------------------
+ * `handlers.clj:12-25`: `split-path` yields `[path "/"]` when there is no second slash, and
+ * `-route-map-handler` performs `(assoc request :path-info rest-of-path)` *before* invoking the handler.
+ * The module is therefore handed `"/"`, `"/ordering"` and `"/card/42"` -- never `/api/bookmark/...`.
+ * Getting that wrong answers 404 on all four routes at once (AAP section 0.7.4), which is why route
+ * resolution is asserted directly, by observing the collaborator each route must reach, rather than
+ * inferred from a request that happened to return 200.
+ *
+ * ---------------------------------------------------------------------------------------------------
+ * Error bodies come from captured baselines
+ * ---------------------------------------------------------------------------------------------------
+ * All 42 round trips in `test/metabase/bookmarks/api_test.clj` assert a success status, so the retained
+ * suite constrains no error shape at all. The bodies asserted here are the captured ones: the three
+ * frozen plain-text bodies the AAP states verbatim (`Bookmark already exists`, `Not found.`,
+ * `You don't have permissions to do that.`), and the Malli-shaped validation body with its two top-level
+ * keys, its `describe` leaves and its humanized `, received: ` clause. Nothing is invented, and no
+ * assertion is weakened to accommodate a guess.
+ *
+ * One body is deliberately *not* asserted: the text Spring emits for an unmatched path or method under
+ * the prefix. AAP section 0.5.2 requires that case to be *passed through* rather than converted, and the
+ * retained stack's own answer for it can only be captured through the composed stack, which lives in the
+ * differential suite. The status and the absence of any controller invocation are asserted here; the body
+ * text is left to the leg that can compare it, rather than frozen from one side.
+ *
+ * ---------------------------------------------------------------------------------------------------
+ * What lives elsewhere
+ * ---------------------------------------------------------------------------------------------------
+ *  - `api_test.clj:59`, `:76` and `:78` drive another module's endpoint and need the composed stack:
+ *    `metabase.verification.BookmarkCrossEndpointTest` in `backend/module-verification`. No test below
+ *    attempts them.
+ *  - The golden-dataset SQL comparison and `bookmark_test.clj:7-9`: `BookmarksUnionQueryTest`, same
+ *    module. Packaging, classloader and thread-context-classloader behaviour: `ModulePackagingTest`,
+ *    same module -- a test written here would run against parent-loaded output and pass while proving
+ *    nothing about the packaged artifact.
+ *  - The 342-case facade allow/deny matrix, the entry-point ABI and the scope guard, and the loader
+ *    delegation table: the three test classes of `backend/clojure-compat`.
+ *  - The normalizer pipeline, the engine branches and the pure orchestration units: the three sibling
+ *    files in this package.
+ */
+
+package metabase.bookmarks
+
+import jakarta.servlet.ServletContext
+import metabase.bookmarks.db.BookmarkCreateOutcome
+import metabase.bookmarks.db.BookmarkOrderingEntry
+import metabase.bookmarks.db.BookmarkOrderingRepository
+import metabase.bookmarks.db.BookmarkRepository
+import metabase.bookmarks.db.BookmarkRow
+import metabase.bookmarks.db.BookmarksUnionQuery
+import metabase.bookmarks.db.TimestampStorage
+import metabase.bookmarks.servlet.HostServletRequest
+import metabase.bookmarks.servlet.HostServletResponse
+import metabase.bookmarks.servlet.NoOpWebServerFactory
+import metabase.bookmarks.service.BookmarkTargets
+import metabase.bookmarks.web.dto.BookmarkRowDto
+import metabase.compat.AccessResult
+import metabase.compat.BoundaryFacade
+import metabase.compat.ContentCheck
+import metabase.compat.HostRequest
+import metabase.compat.HostResponse
+import metabase.compat.HostServices
+import metabase.compat.ModuleHandler
+import metabase.compat.TargetKind
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.DynamicTest
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestFactory
+import org.junit.jupiter.api.TestInstance
+import org.springframework.beans.factory.config.BeanDefinitionCustomizer
+import org.springframework.boot.web.server.context.WebServerApplicationContext
+import org.springframework.context.ApplicationContextInitializer
+import org.springframework.context.ConfigurableApplicationContext
+import org.springframework.context.support.GenericApplicationContext
+import org.springframework.web.servlet.DispatcherServlet
+import tools.jackson.databind.json.JsonMapper
+import java.io.ByteArrayInputStream
+import java.io.PrintWriter
+import java.sql.Connection
+import java.time.Instant
+import java.util.Locale
+import java.util.function.Supplier
+import java.util.logging.Logger
+import javax.sql.DataSource
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.test.fail
+
+// =========================================================================================
+// Fixed values shared by the stand-ins and the assertions
+// =========================================================================================
+
+/**
+ * The principal every request in this class acts as.
+ *
+ * A single value, because none of the 31 rows turns on *which* user is acting -- the retained suite runs
+ * them all as `:rasta` -- and because the identity operation's own fidelity is asserted against real
+ * bindings in `backend/clojure-compat`. What matters here is that the id the facade returned is the id the
+ * data access is asked about, which one value proves as well as five.
+ */
+private const val ACTING_USER_ID: Int = 41
+
+/** Journal name for `BoundaryFacade.currentUserId`. */
+private const val EVENT_CURRENT_USER_ID: String = "facade.currentUserId"
+
+/** Journal name for `BoundaryFacade.checkRead`, with its target and id. */
+private const val EVENT_CHECK_READ: String = "facade.checkRead"
+
+/** Journal name for `BoundaryFacade.checkWrite`. Expected never to appear (AAP section 0.9.3 C-7). */
+private const val EVENT_CHECK_WRITE: String = "facade.checkWrite"
+
+/** Journal name for `BoundaryFacade.checkAllowedContent`, with the collection id. */
+private const val EVENT_CHECK_ALLOWED_CONTENT: String = "facade.checkAllowedContent"
+
+/** Journal name for the pre-insert existence check of `api.clj:55-57`. */
+private const val EVENT_DUPLICATE_PROBE: String = "repository.duplicateProbe"
+
+/** Journal name for the insert of `api.clj:58`. */
+private const val EVENT_INSERT: String = "repository.insert"
+
+/** Journal name for the read-back that makes the response the raw persisted row. */
+private const val EVENT_READ_BACK: String = "repository.readBack"
+
+/** Journal name for the delete of `api.clj:64-74`. */
+private const val EVENT_DELETE: String = "repository.delete"
+
+/** Journal name for the ordering replacement of `models/bookmark.clj:180-187`. */
+private const val EVENT_REPLACE_ORDERING: String = "orderingRepository.replaceOrdering"
+
+/** Journal name for the list query of `api.clj:37-42`. */
+private const val EVENT_LIST_QUERY: String = "unionQuery.bookmarksForUser"
+
+/**
+ * The physical item-id column one target's bookmark table carries.
+ *
+ * Read from `BookmarkRowDto`'s own constants rather than restated, so a rename of a wire column cannot
+ * leave this file asserting the old name while the module emits the new one.
+ */
+private fun itemIdColumnOf(target: TargetKind): String = when (target) {
+    TargetKind.CARD -> BookmarkRowDto.CARD_ID_COLUMN
+    TargetKind.DASHBOARD -> BookmarkRowDto.DASHBOARD_ID_COLUMN
+    TargetKind.COLLECTION -> BookmarkRowDto.COLLECTION_ID_COLUMN
+    TargetKind.DOCUMENT -> BookmarkRowDto.DOCUMENT_ID_COLUMN
+    TargetKind.EXPLORATION -> BookmarkRowDto.EXPLORATION_ID_COLUMN
+}
+
+// =========================================================================================
+// The six bookmark tables and the five item tables, as data
+// =========================================================================================
+
+/**
+ * One row of an item table -- `report_card`, `report_dashboard`, `collection`, `document` or
+ * `exploration` -- reduced to the columns the list query projects.
+ *
+ * Modelled separately from the bookmark row on purpose. Row 14 (`api_test.clj:86`) changes the card's
+ * `type` *after* the bookmark exists and expects the list to report the new value, which is a property of
+ * the join rather than of the bookmark; folding the item's columns into the bookmark row would have made
+ * that assertion untestable and quietly wrong.
+ */
+private data class ItemRecord(
+    val name: String,
+    val archived: Boolean = false,
+    val cardType: String? = null,
+    val display: String? = null,
+    val description: String? = null,
+    val authorityLevel: String? = null,
+    val remoteSynced: Boolean? = null,
+)
+
+/** The identity of an item row: which table, and which primary key in it. */
+private data class ItemKey(val target: TargetKind, val itemId: Long)
+
+/**
+ * One row of a bookmark table -- `card_bookmark`, `dashboard_bookmark`, `collection_bookmark`,
+ * `document_bookmark` or `exploration_bookmark`.
+ *
+ * [createdAt] is assigned deterministically by [FakeApplicationDb], never from a clock, so the secondary
+ * sort is reproducible and no test depends on execution time.
+ */
+private data class BookmarkRecord(
+    val id: Long,
+    val userId: Long,
+    val target: TargetKind,
+    val itemId: Long,
+    val createdAt: Instant,
+)
+
+/**
+ * The in-memory stand-in for the six bookmark tables, the five item tables they join to, and
+ * `bookmark_ordering`.
+ *
+ * It emulates two clauses of the retained list query and nothing else:
+ *
+ *  - the archived predicate, five `(archived = false OR archived IS NULL)` conjuncts
+ *    (`models/bookmark.clj:163-166`), as a filter on the joined item row;
+ *  - `ORDER BY bookmark_ordering.ordering, created_at DESC` (`models/bookmark.clj:172-177`), with rows
+ *    that have no ordering row sorted after those that do.
+ *
+ * Everything else is storage. In particular it makes no authorization decision, applies no duplicate
+ * rule of its own beyond the unique constraint the tables actually carry, and never inspects a request.
+ */
+private class FakeApplicationDb {
+
+    private val items = LinkedHashMap<ItemKey, ItemRecord>()
+    private val bookmarks = mutableListOf<BookmarkRecord>()
+    private val orderings = LinkedHashMap<Long, List<BookmarkOrderingEntry>>()
+    private var nextBookmarkId = FIRST_BOOKMARK_ID
+    private var insertSequence = 0L
+
+    /** Every bookmark row currently stored, in insertion order. */
+    val bookmarkRows: List<BookmarkRecord> get() = bookmarks.toList()
+
+    /** Clears every table. Called from the per-test reset so no test inherits another's state. */
+    fun clear() {
+        items.clear()
+        bookmarks.clear()
+        orderings.clear()
+        nextBookmarkId = FIRST_BOOKMARK_ID
+        insertSequence = 0L
+    }
+
+    /** Inserts (or replaces) an item row -- the equivalent of `mt/with-temp` on an item model. */
+    fun putItem(target: TargetKind, itemId: Long, item: ItemRecord) {
+        items[ItemKey(target, itemId)] = item
+    }
+
+    /**
+     * Mutates an existing item row, which is what `t2/update! :model/Card card-id {:type :model}` at
+     * `api_test.clj:85` does between rows 13 and 14.
+     */
+    fun updateItem(target: TargetKind, itemId: Long, change: (ItemRecord) -> ItemRecord) {
+        val key = ItemKey(target, itemId)
+        val current = requireNotNull(items[key]) {
+            "No ${target.name} item with id $itemId has been seeded, so it cannot be updated."
+        }
+        items[key] = change(current)
+    }
+
+    /**
+     * Inserts a bookmark row directly, bypassing the API.
+     *
+     * This is the faithful equivalent of the `bookmark-models` helper at `api_test.clj:88-117`, which
+     * issues `t2/insert!` against the bookmark models rather than driving `POST`. It backs rows 15, 16,
+     * 18, 20, 26, 27, 33 and 34: driving `POST` first would change what those rows measure, because the
+     * create path adds a permission decision and a duplicate probe the retained helper never performs.
+     */
+    fun seedBookmark(userId: Long, target: TargetKind, itemId: Long): BookmarkRecord {
+        require(items.containsKey(ItemKey(target, itemId))) {
+            "Seed the ${target.name} item with id $itemId before bookmarking it: the list query joins " +
+                "the bookmark row to its item, and a bookmark whose item is absent cannot occur behind " +
+                "the foreign key the real schema declares."
+        }
+        val row = BookmarkRecord(
+            id = nextBookmarkId++,
+            userId = userId,
+            target = target,
+            itemId = itemId,
+            createdAt = BASE_CREATED_AT.plusSeconds(insertSequence++),
+        )
+        bookmarks += row
+        return row
+    }
+
+    /** `true` when the unique `(user_id, <item>_id)` constraint would reject another insert. */
+    fun containsBookmark(userId: Long, target: TargetKind, itemId: Long): Boolean =
+        bookmarks.any { row -> row.userId == userId && row.target == target && row.itemId == itemId }
+
+    /** Deletes by `(user_id, <item>_id)`, exactly as the retained `t2/delete!` does, and reports the count. */
+    fun deleteBookmark(userId: Long, target: TargetKind, itemId: Long): Int {
+        val doomed = bookmarks.filter { row ->
+            row.userId == userId && row.target == target && row.itemId == itemId
+        }
+        bookmarks.removeAll(doomed)
+        return doomed.size
+    }
+
+    /** Replaces every `bookmark_ordering` row for one user, which is what `save-ordering!` does. */
+    fun replaceOrdering(userId: Long, entries: List<BookmarkOrderingEntry>) {
+        if (entries.isEmpty()) {
+            orderings.remove(userId)
+        } else {
+            orderings[userId] = entries.toList()
+        }
+    }
+
+    /** The `bookmark_ordering` rows currently stored for one user, in `ordering` order. */
+    fun orderingOf(userId: Long): List<BookmarkOrderingEntry> = orderings[userId].orEmpty()
+
+    /**
+     * The rows the list query would return for one user: joined, archived-filtered and ordered, each
+     * projected into the 21 aliases `BookmarksUnionQuery.RESULT_ALIASES` names.
+     */
+    fun listRowsFor(userId: Long): List<Map<String, Any?>> {
+        val ordering = orderingOf(userId)
+        return bookmarks
+            .asSequence()
+            .filter { row -> row.userId == userId }
+            .mapNotNull { row -> items[ItemKey(row.target, row.itemId)]?.let { item -> row to item } }
+            .filterNot { (_, item) -> item.archived }
+            .sortedWith(listOrder(ordering))
+            .map { (row, item) -> project(row, item) }
+            .toList()
+    }
+
+    /**
+     * `ORDER BY bookmark_ordering.ordering, created_at DESC`, with unordered rows last.
+     *
+     * The NULL position differs by engine -- `:asc-nulls-last` on PostgreSQL and H2, plain `:asc` on
+     * MySQL, where NULLs sort first (`models/bookmark.clj:172-177`, and the AAP's correction of the
+     * source comment). This stand-in takes the PostgreSQL and H2 position, because that is the arrangement
+     * the retained assertions were written against; the per-engine difference is asserted where it can be
+     * observed, against real engines, in `backend/module-verification`.
+     */
+    private fun listOrder(ordering: List<BookmarkOrderingEntry>): Comparator<Pair<BookmarkRecord, ItemRecord>> {
+        val rank = ordering.withIndex().associate { (position, entry) ->
+            (entry.type to entry.itemId) to position
+        }
+        return Comparator { left, right ->
+            val leftRank = rank[BookmarkTargets.wireNameOf(left.first.target) to left.first.itemId]
+            val rightRank = rank[BookmarkTargets.wireNameOf(right.first.target) to right.first.itemId]
+            when {
+                leftRank != null && rightRank != null -> leftRank.compareTo(rightRank)
+                leftRank != null -> -1
+                rightRank != null -> 1
+                else -> right.first.createdAt.compareTo(left.first.createdAt)
+            }
+        }
+    }
+
+    /**
+     * Projects one joined row into the alias set the retained `SELECT` emits.
+     *
+     * Every one of the 21 aliases is present, `null` where the branch does not own the column, because
+     * that -- not a shorter map -- is what `bookmarks-for-user` hands the normalizer, and the
+     * nil-dropping the wire contract depends on is a property of what the normalizer receives.
+     *
+     * The three unqualified aliases hold `created_at`, `type` and `item_id`; the qualified ones are the
+     * `mdb/qualify` form `<table_name>.<field>`. `collection.name` and `collection.description` are
+     * emitted only for a collection bookmark, and `collection.authority_level` and
+     * `collection.is_remote_synced` for the three branches whose `collection_id` the join can match --
+     * document and exploration NULL-pad it, so their collection projections are always null.
+     */
+    private fun project(row: BookmarkRecord, item: ItemRecord): Map<String, Any?> {
+        val projected = LinkedHashMap<String, Any?>(BookmarksUnionQuery.RESULT_ALIASES.size)
+        BookmarksUnionQuery.RESULT_ALIASES.forEach { alias -> projected[alias] = null }
+        projected[BookmarksUnionQuery.ALIAS_CREATED_AT] = row.createdAt
+        projected[BookmarksUnionQuery.ALIAS_TYPE] = BookmarkTargets.wireNameOf(row.target)
+        projected[BookmarksUnionQuery.ALIAS_ITEM_ID] = row.itemId
+        when (row.target) {
+            TargetKind.CARD -> {
+                projected[BookmarksUnionQuery.ALIAS_CARD_NAME] = item.name
+                projected[BookmarksUnionQuery.ALIAS_CARD_CARD_TYPE] = item.cardType
+                projected[BookmarksUnionQuery.ALIAS_CARD_DISPLAY] = item.display
+                projected[BookmarksUnionQuery.ALIAS_CARD_DESCRIPTION] = item.description
+                projected[BookmarksUnionQuery.ALIAS_CARD_ARCHIVED] = item.archived
+                projectCollectionJoin(projected, item)
+            }
+            TargetKind.DASHBOARD -> {
+                projected[BookmarksUnionQuery.ALIAS_DASHBOARD_NAME] = item.name
+                projected[BookmarksUnionQuery.ALIAS_DASHBOARD_DESCRIPTION] = item.description
+                projected[BookmarksUnionQuery.ALIAS_DASHBOARD_ARCHIVED] = item.archived
+                projectCollectionJoin(projected, item)
+            }
+            TargetKind.COLLECTION -> {
+                projected[BookmarksUnionQuery.ALIAS_COLLECTION_NAME] = item.name
+                projected[BookmarksUnionQuery.ALIAS_COLLECTION_DESCRIPTION] = item.description
+                projected[BookmarksUnionQuery.ALIAS_COLLECTION_ARCHIVED] = item.archived
+                projectCollectionJoin(projected, item)
+            }
+            TargetKind.DOCUMENT -> {
+                projected[BookmarksUnionQuery.ALIAS_DOCUMENT_NAME] = item.name
+                projected[BookmarksUnionQuery.ALIAS_DOCUMENT_ARCHIVED] = item.archived
+            }
+            TargetKind.EXPLORATION -> {
+                projected[BookmarksUnionQuery.ALIAS_EXPLORATION_NAME] = item.name
+                projected[BookmarksUnionQuery.ALIAS_EXPLORATION_DESCRIPTION] = item.description
+                projected[BookmarksUnionQuery.ALIAS_EXPLORATION_ARCHIVED] = item.archived
+            }
+        }
+        return projected
+    }
+
+    /** The two collection columns the join contributes to a card, dashboard or collection row. */
+    private fun projectCollectionJoin(projected: MutableMap<String, Any?>, item: ItemRecord) {
+        projected[BookmarksUnionQuery.ALIAS_COLLECTION_AUTHORITY_LEVEL] = item.authorityLevel
+        projected[BookmarksUnionQuery.ALIAS_COLLECTION_IS_REMOTE_SYNCED] = item.remoteSynced
+    }
+
+    private companion object {
+        /** The first surrogate key handed out, so an asserted `id` is a plausible positive integer. */
+        const val FIRST_BOOKMARK_ID: Long = 101L
+
+        /**
+         * The instant every seeded bookmark's `created_at` is derived from, one second per insert.
+         *
+         * Fixed rather than read from a clock: `created_at DESC` is the list query's secondary sort, so a
+         * wall-clock value would make row order depend on how fast the test ran.
+         */
+        val BASE_CREATED_AT: Instant = Instant.parse("2026-05-01T12:00:00Z")
+    }
+}
+
+// =========================================================================================
+// The recorders and the stand-ins
+// =========================================================================================
+
+/**
+ * An ordered log of every collaborator call one request made.
+ *
+ * Route resolution is asserted by observing which collaborator a path reached (AAP section 0.4.4), and
+ * several failure contracts are assertions that a collaborator was *not* reached -- the duplicate probe
+ * after a 404, `checkAllowedContent` for a non-collection target, anything at all after an unmatched
+ * path. Both directions need the same instrument, and an ordered log gives the ordering assertions
+ * (404 before 403, the content check after the duplicate probe) for free.
+ */
+private class CallJournal {
+
+    private val entries = mutableListOf<String>()
+
+    fun record(event: String) {
+        entries += event
+    }
+
+    fun clear() = entries.clear()
+
+    /** Every event, in call order, with its arguments. */
+    fun events(): List<String> = entries.toList()
+
+    /** Every event's name with its argument list stripped, in call order. */
+    fun names(): List<String> = entries.map { event -> event.substringBefore('(') }
+
+    /** How many times one named operation was called. */
+    fun countOf(name: String): Int = names().count { it == name }
+}
+
+/**
+ * A [BoundaryFacade] that records and answers, and decides nothing.
+ *
+ * AAP section 0.2.4, "delegate decisions, never replicate them", read as a constraint on the test as much
+ * as on the module: there is no permission logic here. No administrator shortcut, no collection-hierarchy
+ * walk, no notion of a group or a grant. Each operation appends to the journal and returns the value the
+ * test scripted. Row 10 (`api_test.clj:68`), whose retained form grants collection-read permission to the
+ * all-users group under `mt/with-non-admin-groups-no-root-collection-perms`, is expressed here as the
+ * scripted answer that grant produces -- [AccessResult.Allowed] -- because the grant's *effect* is what
+ * the endpoint observes and the grant's *evaluation* is the 342-case matrix in `backend/clojure-compat`.
+ */
+private class RecordingFacade(private val journal: CallJournal) : BoundaryFacade {
+
+    /** The principal every request resolves to. `null` models a caller with no bound identity. */
+    var scriptedUserId: Int? = ACTING_USER_ID
+
+    /** The answer [checkRead] returns, whatever it is asked. */
+    var scriptedRead: AccessResult = AccessResult.Allowed
+
+    /** The answer [checkWrite] returns. No endpoint calls it; see AAP section 0.9.3 C-7. */
+    var scriptedWrite: AccessResult = AccessResult.Allowed
+
+    /** The answer [checkAllowedContent] returns. */
+    var scriptedContent: ContentCheck = ContentCheck.Ok
+
+    /** Every `(target, id)` pair [checkRead] was asked about, in order. */
+    val readArguments = mutableListOf<Pair<TargetKind, Long>>()
+
+    /** Every collection id [checkAllowedContent] was asked about, in order. */
+    val contentArguments = mutableListOf<Long>()
+
+    fun reset() {
+        scriptedUserId = ACTING_USER_ID
+        scriptedRead = AccessResult.Allowed
+        scriptedWrite = AccessResult.Allowed
+        scriptedContent = ContentCheck.Ok
+        readArguments.clear()
+        contentArguments.clear()
+    }
+
+    override fun currentUserId(): Int? {
+        journal.record(EVENT_CURRENT_USER_ID)
+        return scriptedUserId
+    }
+
+    override fun checkRead(target: TargetKind, id: Long): AccessResult {
+        journal.record("$EVENT_CHECK_READ(${target.name},$id)")
+        readArguments += target to id
+        return scriptedRead
+    }
+
+    override fun checkWrite(target: TargetKind, id: Long): AccessResult {
+        journal.record("$EVENT_CHECK_WRITE(${target.name},$id)")
+        return scriptedWrite
+    }
+
+    override fun checkAllowedContent(collectionId: Long): ContentCheck {
+        journal.record("$EVENT_CHECK_ALLOWED_CONTENT($collectionId)")
+        contentArguments += collectionId
+        return scriptedContent
+    }
+}
+
+/**
+ * The stand-in for `BookmarkRepository`, over [FakeApplicationDb].
+ *
+ * It reproduces the three statements the retained create path issues in the order it issues them
+ * (`api.clj:55-58`): the duplicate probe, then -- and only when the probe found nothing -- the
+ * `preInsert` hook the service supplies for the collection content validation, then the insert and the
+ * read-back. Each is journalled separately so the ordering is observable, which is what makes "the
+ * content check runs after the duplicate probe" and "a 404 issues no statement" assertable.
+ *
+ * `created_at` and the surrogate `id` come from the stored row, never from a clock or a counter local to
+ * this class, so the timestamp a `POST` response carries is a fixed literal derived from
+ * [FakeApplicationDb]'s deterministic base instant.
+ */
+private class FakeBookmarkRepository(
+    private val journal: CallJournal,
+    private val db: FakeApplicationDb,
+) : BookmarkRepository {
+
+    /** The storage the read-back reports, which decides how `created_at` is rendered on the wire. */
+    var timestampStorage: TimestampStorage = TimestampStorage.ZONED
+
+    override fun create(
+        target: TargetKind,
+        itemId: Long,
+        userId: Long,
+        preInsert: () -> Unit,
+    ): BookmarkCreateOutcome {
+        journal.record("$EVENT_DUPLICATE_PROBE(${target.name},$itemId,$userId)")
+        if (db.containsBookmark(userId, target, itemId)) {
+            return BookmarkCreateOutcome.AlreadyExists
+        }
+        preInsert()
+        val stored = db.seedBookmark(userId, target, itemId)
+        journal.record("$EVENT_INSERT(${target.name},$itemId,$userId)")
+        journal.record("$EVENT_READ_BACK(${stored.id})")
+        return BookmarkCreateOutcome.Created(
+            BookmarkRow(
+                id = stored.id,
+                userId = stored.userId,
+                itemId = stored.itemId,
+                itemIdColumnName = itemIdColumnOf(target),
+                createdAt = stored.createdAt,
+                timestampStorage = timestampStorage,
+            ),
+        )
+    }
+
+    override fun delete(target: TargetKind, itemId: Long, userId: Long): Int {
+        journal.record("$EVENT_DELETE(${target.name},$itemId,$userId)")
+        return db.deleteBookmark(userId, target, itemId)
+    }
+}
+
+/**
+ * The stand-in for `BookmarkOrderingRepository`.
+ *
+ * One method, one recorded call carrying the entries verbatim, and the replacement applied to
+ * [FakeApplicationDb]. The retained implementation's two separately committed transactions
+ * (`models/bookmark.clj:180-187`, AAP section 0.7.2) are a property of the SQL rather than of this
+ * interface, so nothing here emulates them: the transaction-boundary fidelity they express is asserted
+ * against a real engine in `backend/module-verification`, and what is asserted here is that the request's
+ * orderings arrive at this interface complete, in order and unaltered.
+ */
+private class FakeOrderingRepository(
+    private val journal: CallJournal,
+    private val db: FakeApplicationDb,
+) : BookmarkOrderingRepository {
+
+    /** Every replacement this repository was asked to perform, in order. */
+    val calls = mutableListOf<Pair<Long, List<BookmarkOrderingEntry>>>()
+
+    fun reset() = calls.clear()
+
+    override fun replaceOrdering(userId: Long, orderings: List<BookmarkOrderingEntry>): Int {
+        val entries = orderings.toList()
+        calls += userId to entries
+        journal.record("$EVENT_REPLACE_ORDERING($userId,${entries.size})")
+        db.replaceOrdering(userId, entries)
+        return entries.size
+    }
+}
+
+/**
+ * The stand-in for `BookmarksUnionQuery`.
+ *
+ * It answers from [FakeApplicationDb], which is what makes the archived and ordering rows observable, and
+ * records the principal it was asked about -- the assertion behind "the resolved principal is what the
+ * union query is asked about" and behind the absence of any per-item permission check on `GET`
+ * (`api.clj:37-42`, AAP section 0.9.3 C-7).
+ */
+private class FakeUnionQuery(
+    private val journal: CallJournal,
+    private val db: FakeApplicationDb,
+) : BookmarksUnionQuery {
+
+    /** Every user id this query was asked about, in order. */
+    val userIds = mutableListOf<Int>()
+
+    fun reset() = userIds.clear()
+
+    override fun bookmarksForUser(userId: Int): List<Map<String, Any?>> {
+        journal.record("$EVENT_LIST_QUERY($userId)")
+        userIds += userId
+        return db.listRowsFor(userId.toLong())
+    }
+}
+
+/**
+ * The host `DataSource` handed in through [HostServices], which must never be asked for a connection.
+ *
+ * `HostServices` takes a non-null `DataSource`, and `ModuleHandler.init` is contractually forbidden from
+ * opening one: it is reached from an unconditional top-level definition on the retained side, evaluated
+ * during the release ahead-of-time compilation sweep, so a connection attempt there would fire at build
+ * time against no database at all. This stub therefore counts every attempt and refuses it, and the count
+ * is asserted to be zero after start-up and after every request this class issues.
+ *
+ * Every other member is a plain, honest implementation of the JDK interface. Nothing here needs a driver,
+ * a pool or a URL, which is what lets the module's persistence configuration be the real one.
+ */
+private class RefusingDataSource : DataSource {
+
+    /** How many times a connection was asked for. Expected to stay at zero. */
+    var connectionAttempts: Int = 0
+        private set
+
+    private var loginTimeoutSeconds: Int = 0
+    private var writer: PrintWriter? = null
+
+    override fun getConnection(): Connection = refuse()
+
+    override fun getConnection(username: String?, password: String?): Connection = refuse()
+
+    /**
+     * Counts the attempt and refuses it.
+     *
+     * Both arities call this rather than one delegating to the other, so the class contains no acquisition
+     * call site at all: the only two mentions of the operation are the two overrides the JDK interface
+     * obliges this class to declare.
+     */
+    private fun refuse(): Nothing {
+        connectionAttempts++
+        throw UnsupportedOperationException(
+            "The bookmarks module asked the host application database for a connection during a " +
+                "hermetic unit test. :bookmarks:test carries no JDBC driver and no pool by design " +
+                "(AAP section 0.9.1.2), and neither ModuleHandler.init nor any assertion in this class " +
+                "may open one. An assertion that genuinely needs a database belongs in " +
+                "backend/module-verification.",
+        )
+    }
+
+    override fun getLogWriter(): PrintWriter? = writer
+
+    override fun setLogWriter(out: PrintWriter?) {
+        writer = out
+    }
+
+    override fun setLoginTimeout(seconds: Int) {
+        loginTimeoutSeconds = seconds
+    }
+
+    override fun getLoginTimeout(): Int = loginTimeoutSeconds
+
+    override fun getParentLogger(): Logger = Logger.getLogger(RefusingDataSource::class.java.name)
+
+    override fun <T : Any?> unwrap(iface: Class<T>?): T = throw UnsupportedOperationException(
+        "RefusingDataSource wraps nothing, so it cannot be unwrapped as ${iface?.name}.",
+    )
+
+    override fun isWrapperFor(iface: Class<*>?): Boolean = false
+}
+
+// =========================================================================================
+// The test class
+// =========================================================================================
+
+/**
+ * The ported `/api/bookmark` REST surface, asserted through production dispatch.
+ *
+ * See the file header for the seam, hermeticism and dispatch constraints this class works under, and for
+ * what deliberately lives elsewhere. Each of the 31 ported rows is one `@Test` whose `@DisplayName` names
+ * the retained `deftest` and the assertion line it carries, so `backend/bookmarks/PARITY.md` can be
+ * reconciled against this file row by row.
+ *
+ * The Spring context is started once for the class -- it is expensive and nothing in it is mutated by a
+ * request -- while the journal, the recording facade, the three stand-ins and the whole in-memory database
+ * are reset before every test, so no test depends on another's state or on execution order.
+ */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class BookmarkControllerTest {
+
+    private val journal = CallJournal()
+    private val db = FakeApplicationDb()
+    private val facade = RecordingFacade(journal)
+    private val repository = FakeBookmarkRepository(journal, db)
+    private val orderingRepository = FakeOrderingRepository(journal, db)
+    private val unionQuery = FakeUnionQuery(journal, db)
+    private val hostDataSource = RefusingDataSource()
+
+    /**
+     * A mapper built here rather than taken from the context.
+     *
+     * Reading a response with the very mapper that wrote it would make the serialization contract assert
+     * itself. This one is a bare Jackson mapper with no module and no inclusion setting, so a key the
+     * module's `NON_NULL` configuration dropped is genuinely absent from what these assertions see, and a
+     * value's JSON type is whatever the wire actually carried.
+     */
+    private val json: JsonMapper = JsonMapper.builder().build()
+
+    private lateinit var moduleContext: ConfigurableApplicationContext
+    private lateinit var dispatcherServlet: DispatcherServlet
+    private lateinit var moduleServletContext: ServletContext
+
+    // -------------------------------------------------------------------------------------
+    // Lifecycle
+    // -------------------------------------------------------------------------------------
+
+    /**
+     * Starts the real Boot context through the sanctioned factory, once for the class.
+     *
+     * The customizer hook does exactly two things, and neither of them touches
+     * `src/test/resources/application-test.properties`, which is already complete:
+     *
+     *  1. activates the `test` profile, which is that document's only activation site, because Spring
+     *     rejects a profile-activation key inside a profile-specific resource;
+     *  2. registers the three persistence stand-ins as bean definitions under the names the component
+     *     scan would give the Exposed implementations, so the scan treats its own candidates as already
+     *     satisfied and skips them. Exactly one bean of each type therefore exists.
+     *
+     * Everything else in the context is production code: the controller, the controller advice, the
+     * service, the normalizer, the web and Jackson configuration, the host configuration, the persistence
+     * configuration, the no-op web-server factory and the stub servlet context. The only other
+     * substitutions are the recording facade and the refusing `DataSource`, both handed in as the two
+     * members of [HostServices].
+     */
+    @BeforeAll
+    fun startModuleContext() {
+        moduleContext = BookmarksApplication.start(
+            HostServices(facade, hostDataSource),
+            BookmarksApplication.defaultModuleLoader(),
+        ) { application ->
+            application.setAdditionalProfiles(TEST_PROFILE)
+            application.addInitializers(
+                ApplicationContextInitializer<ConfigurableApplicationContext> { context ->
+                    registerStandIns(context)
+                },
+            )
+        }
+        dispatcherServlet = moduleContext.getBean(DispatcherServlet::class.java)
+        moduleServletContext = requireNotNull(dispatcherServlet.servletConfig) {
+            "The module's DispatcherServlet has no ServletConfig, so Servlet.init was never called on " +
+                "it and it would answer with no handler mappings, no message converters and no " +
+                "exception resolvers."
+        }.servletContext
+    }
+
+    @AfterAll
+    fun stopModuleContext() {
+        if (this::moduleContext.isInitialized) {
+            moduleContext.close()
+        }
+    }
+
+    @BeforeEach
+    fun resetCollaborators() {
+        journal.clear()
+        db.clear()
+        facade.reset()
+        orderingRepository.reset()
+        unionQuery.reset()
+        repository.timestampStorage = TimestampStorage.ZONED
+    }
+
+    /**
+     * Substitutes the three data-access collaborators, by the bean name the component scan would use.
+     *
+     * `isPrimary` is set as well. With matching names it is redundant, because the scanner skips its
+     * candidate and only one definition exists; if a component is ever renamed it is what keeps injection
+     * unambiguous instead of failing on two candidates, which is a failure that would present as an
+     * unrelated context-start error.
+     */
+    private fun registerStandIns(context: ConfigurableApplicationContext) {
+        val registry = context as GenericApplicationContext
+        registry.registerBean(
+            BOOKMARK_REPOSITORY_BEAN_NAME,
+            BookmarkRepository::class.java,
+            Supplier { repository },
+            BeanDefinitionCustomizer { definition -> definition.isPrimary = true },
+        )
+        registry.registerBean(
+            ORDERING_REPOSITORY_BEAN_NAME,
+            BookmarkOrderingRepository::class.java,
+            Supplier { orderingRepository },
+            BeanDefinitionCustomizer { definition -> definition.isPrimary = true },
+        )
+        registry.registerBean(
+            UNION_QUERY_BEAN_NAME,
+            BookmarksUnionQuery::class.java,
+            Supplier { unionQuery },
+            BeanDefinitionCustomizer { definition -> definition.isPrimary = true },
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // Dispatch
+    // -------------------------------------------------------------------------------------
+
+    /**
+     * Issues one request the way the module does in production.
+     *
+     * Four steps, the same four `BookmarksModule.handle` performs, on the calling thread: build the
+     * [HostRequest] with a prefix-relative `pathInfo`, adapt it with the production
+     * `HostServletRequest`, call `service` on the real `DispatcherServlet`, and convert the captured
+     * response with the production `HostServletResponse`. No shortcut exists past any of the four.
+     *
+     * @param method one of `GET`, `POST`, `PUT` or `DELETE` -- or anything else, for the unmatched-method
+     *   contract.
+     * @param pathInfo already relative to `/api/bookmark`, as `handlers.clj:18-25` rewrites it.
+     * @param jsonBody the request entity; when non-null a JSON content type is sent with it, because
+     *   without one no message converter would be selected.
+     * @param queryString the raw query string, or null.
+     */
+    private fun dispatch(
+        method: String,
+        pathInfo: String,
+        jsonBody: String? = null,
+        queryString: String? = null,
+    ): HostResponse {
+        val headers: Map<String, List<String>> = if (jsonBody == null) {
+            emptyMap()
+        } else {
+            mapOf(REQUEST_CONTENT_TYPE_HEADER to listOf(REQUEST_JSON_CONTENT_TYPE))
+        }
+        val request = HostRequest(
+            method,
+            pathInfo,
+            queryString,
+            headers,
+            ByteArrayInputStream(jsonBody?.encodeToByteArray() ?: ByteArray(0)),
+        )
+        val servletRequest = HostServletRequest(request, moduleServletContext)
+        val servletResponse = HostServletResponse()
+        dispatcherServlet.service(servletRequest, servletResponse)
+        return servletResponse.toHostResponse()
+    }
+
+    /** `GET /api/bookmark`, in its prefix-relative form. */
+    private fun getBookmarks(): HostResponse = dispatch(METHOD_GET, LIST_PATH)
+
+    /** `POST /api/bookmark/{model}/{id}` for one target. */
+    private fun postBookmark(target: TargetKind, itemId: Long): HostResponse =
+        dispatch(METHOD_POST, itemPathOf(target, itemId))
+
+    /** `DELETE /api/bookmark/{model}/{id}` for one target. */
+    private fun deleteBookmark(target: TargetKind, itemId: Long): HostResponse =
+        dispatch(METHOD_DELETE, itemPathOf(target, itemId))
+
+    /** `PUT /api/bookmark/ordering` with the supplied `(type, item_id)` pairs, in order. */
+    private fun putOrdering(vararg entries: Pair<String, Long>): HostResponse =
+        dispatch(METHOD_PUT, ORDERING_PATH, orderingsBody(*entries))
+
+    /** The prefix-relative item path for a target, built from the wire vocabulary the module publishes. */
+    private fun itemPathOf(target: TargetKind, itemId: Long): String =
+        "/" + BookmarkTargets.wireNameOf(target) + "/" + itemId
+
+    /** A `PUT /ordering` body carrying the supplied pairs in the supplied order. */
+    private fun orderingsBody(vararg entries: Pair<String, Long>): String =
+        entries.joinToString(separator = ",", prefix = "{\"orderings\":[", postfix = "]}") { entry ->
+            "{\"type\":\"" + entry.first + "\",\"item_id\":" + entry.second + "}"
+        }
+
+    // -------------------------------------------------------------------------------------
+    // Seeding -- the equivalent of `mt/with-temp` plus `bookmark-models`
+    // -------------------------------------------------------------------------------------
+
+    /**
+     * Seeds a card, defaulting to the fixture at `api_test.clj:15` -- named, `area`-displayed, a question.
+     *
+     * `description` takes no parameter because no retained fixture sets one on a card: every card in
+     * `api_test.clj` is created without a description, and the assertion that depends on that -- a
+     * null-valued key being dropped from the wire -- is served by the default rather than by an argument.
+     */
+    private fun seedCard(
+        itemId: Long = CARD_ID,
+        name: String = "Test Card",
+        cardType: String? = CARD_TYPE_QUESTION,
+        display: String? = "area",
+        archived: Boolean = false,
+    ) = db.putItem(
+        TargetKind.CARD,
+        itemId,
+        ItemRecord(name = name, archived = archived, cardType = cardType, display = display),
+    )
+
+    /** Seeds a dashboard, defaulting to the fixture at `api_test.clj:16`. */
+    private fun seedDashboard(
+        itemId: Long = DASHBOARD_ID,
+        name: String = "Test Dashboard",
+        archived: Boolean = false,
+    ) = db.putItem(TargetKind.DASHBOARD, itemId, ItemRecord(name = name, archived = archived))
+
+    /** Seeds a collection, defaulting to the fixture at `api_test.clj:14`. */
+    private fun seedCollection(
+        itemId: Long = COLLECTION_ID,
+        name: String = "Test Collection",
+        archived: Boolean = false,
+        remoteSynced: Boolean? = null,
+        authorityLevel: String? = null,
+    ) = db.putItem(
+        TargetKind.COLLECTION,
+        itemId,
+        ItemRecord(
+            name = name,
+            archived = archived,
+            authorityLevel = authorityLevel,
+            remoteSynced = remoteSynced,
+        ),
+    )
+
+    /** Seeds a document, defaulting to the fixture at `api_test.clj:170`. */
+    private fun seedDocument(
+        itemId: Long = DOCUMENT_ID,
+        name: String = "Test Document",
+        archived: Boolean = false,
+    ) = db.putItem(TargetKind.DOCUMENT, itemId, ItemRecord(name = name, archived = archived))
+
+    /** Seeds an exploration, defaulting to the fixture at `api_test.clj:209`. */
+    private fun seedExploration(
+        itemId: Long = EXPLORATION_ID,
+        name: String = "Test Exploration",
+        archived: Boolean = false,
+    ) = db.putItem(TargetKind.EXPLORATION, itemId, ItemRecord(name = name, archived = archived))
+
+    /** Seeds one item of the given target with its default fixture, and returns the id used. */
+    private fun seedItem(target: TargetKind, archived: Boolean = false): Long = when (target) {
+        TargetKind.CARD -> CARD_ID.also { seedCard(archived = archived) }
+        TargetKind.DASHBOARD -> DASHBOARD_ID.also { seedDashboard(archived = archived) }
+        TargetKind.COLLECTION -> COLLECTION_ID.also { seedCollection(archived = archived) }
+        TargetKind.DOCUMENT -> DOCUMENT_ID.also { seedDocument(archived = archived) }
+        TargetKind.EXPLORATION -> EXPLORATION_ID.also { seedExploration(archived = archived) }
+    }
+
+    /**
+     * Inserts a bookmark row straight into the store, bypassing the API.
+     *
+     * The faithful equivalent of `bookmark-models` (`api_test.clj:88-117`), which issues `t2/insert!`
+     * rather than driving `POST`.
+     */
+    private fun seedBookmark(target: TargetKind, itemId: Long) =
+        db.seedBookmark(ACTING_USER_ID.toLong(), target, itemId)
+
+    // -------------------------------------------------------------------------------------
+    // Reading a response
+    // -------------------------------------------------------------------------------------
+
+    /** The parsed body of a JSON object response, with its keys in wire order. */
+    private fun jsonObject(response: HostResponse): Map<String, Any?> {
+        val parsed = parseBody(response)
+        if (parsed !is Map<*, *>) {
+            fail("Expected a JSON object body but parsed a ${describe(parsed)}: ${bodyText(response)}")
+        }
+        val members = LinkedHashMap<String, Any?>(parsed.size)
+        parsed.forEach { (key, value) -> members[key.toString()] = value }
+        return members
+    }
+
+    /** The parsed body of a JSON array of objects, in wire order. */
+    private fun jsonArray(response: HostResponse): List<Map<String, Any?>> {
+        val parsed = parseBody(response)
+        if (parsed !is List<*>) {
+            fail("Expected a JSON array body but parsed a ${describe(parsed)}: ${bodyText(response)}")
+        }
+        return parsed.map { element ->
+            if (element !is Map<*, *>) {
+                fail("Expected every array element to be a JSON object, found a ${describe(element)}.")
+            }
+            val members = LinkedHashMap<String, Any?>(element.size)
+            element.forEach { (key, value) -> members[key.toString()] = value }
+            members
+        }
+    }
+
+    private fun parseBody(response: HostResponse): Any? {
+        val body = response.body ?: fail(
+            "The response carries no body at all, so there is nothing to parse (status ${response.status}).",
+        )
+        return json.readValue(body, Any::class.java)
+    }
+
+    /** The response body decoded as text, or the empty string when there is none. */
+    private fun bodyText(response: HostResponse): String = response.body?.decodeToString().orEmpty()
+
+    /** The `Content-Type` values the response emitted, or null when it emitted none. */
+    private fun contentTypeOf(response: HostResponse): List<String>? =
+        response.headers[HostServletResponse.CONTENT_TYPE_HEADER]
+
+    /** The `type` of every row of a list response, in wire order. */
+    private fun typesOf(response: HostResponse): List<String> =
+        jsonArray(response).map { row -> stringAt(row, WIRE_KEY_TYPE) }
+
+    /** The first row of a list response whose `type` is [type], or a failure naming what was there. */
+    private fun rowOfType(response: HostResponse, type: String): Map<String, Any?> {
+        val rows = jsonArray(response)
+        return rows.firstOrNull { row -> row[WIRE_KEY_TYPE] == type } ?: fail(
+            "No row of type '$type' in the list response; it carried ${rows.size} row(s) of type " +
+                "${rows.map { row -> row[WIRE_KEY_TYPE] }}.",
+        )
+    }
+
+    /** The rows of a list response whose `type` is [type]. */
+    private fun rowsOfType(response: HostResponse, type: String): List<Map<String, Any?>> =
+        jsonArray(response).filter { row -> row[WIRE_KEY_TYPE] == type }
+
+    /** A member asserted to be a JSON number, returned as a `Long`. */
+    private fun numberAt(members: Map<String, Any?>, key: String): Long {
+        val value = members[key]
+        if (value !is Number) {
+            fail("'$key' must be a JSON number, found ${describe(value)} in $members.")
+        }
+        return value.toLong()
+    }
+
+    /** A member asserted to be a JSON string. */
+    private fun stringAt(members: Map<String, Any?>, key: String): String {
+        val value = members[key]
+        if (value !is String) {
+            fail("'$key' must be a JSON string, found ${describe(value)} in $members.")
+        }
+        return value
+    }
+
+    /** A nested JSON object member, for the two projections of a validation body. */
+    private fun objectAt(members: Map<String, Any?>, key: String): Map<String, Any?> {
+        val value = members[key]
+        if (value !is Map<*, *>) {
+            fail("'$key' must be a JSON object, found ${describe(value)} in $members.")
+        }
+        val nested = LinkedHashMap<String, Any?>(value.size)
+        value.forEach { (nestedKey, nestedValue) -> nested[nestedKey.toString()] = nestedValue }
+        return nested
+    }
+
+    /** A human description of a parsed JSON value, for a failure message. */
+    private fun describe(value: Any?): String =
+        if (value == null) "null" else value.javaClass.simpleName + " (" + value + ")"
+
+    /** The methods an `Allow` header names, as a set, since the header's own order is not a contract. */
+    private fun allowedMethodsOf(response: HostResponse): Set<String> =
+        response.headers.entries
+            .firstOrNull { entry -> entry.key.equals(ALLOW_HEADER, ignoreCase = true) }
+            ?.value
+            ?.flatMap { value -> value.split(',') }
+            ?.map { method -> method.trim().uppercase(Locale.ROOT) }
+            ?.filter { method -> method.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
+
+    // =====================================================================================
+    // Route resolution -- asserted directly, for all four routes
+    //
+    // `-route-map-handler` rewrites `:path-info` to the remainder *before* invoking the handler
+    // (`handlers.clj:18-25`), so a mapping written against the absolute `/api/bookmark/...` form
+    // answers 404 on every endpoint at once (AAP section 0.7.4). Each route is therefore asserted by
+    // the collaborator it must reach, not by a status alone.
+    // =====================================================================================
+
+    @Test
+    @DisplayName("route: GET \"/\" resolves to the list handler, which reaches the union query")
+    fun getRootPathResolvesToTheListHandler() {
+        val response = getBookmarks()
+
+        assertEquals(STATUS_OK, response.status, "GET \"/\" must resolve to the list handler.")
+        assertEquals(
+            listOf(EVENT_CURRENT_USER_ID, "$EVENT_LIST_QUERY($ACTING_USER_ID)"),
+            journal.events(),
+            "The list handler resolves the principal and then asks the union query about it, and does " +
+                "nothing else.",
+        )
+    }
+
+    @Test
+    @DisplayName("route: PUT \"/ordering\" resolves to the reorder handler, which reaches the ordering repository")
+    fun putOrderingPathResolvesToTheReorderHandler() {
+        val response = putOrdering(BookmarkTargets.wireNameOf(TargetKind.CARD) to CARD_ID)
+
+        assertEquals(STATUS_NO_CONTENT, response.status, "PUT \"/ordering\" must resolve to the reorder handler.")
+        assertEquals(
+            listOf(ACTING_USER_ID.toLong() to listOf(BookmarkOrderingEntry("card", CARD_ID))),
+            orderingRepository.calls,
+            "The reorder handler must reach the ordering repository with the caller and the orderings.",
+        )
+    }
+
+    @Test
+    @DisplayName("route: POST \"/card/11\" resolves to the create handler with both path variables bound")
+    fun postItemPathResolvesToTheCreateHandlerWithModelAndId() {
+        seedCard()
+
+        val response = postBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(STATUS_OK, response.status, "POST \"/card/11\" must resolve to the create handler.")
+        assertEquals(
+            listOf(TargetKind.CARD to CARD_ID),
+            facade.readArguments,
+            "Both path variables must bind: the model selects the target and the id is the item id.",
+        )
+        assertEquals(
+            listOf(
+                EVENT_CURRENT_USER_ID,
+                "$EVENT_CHECK_READ(CARD,$CARD_ID)",
+                "$EVENT_DUPLICATE_PROBE(CARD,$CARD_ID,$ACTING_USER_ID)",
+                "$EVENT_INSERT(CARD,$CARD_ID,$ACTING_USER_ID)",
+                "$EVENT_READ_BACK(101)",
+            ),
+            journal.events(),
+            "The create sequence of `api.clj:53-58`, in order and with nothing added.",
+        )
+    }
+
+    @Test
+    @DisplayName("route: DELETE \"/card/11\" resolves to the delete handler, which reaches the repository delete")
+    fun deleteItemPathResolvesToTheDeleteHandler() {
+        seedCard()
+        seedBookmark(TargetKind.CARD, CARD_ID)
+
+        val response = deleteBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(STATUS_NO_CONTENT, response.status, "DELETE \"/card/11\" must resolve to the delete handler.")
+        assertEquals(
+            listOf(EVENT_CURRENT_USER_ID, "$EVENT_DELETE(CARD,$CARD_ID,$ACTING_USER_ID)"),
+            journal.events(),
+            "The delete handler resolves the principal and deletes by (user_id, item_id); `api.clj:64-74` " +
+                "performs no permission check and no read-back.",
+        )
+    }
+
+    @Test
+    @DisplayName("route: the module publishes exactly the four operations the scope guard matches against")
+    fun moduleOperationsArePublishedExactlyAsTheGuardMatchesThem() {
+        // Held through the SPI, because that is how the host holds it: discovery yields a ModuleHandler,
+        // so a prefix or an operation list that were visible only on the concrete class would be
+        // invisible to the guard that matches against them.
+        val module: ModuleHandler = BookmarksModule()
+
+        assertEquals("/bookmark", module.routePrefix, "The discovery key is the route prefix.")
+        assertEquals(
+            setOf("GET /", "PUT /ordering", "POST /{model}/{id}", "DELETE /{model}/{id}"),
+            module.operations.toSet(),
+            "The scope guard matches a request's method and relative path against these strings, so a " +
+                "typo " +
+                "silently changes scope granularity (AAP section 0.5.2).",
+        )
+        assertEquals(
+            module.operations.size,
+            module.operations.toSet().size,
+            "The published operations must be distinct; a duplicate would make the match ambiguous.",
+        )
+        assertEquals(4, module.operations.size, "Four operations across three paths, and no more.")
+    }
+
+    @Test
+    @DisplayName("route: an unmatched path under the prefix answers 404 and invokes no controller")
+    fun unmatchedPathUnderThePrefixIsNotAControllerInvocation() {
+        val response = dispatch(METHOD_GET, "/nope")
+
+        assertEquals(
+            STATUS_NOT_FOUND,
+            response.status,
+            "An unmatched path under the prefix must answer the module's own 404, which the scope guard " +
+                "passes " +
+                "through rather than converting into a 403 (AAP section 0.5.2). The body text is the " +
+                "differential suite's comparison, since only the composed stack can capture the retained " +
+                "answer for it.",
+        )
+        assertEquals(
+            emptyList(),
+            journal.events(),
+            "No handler matched, so no collaborator may have been reached.",
+        )
+    }
+
+    @Test
+    @DisplayName("route: an unmatched method on the item path answers 405 and invokes no controller")
+    fun unmatchedMethodOnTheItemPathIsNotAControllerInvocation() {
+        seedCard()
+
+        val response = dispatch(METHOD_GET, itemPathOf(TargetKind.CARD, CARD_ID))
+
+        assertEquals(STATUS_METHOD_NOT_ALLOWED, response.status, "The item path serves POST and DELETE only.")
+        assertEquals(
+            setOf(METHOD_POST, METHOD_DELETE),
+            allowedMethodsOf(response),
+            "The item path's two operations are what the 405 must advertise.",
+        )
+        assertEquals(emptyList(), journal.events(), "No handler matched, so no collaborator was reached.")
+    }
+
+    @Test
+    @DisplayName("route: an unmatched method on the ordering path answers 405 and invokes no controller")
+    fun unmatchedMethodOnTheOrderingPathIsNotAControllerInvocation() {
+        val response = dispatch(METHOD_POST, ORDERING_PATH, "{}")
+
+        assertEquals(STATUS_METHOD_NOT_ALLOWED, response.status, "The ordering path serves PUT only.")
+        assertEquals(
+            setOf(METHOD_PUT),
+            allowedMethodsOf(response),
+            "PUT is the ordering path's only operation.",
+        )
+        assertEquals(emptyList(), journal.events(), "No handler matched, so no collaborator was reached.")
+    }
+
+    // =====================================================================================
+    // The 31 ported assertions
+    //
+    // `bookmarks-test` (`api_test.clj:11`) -- rows 1-8
+    // =====================================================================================
+
+    @Test
+    @DisplayName("bookmarks-test :18 -- POST collection returns the raw row carrying collection_id")
+    fun postCollectionBookmarkReturnsCollectionId() {
+        seedCollection()
+
+        val response = postBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+
+        assertEquals(STATUS_OK, response.status)
+        assertEquals(
+            COLLECTION_ID,
+            numberAt(jsonObject(response), BookmarkRowDto.COLLECTION_ID_COLUMN),
+            "`api_test.clj:18` reads :collection_id straight off the POST response, so the endpoint must " +
+                "return the raw inserted row rather than a normalized result.",
+        )
+    }
+
+    @Test
+    @DisplayName("bookmarks-test :22 -- POST card returns the raw row carrying card_id")
+    fun postCardBookmarkReturnsCardId() {
+        seedCard()
+
+        val response = postBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(STATUS_OK, response.status)
+        assertEquals(
+            CARD_ID,
+            numberAt(jsonObject(response), BookmarkRowDto.CARD_ID_COLUMN),
+            "`api_test.clj:22` reads :card_id straight off the POST response.",
+        )
+    }
+
+    @Test
+    @DisplayName("bookmarks-test :29 -- the card row in the list carries the display key")
+    fun getCardBookmarkContainsDisplayKey() {
+        seedCollection()
+        seedCard()
+        postBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+        postBookmark(TargetKind.CARD, CARD_ID)
+
+        val cardRow = rowOfType(getBookmarks(), BookmarkTargets.wireNameOf(TargetKind.CARD))
+
+        assertTrue(
+            cardRow.containsKey(WIRE_KEY_DISPLAY),
+            "`api_test.clj:29` asserts key PRESENCE with contains?, so the NON_NULL omission is observable " +
+                "behaviour: the fixture card at `api_test.clj:15` carries :display \"area\", which is why " +
+                "the key is here at all.",
+        )
+        assertEquals("area", cardRow[WIRE_KEY_DISPLAY], "The key must carry the card's own display.")
+    }
+
+    @Test
+    @DisplayName("bookmarks-test :31 -- the card row in the list carries the type key")
+    fun getCardBookmarkContainsTypeKey() {
+        seedCollection()
+        seedCard()
+        postBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+        postBookmark(TargetKind.CARD, CARD_ID)
+
+        val cardRow = rowOfType(getBookmarks(), BookmarkTargets.wireNameOf(TargetKind.CARD))
+
+        assertTrue(cardRow.containsKey(WIRE_KEY_TYPE), "`api_test.clj:31` asserts the :type key is present.")
+        assertEquals("card", cardRow[WIRE_KEY_TYPE], "It carries the bookmark's own wire type.")
+    }
+
+    @Test
+    @DisplayName("bookmarks-test :33 -- POST dashboard returns the raw row carrying dashboard_id")
+    fun postDashboardBookmarkReturnsDashboardId() {
+        seedDashboard()
+
+        val response = postBookmark(TargetKind.DASHBOARD, DASHBOARD_ID)
+
+        assertEquals(STATUS_OK, response.status)
+        assertEquals(
+            DASHBOARD_ID,
+            numberAt(jsonObject(response), BookmarkRowDto.DASHBOARD_ID_COLUMN),
+            "`api_test.clj:33` reads :dashboard_id straight off the POST response.",
+        )
+    }
+
+    @Test
+    @DisplayName("bookmarks-test :38 -- the list carries exactly the card, collection and dashboard types")
+    fun getReturnsCardCollectionAndDashboardTypes() {
+        seedCollection()
+        seedCard()
+        seedDashboard()
+        postBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+        postBookmark(TargetKind.CARD, CARD_ID)
+        postBookmark(TargetKind.DASHBOARD, DASHBOARD_ID)
+
+        assertEquals(
+            setOf("card", "collection", "dashboard"),
+            typesOf(getBookmarks()).toSet(),
+            "`api_test.clj:38` asserts the set of :type values is exactly these three.",
+        )
+    }
+
+    @Test
+    @DisplayName("bookmarks-test :42 -- after deleting the card bookmark the list carries collection and dashboard")
+    fun getOmitsCardAfterCardBookmarkDeleted() {
+        seedCollection()
+        seedCard()
+        seedDashboard()
+        postBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+        postBookmark(TargetKind.CARD, CARD_ID)
+        postBookmark(TargetKind.DASHBOARD, DASHBOARD_ID)
+
+        assertEquals(
+            STATUS_NO_CONTENT,
+            deleteBookmark(TargetKind.CARD, CARD_ID).status,
+            "The delete at `api_test.clj:41` answers 204.",
+        )
+        assertEquals(
+            setOf("collection", "dashboard"),
+            typesOf(getBookmarks()).toSet(),
+            "`api_test.clj:42` asserts the card is gone and the other two remain.",
+        )
+    }
+
+    @Test
+    @DisplayName("bookmarks-test :48 -- after deleting all three bookmarks the list is empty")
+    fun getReturnsNoTypesAfterAllBookmarksDeleted() {
+        seedCollection()
+        seedCard()
+        seedDashboard()
+        postBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+        postBookmark(TargetKind.CARD, CARD_ID)
+        postBookmark(TargetKind.DASHBOARD, DASHBOARD_ID)
+
+        deleteBookmark(TargetKind.CARD, CARD_ID)
+        deleteBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+        deleteBookmark(TargetKind.DASHBOARD, DASHBOARD_ID)
+
+        assertEquals(
+            emptySet(),
+            typesOf(getBookmarks()).toSet(),
+            "`api_test.clj:48` asserts the set of :type values is empty after the deletes at :41, :46 and :47.",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `bookmark-requires-only-read-perms-test` (`api_test.clj:62`) -- row 10
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("bookmark-requires-only-read-perms-test :68 -- a read-only principal may create a card bookmark")
+    fun postCardBookmarkSucceedsWithCollectionReadOnlyPerms() {
+        seedCard()
+        facade.scriptedRead = AccessResult.Allowed
+
+        val response = postBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(STATUS_OK, response.status, "`api_test.clj:68` asserts a non-nil 200 response.")
+        assertEquals(
+            CARD_ID,
+            numberAt(jsonObject(response), BookmarkRowDto.CARD_ID_COLUMN),
+            "The response is the raw inserted row, so it is non-nil in the sense the retained some? asserts.",
+        )
+        assertEquals(
+            0,
+            journal.countOf(EVENT_CHECK_WRITE),
+            "Read access alone suffices: the retained handler calls read-check and never can-write? " +
+                "(`api.clj:53-54`, AAP section 0.9.3 C-7), which is exactly why a collection-read grant is enough.",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `bookmark-card-type-tracks-current-card-type-test` (`api_test.clj:80`) -- rows 13-14
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("bookmark-card-type-tracks-current-card-type-test :84 -- card_type is the string \"question\"")
+    fun getCardTypeIsQuestionForNewCard() {
+        seedCard(name = "My Card", cardType = CARD_TYPE_QUESTION, display = null)
+        postBookmark(TargetKind.CARD, CARD_ID)
+
+        val rows = jsonArray(getBookmarks())
+
+        assertEquals(1, rows.size, "One bookmark was created, so the list carries one row.")
+        assertEquals(
+            CARD_TYPE_QUESTION,
+            stringAt(rows.first(), WIRE_KEY_CARD_TYPE),
+            "`api_test.clj:84` asserts the plain lowercase string, never a keyword rendering and never an enum.",
+        )
+    }
+
+    @Test
+    @DisplayName(
+        "bookmark-card-type-tracks-current-card-type-test :86 -- card_type becomes \"model\" with the card",
+    )
+    fun getCardTypeBecomesModelWhenCardTypeChanges() {
+        seedCard(name = "My Card", cardType = CARD_TYPE_QUESTION, display = null)
+        postBookmark(TargetKind.CARD, CARD_ID)
+
+        db.updateItem(TargetKind.CARD, CARD_ID) { card -> card.copy(cardType = CARD_TYPE_MODEL) }
+
+        val rows = jsonArray(getBookmarks())
+
+        assertEquals(1, rows.size, "The bookmark survives the card's own change.")
+        assertEquals(
+            CARD_TYPE_MODEL,
+            stringAt(rows.first(), WIRE_KEY_CARD_TYPE),
+            "`api_test.clj:86` asserts the list reports the card's CURRENT type after the update at :85, " +
+                "which is a property of the join rather than of the stored bookmark row.",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `synced-collection-bookmark-test` (`api_test.clj:119`) -- row 15
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("synced-collection-bookmark-test :123 -- a remote-synced collection reports is_remote_synced true")
+    fun getReportsIsRemoteSyncedTrueForSyncedCollection() {
+        seedCollection(name = "Synced", remoteSynced = true)
+        seedBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+
+        val syncedRow = jsonArray(getBookmarks()).firstOrNull { row -> row[WIRE_KEY_NAME] == "Synced" }
+            ?: fail("No row named 'Synced' in the list response.")
+
+        assertEquals(
+            true,
+            syncedRow[WIRE_KEY_IS_REMOTE_SYNCED],
+            "`api_test.clj:123` asserts strict true?, so the value must be the JSON boolean true and not " +
+                "merely something truthy.",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `bookmarks-on-archived-items-test` (`api_test.clj:128`) -- row 16
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("bookmarks-on-archived-items-test :136 -- bookmarks of archived items are absent from the list")
+    fun getOmitsBookmarksOfArchivedItems() {
+        seedCollection(archived = true)
+        seedCard(archived = true)
+        seedDashboard(archived = true)
+        seedBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+        seedBookmark(TargetKind.CARD, CARD_ID)
+        seedBookmark(TargetKind.DASHBOARD, DASHBOARD_ID)
+
+        assertEquals(
+            emptySet(),
+            typesOf(getBookmarks()).toSet(),
+            "`api_test.clj:136` asserts the set of :type values is empty when all three bookmarked items " +
+                "are archived; the rows exist, the archived predicate excludes them.",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `bookmarks-ordering-test` (`api_test.clj:141`) -- rows 17-20
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("bookmarks-ordering-test :149 -- PUT /ordering answers 204 with a null body")
+    fun putOrderingReturns204WithNullBody() {
+        seedOrderingFixture()
+
+        val response = putOrdering(
+            "dashboard" to DASHBOARD_ID,
+            "card" to CARD_ID,
+            "collection" to COLLECTION_ID,
+        )
+
+        assertEquals(STATUS_NO_CONTENT, response.status, "`api_test.clj:150` drives :put 204.")
+        assertNull(
+            response.body,
+            "`api_test.clj:149` asserts the body is nil, and `api/generic-204-no-content` is literally " +
+                "{:status 204, :body nil} (`api/common.clj:310-312`). A null body and an empty array are " +
+                "different answers, and the difference is the parity contract.",
+        )
+    }
+
+    @Test
+    @DisplayName("bookmarks-ordering-test :154 -- the list honours the ordering dashboard, card, collection")
+    fun getHonoursOrderingDashboardCardCollection() {
+        seedOrderingFixture()
+
+        putOrdering("dashboard" to DASHBOARD_ID, "card" to CARD_ID, "collection" to COLLECTION_ID)
+
+        assertEquals(
+            listOf("dashboard", "card", "collection"),
+            typesOf(getBookmarks()),
+            "`api_test.clj:154` asserts the list's :type sequence is exactly the order just written.",
+        )
+    }
+
+    @Test
+    @DisplayName("bookmarks-ordering-test :158 -- a re-order also answers 204 with a null body")
+    fun putReorderingReturns204WithNullBody() {
+        seedOrderingFixture()
+        putOrdering("dashboard" to DASHBOARD_ID, "card" to CARD_ID, "collection" to COLLECTION_ID)
+
+        val response = putOrdering(
+            "card" to CARD_ID,
+            "collection" to COLLECTION_ID,
+            "dashboard" to DASHBOARD_ID,
+        )
+
+        assertEquals(STATUS_NO_CONTENT, response.status, "`api_test.clj:159` drives :put 204 a second time.")
+        assertNull(response.body, "`api_test.clj:158` asserts the re-order body is nil too.")
+    }
+
+    @Test
+    @DisplayName("bookmarks-ordering-test :163 -- a re-order replaces the previous ordering rather than adding to it")
+    fun getHonoursReorderingCardCollectionDashboard() {
+        seedOrderingFixture()
+        putOrdering("dashboard" to DASHBOARD_ID, "card" to CARD_ID, "collection" to COLLECTION_ID)
+
+        putOrdering("card" to CARD_ID, "collection" to COLLECTION_ID, "dashboard" to DASHBOARD_ID)
+
+        assertEquals(
+            listOf("card", "collection", "dashboard"),
+            typesOf(getBookmarks()),
+            "`api_test.clj:163` asserts the new order, which proves the replacement REPLACES: an append " +
+                "would leave the first ordering's positions in force.",
+        )
+        assertEquals(
+            listOf(
+                BookmarkOrderingEntry("card", CARD_ID),
+                BookmarkOrderingEntry("collection", COLLECTION_ID),
+                BookmarkOrderingEntry("dashboard", DASHBOARD_ID),
+            ),
+            db.orderingOf(ACTING_USER_ID.toLong()),
+            "Only the second request's rows survive; `save-ordering!` deletes every row for the caller " +
+                "before inserting (`models/bookmark.clj:180-187`).",
+        )
+    }
+
+    /** The three bookmarked items `bookmarks-ordering-test` establishes with `bookmark-models` at :147. */
+    private fun seedOrderingFixture() {
+        seedCollection()
+        seedCard(display = null)
+        seedDashboard()
+        seedBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+        seedBookmark(TargetKind.CARD, CARD_ID)
+        seedBookmark(TargetKind.DASHBOARD, DASHBOARD_ID)
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `document-bookmarks-test` (`api_test.clj:167`) -- rows 21-26
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("document-bookmarks-test :172 -- POST document returns the raw row carrying document_id")
+    fun postDocumentBookmarkReturnsDocumentId() {
+        seedDocument()
+
+        val response = postBookmark(TargetKind.DOCUMENT, DOCUMENT_ID)
+
+        assertEquals(STATUS_OK, response.status)
+        assertEquals(
+            DOCUMENT_ID,
+            numberAt(jsonObject(response), BookmarkRowDto.DOCUMENT_ID_COLUMN),
+            "`api_test.clj:172` reads :document_id straight off the POST response.",
+        )
+    }
+
+    @Test
+    @DisplayName("document-bookmarks-test :178 -- a document row is present in the list")
+    fun getIncludesDocumentBookmark() {
+        seedDocument()
+        postBookmark(TargetKind.DOCUMENT, DOCUMENT_ID)
+
+        assertEquals(
+            1,
+            rowsOfType(getBookmarks(), "document").size,
+            "`api_test.clj:178` asserts a row of type \"document\" is present.",
+        )
+    }
+
+    @Test
+    @DisplayName("document-bookmarks-test :179 -- the document row carries the document's name")
+    fun getDocumentBookmarkCarriesDocumentName() {
+        seedDocument(name = "Test Document")
+        postBookmark(TargetKind.DOCUMENT, DOCUMENT_ID)
+
+        assertEquals(
+            "Test Document",
+            stringAt(rowOfType(getBookmarks(), "document"), WIRE_KEY_NAME),
+            "`api_test.clj:179` asserts the joined document's name reaches the wire.",
+        )
+    }
+
+    @Test
+    @DisplayName("document-bookmarks-test :180 -- the document row carries the document's item_id")
+    fun getDocumentBookmarkCarriesDocumentItemId() {
+        seedDocument()
+        postBookmark(TargetKind.DOCUMENT, DOCUMENT_ID)
+
+        val row = rowOfType(getBookmarks(), "document")
+
+        assertEquals(
+            DOCUMENT_ID,
+            numberAt(row, WIRE_KEY_ITEM_ID),
+            "`api_test.clj:180` asserts :item_id is the document's own id.",
+        )
+        assertEquals(
+            "document-$DOCUMENT_ID",
+            stringAt(row, WIRE_KEY_ID),
+            "The compound id is \"<type>-<item_id>\" of the very same row.",
+        )
+    }
+
+    @Test
+    @DisplayName("document-bookmarks-test :183 -- no document row remains after the document bookmark is deleted")
+    fun getOmitsDocumentAfterDocumentBookmarkDeleted() {
+        seedDocument()
+        postBookmark(TargetKind.DOCUMENT, DOCUMENT_ID)
+
+        assertEquals(
+            STATUS_NO_CONTENT,
+            deleteBookmark(TargetKind.DOCUMENT, DOCUMENT_ID).status,
+            "The delete at `api_test.clj:182` answers 204.",
+        )
+        assertEquals(
+            emptyList(),
+            rowsOfType(getBookmarks(), "document"),
+            "`api_test.clj:183` asserts no \"document\" rows remain.",
+        )
+    }
+
+    @Test
+    @DisplayName("document-bookmarks-test :192 -- a document takes part in the ordering, ahead of a card")
+    fun getHonoursOrderingIncludingDocument() {
+        seedDocument()
+        seedCard(display = null)
+        seedBookmark(TargetKind.DOCUMENT, DOCUMENT_ID)
+        seedBookmark(TargetKind.CARD, CARD_ID)
+
+        putOrdering("document" to DOCUMENT_ID, "card" to CARD_ID)
+
+        assertEquals(
+            listOf("document", "card"),
+            typesOf(getBookmarks()),
+            "`api_test.clj:192` asserts the mixed-type order is exactly [\"document\" \"card\"].",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `document-bookmarks-archived-test` (`api_test.clj:195`) -- row 27
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("document-bookmarks-archived-test :203 -- an archived document's bookmark is absent from the list")
+    fun getOmitsBookmarkOfArchivedDocument() {
+        seedDocument(name = "Archived Document", archived = true)
+        seedBookmark(TargetKind.DOCUMENT, DOCUMENT_ID)
+
+        assertEquals(
+            emptyList(),
+            rowsOfType(getBookmarks(), "document"),
+            "`api_test.clj:203` asserts no \"document\" rows for a bookmarked archived document.",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `exploration-bookmarks-test` (`api_test.clj:206`) -- rows 28-33
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("exploration-bookmarks-test :211 -- POST exploration returns the raw row carrying exploration_id")
+    fun postExplorationBookmarkReturnsExplorationId() {
+        seedExploration()
+
+        val response = postBookmark(TargetKind.EXPLORATION, EXPLORATION_ID)
+
+        assertEquals(STATUS_OK, response.status)
+        assertEquals(
+            EXPLORATION_ID,
+            numberAt(jsonObject(response), BookmarkRowDto.EXPLORATION_ID_COLUMN),
+            "`api_test.clj:211` reads :exploration_id straight off the POST response.",
+        )
+    }
+
+    @Test
+    @DisplayName("exploration-bookmarks-test :217 -- an exploration row is present in the list")
+    fun getIncludesExplorationBookmark() {
+        seedExploration()
+        postBookmark(TargetKind.EXPLORATION, EXPLORATION_ID)
+
+        assertEquals(
+            1,
+            rowsOfType(getBookmarks(), "exploration").size,
+            "`api_test.clj:217` asserts a row of type \"exploration\" is present.",
+        )
+    }
+
+    @Test
+    @DisplayName("exploration-bookmarks-test :218 -- the exploration row carries the exploration's name")
+    fun getExplorationBookmarkCarriesExplorationName() {
+        seedExploration(name = "Test Exploration")
+        postBookmark(TargetKind.EXPLORATION, EXPLORATION_ID)
+
+        assertEquals(
+            "Test Exploration",
+            stringAt(rowOfType(getBookmarks(), "exploration"), WIRE_KEY_NAME),
+            "`api_test.clj:218` asserts the joined exploration's name reaches the wire.",
+        )
+    }
+
+    @Test
+    @DisplayName("exploration-bookmarks-test :219 -- the exploration row carries the exploration's item_id")
+    fun getExplorationBookmarkCarriesExplorationItemId() {
+        seedExploration()
+        postBookmark(TargetKind.EXPLORATION, EXPLORATION_ID)
+
+        val row = rowOfType(getBookmarks(), "exploration")
+
+        assertEquals(
+            EXPLORATION_ID,
+            numberAt(row, WIRE_KEY_ITEM_ID),
+            "`api_test.clj:219` asserts :item_id is the exploration's own id.",
+        )
+        assertEquals(
+            "exploration-$EXPLORATION_ID",
+            stringAt(row, WIRE_KEY_ID),
+            "The compound id is \"<type>-<item_id>\" of the very same row.",
+        )
+    }
+
+    @Test
+    @DisplayName("exploration-bookmarks-test :222 -- no exploration row remains after its bookmark is deleted")
+    fun getOmitsExplorationAfterExplorationBookmarkDeleted() {
+        seedExploration()
+        postBookmark(TargetKind.EXPLORATION, EXPLORATION_ID)
+
+        assertEquals(
+            STATUS_NO_CONTENT,
+            deleteBookmark(TargetKind.EXPLORATION, EXPLORATION_ID).status,
+            "The delete at `api_test.clj:221` answers 204.",
+        )
+        assertEquals(
+            emptyList(),
+            rowsOfType(getBookmarks(), "exploration"),
+            "`api_test.clj:222` asserts no \"exploration\" rows remain.",
+        )
+    }
+
+    @Test
+    @DisplayName("exploration-bookmarks-test :231 -- an exploration takes part in the ordering, ahead of a card")
+    fun getHonoursOrderingIncludingExploration() {
+        seedExploration()
+        seedCard(display = null)
+        seedBookmark(TargetKind.EXPLORATION, EXPLORATION_ID)
+        seedBookmark(TargetKind.CARD, CARD_ID)
+
+        putOrdering("exploration" to EXPLORATION_ID, "card" to CARD_ID)
+
+        assertEquals(
+            listOf("exploration", "card"),
+            typesOf(getBookmarks()),
+            "`api_test.clj:231` asserts the mixed-type order is exactly [\"exploration\" \"card\"].",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // `exploration-bookmarks-archived-test` (`api_test.clj:234`) -- row 34
+    // -------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("exploration-bookmarks-archived-test :242 -- an archived exploration's bookmark is absent")
+    fun getOmitsBookmarkOfArchivedExploration() {
+        seedExploration(name = "Archived Exploration", archived = true)
+        seedBookmark(TargetKind.EXPLORATION, EXPLORATION_ID)
+
+        assertEquals(
+            emptyList(),
+            rowsOfType(getBookmarks(), "exploration"),
+            "`api_test.clj:242` asserts no \"exploration\" rows for a bookmarked archived exploration.",
+        )
+    }
+
+    // =====================================================================================
+    // Failure contracts -- obligations the retained suite leaves entirely unstated
+    //
+    // All 42 round trips in `api_test.clj` assert a success status, so nothing in it constrains any
+    // error shape. Every body below is a captured one: the three frozen plain-text bodies, and the
+    // Malli-shaped validation body with its `describe` leaves, its humanized messages and its
+    // `, received: ` clause. Nothing is invented and no assertion is weakened to fit a guess.
+    // =====================================================================================
+
+    @TestFactory
+    @DisplayName("failure: a duplicate create is 400 'Bookmark already exists' for every one of the five targets")
+    fun duplicateCreateIsRejectedForEveryTargetWithTheFrozenBody(): List<DynamicTest> =
+        TargetKind.entries.map { target ->
+            DynamicTest.dynamicTest(BookmarkTargets.wireNameOf(target)) {
+                resetCollaborators()
+                val itemId = seedItem(target)
+                seedBookmark(target, itemId)
+
+                val response = postBookmark(target, itemId)
+
+                assertEquals(
+                    STATUS_BAD_REQUEST,
+                    response.status,
+                    "The pre-insert existence check runs for every target (`api.clj:55-57`).",
+                )
+                assertEquals(BODY_DUPLICATE, bodyText(response), "The frozen duplicate-create body.")
+                assertEquals(
+                    listOf(HostServletResponse.TEXT_PLAIN_CONTENT_TYPE),
+                    contentTypeOf(response),
+                    "A plain-text body, so the text arrives unquoted rather than wrapped in JSON.",
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("failure: an unknown model is 400 with the captured Malli enum body, before the handler body runs")
+    fun invalidModelIsRejectedWithTheCapturedMalliEnumBody() {
+        val response = dispatch(METHOD_POST, "/bogus/$CARD_ID")
+
+        assertEquals(STATUS_BAD_REQUEST, response.status)
+        val body = jsonObject(response)
+        assertEquals(
+            mapOf("model" to DESCRIBE_MODELS_ENUM),
+            objectAt(body, WIRE_KEY_ERRORS),
+            "The `errors` leaf is the schema's describe string: bare names, comma-separated, unquoted.",
+        )
+        assertEquals(
+            mapOf("model" to listOf(MESSAGE_MODELS_ENUM + RECEIVED_CLAUSE + "\"bogus\"")),
+            objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+            "The `specific-errors` leaf is the humanized message -- each member double-quoted, `or` " +
+                "before the last -- with the received clause appended.",
+        )
+        assertEquals(
+            emptyList(),
+            journal.events(),
+            "Malli rejects the route parameters before the handler body runs (`api.clj:50-52`), so no " +
+                "collaborator may be reached -- not even the identity lookup.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: a non-positive id is 400 with the captured PositiveInt body")
+    fun nonPositiveIdIsRejectedWithTheCapturedPositiveIntBody() {
+        val response = dispatch(METHOD_POST, "/card/0")
+
+        assertEquals(STATUS_BAD_REQUEST, response.status)
+        val body = jsonObject(response)
+        assertEquals(mapOf("id" to DESCRIBE_POSITIVE_INT), objectAt(body, WIRE_KEY_ERRORS))
+        assertEquals(
+            mapOf("id" to listOf(DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + "0")),
+            objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+            "A numeric route parameter is reported as the number it parsed to, unquoted.",
+        )
+        assertEquals(emptyList(), journal.events(), "Rejected before the handler body runs.")
+    }
+
+    @Test
+    @DisplayName("failure: a non-integer id is 400 with the captured PositiveInt body and the raw value quoted")
+    fun nonIntegerIdIsRejectedWithTheCapturedPositiveIntBody() {
+        val response = dispatch(METHOD_POST, "/card/abc")
+
+        assertEquals(STATUS_BAD_REQUEST, response.status)
+        assertEquals(
+            mapOf("id" to listOf(DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + "\"abc\"")),
+            objectAt(jsonObject(response), WIRE_KEY_SPECIFIC_ERRORS),
+            "A route parameter that is not a number at all is reported quoted, as the string it was.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: an invalid model and an invalid id aggregate into one validation body, model first")
+    fun anInvalidModelAndAnInvalidIdAggregateIntoOneValidationBody() {
+        val response = dispatch(METHOD_POST, "/bogus/0")
+
+        assertEquals(STATUS_BAD_REQUEST, response.status)
+        val body = jsonObject(response)
+        assertEquals(
+            listOf("model", "id"),
+            objectAt(body, WIRE_KEY_ERRORS).keys.toList(),
+            "Both failures are reported by ONE exception, in the schema's own parameter order.",
+        )
+        assertEquals(
+            mapOf("model" to DESCRIBE_MODELS_ENUM, "id" to DESCRIBE_POSITIVE_INT),
+            objectAt(body, WIRE_KEY_ERRORS),
+        )
+        assertEquals(
+            mapOf(
+                "model" to listOf(MESSAGE_MODELS_ENUM + RECEIVED_CLAUSE + "\"bogus\""),
+                "id" to listOf(DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + "0"),
+            ),
+            objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+        )
+    }
+
+    @Test
+    @DisplayName("failure: the validation body carries exactly the errors and specific-errors keys")
+    fun theValidationBodyCarriesExactlyTheErrorsAndSpecificErrorsKeys() {
+        val response = dispatch(METHOD_POST, "/bogus/$CARD_ID")
+
+        assertEquals(
+            setOf(WIRE_KEY_SPECIFIC_ERRORS, WIRE_KEY_ERRORS),
+            jsonObject(response).keys,
+            "Exactly two top-level keys, no more and no fewer, and the hyphen in 'specific-errors' " +
+                "survives verbatim because the module's Jackson configuration sets no naming strategy.",
+        )
+        assertEquals(
+            listOf(HostServletResponse.JSON_CONTENT_TYPE),
+            contentTypeOf(response),
+            "A validation failure answers with a JSON object, unlike the three plain-text refusals.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: an absent target is 404 with the generic not-found body")
+    fun anAbsentTargetIsFourZeroFourWithTheGenericNotFoundBody() {
+        seedCard()
+        facade.scriptedRead = AccessResult.NotFound
+
+        val response = postBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(STATUS_NOT_FOUND, response.status)
+        assertEquals(
+            BODY_NOT_FOUND,
+            bodyText(response),
+            "`check-404` throws the generic 404 (`api/common.clj:264-265`); the rendered text carries a " +
+                "single full stop and no interpolation.",
+        )
+        assertEquals(listOf(HostServletResponse.TEXT_PLAIN_CONTENT_TYPE), contentTypeOf(response))
+    }
+
+    @Test
+    @DisplayName("failure: a denied target is 403 with the generic permission-denied body")
+    fun aDeniedTargetIsFourZeroThreeWithTheGenericForbiddenBody() {
+        seedCard()
+        facade.scriptedRead = AccessResult.Denied
+
+        val response = postBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(STATUS_FORBIDDEN, response.status)
+        assertEquals(
+            BODY_FORBIDDEN,
+            bodyText(response),
+            "`check-403` throws the generic 403 (`api/common.clj:282-283`); the doubled apostrophe there " +
+                "is ICU escaping, so the rendered text carries a single one.",
+        )
+        assertEquals(listOf(HostServletResponse.TEXT_PLAIN_CONTENT_TYPE), contentTypeOf(response))
+    }
+
+    @Test
+    @DisplayName("failure: NotFound is answered before any duplicate probe, so 404 wins over 400")
+    fun notFoundIsDecidedBeforeTheDuplicateAnswer() {
+        seedCard()
+        seedBookmark(TargetKind.CARD, CARD_ID)
+        facade.scriptedRead = AccessResult.NotFound
+
+        val response = postBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(
+            STATUS_NOT_FOUND,
+            response.status,
+            "A duplicate bookmark already exists, and the answer is still 404: `read-check` runs " +
+                "`check-404` at `api/common.clj:338` before anything else the handler body does.",
+        )
+        assertEquals(
+            0,
+            journal.countOf(EVENT_DUPLICATE_PROBE),
+            "The repository must not be consulted once the target is absent.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: Denied is answered before any duplicate probe, so 403 wins over 400")
+    fun deniedIsDecidedBeforeTheDuplicateAnswer() {
+        seedCard()
+        seedBookmark(TargetKind.CARD, CARD_ID)
+        facade.scriptedRead = AccessResult.Denied
+
+        val response = postBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(
+            STATUS_FORBIDDEN,
+            response.status,
+            "`check-403` at `api/common.clj:340` runs before the handler body, so it outranks the " +
+                "duplicate 400 as well.",
+        )
+        assertEquals(0, journal.countOf(EVENT_DUPLICATE_PROBE))
+    }
+
+    @Test
+    @DisplayName("failure: a rejected collection content check is 400 carrying the original message verbatim")
+    fun collectionContentRejectionIsFourHundredWithTheOriginalMessage() {
+        seedCollection()
+        facade.scriptedContent = ContentCheck.Rejected(CONTENT_REJECTION_MESSAGE)
+
+        val response = postBookmark(TargetKind.COLLECTION, COLLECTION_ID)
+
+        assertEquals(
+            STATUS_BAD_REQUEST,
+            response.status,
+            "The enterprise implementation throws ex-info with :status-code 400, so this is a 400 and not " +
+                "a 403 -- folding it into the permission result would have lost both the status and the text.",
+        )
+        assertEquals(
+            CONTENT_REJECTION_MESSAGE,
+            bodyText(response),
+            "The message is propagated from ex-message, never matched against a known set and never " +
+                "read from ex-data, which carries only the status.",
+        )
+        assertEquals(listOf(HostServletResponse.TEXT_PLAIN_CONTENT_TYPE), contentTypeOf(response))
+        assertEquals(
+            listOf(COLLECTION_ID),
+            facade.contentArguments,
+            "The operation is asked about the collection id alone; the content type is fixed at this call " +
+                "site and never crosses the boundary.",
+        )
+    }
+
+    @TestFactory
+    @DisplayName("failure: the collection content validation runs for the collection target and for no other")
+    fun theContentValidationRunsForCollectionTargetsOnly(): List<DynamicTest> =
+        TargetKind.entries.map { target ->
+            DynamicTest.dynamicTest(BookmarkTargets.wireNameOf(target)) {
+                resetCollaborators()
+                val itemId = seedItem(target)
+
+                assertEquals(STATUS_OK, postBookmark(target, itemId).status)
+
+                val expected = if (target == TargetKind.COLLECTION) listOf(itemId) else emptyList()
+                assertEquals(
+                    expected,
+                    facade.contentArguments,
+                    "`check-allowed-content` is hooked onto :model/CollectionBookmark alone " +
+                        "(`models/bookmark.clj:189-195`), so the other four targets must never reach it.",
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("failure: the POST row carries exactly four members, numeric ids and a string timestamp")
+    fun thePostRowCarriesExactlyFourMembersWithNumericIdsAndAStringTimestamp() {
+        seedCard()
+
+        val body = jsonObject(postBookmark(TargetKind.CARD, CARD_ID))
+
+        assertEquals(
+            setOf(WIRE_KEY_ID, WIRE_KEY_USER_ID, BookmarkRowDto.CARD_ID_COLUMN, WIRE_KEY_CREATED_AT),
+            body.keys,
+            "The raw inserted row is the surrogate id, the owner, the ONE item-id column of this target " +
+                "and the timestamp -- and nothing else. Parity is on the whole key set, not merely on the " +
+                "presence of `id` that `bookmark.ts:30-35` consumes.",
+        )
+        assertEquals(101L, numberAt(body, WIRE_KEY_ID), "The surrogate key, as a JSON number.")
+        assertEquals(ACTING_USER_ID.toLong(), numberAt(body, WIRE_KEY_USER_ID), "The owner, as a JSON number.")
+        assertEquals(
+            CARD_ID,
+            numberAt(body, BookmarkRowDto.CARD_ID_COLUMN),
+            "The item id is a JSON number: the `card_id?: string` annotation at " +
+                "`metabase-types/api/bookmark.ts:24` is stale and is not the authority.",
+        )
+        assertEquals(
+            "2026-05-01T12:00:00Z",
+            stringAt(body, WIRE_KEY_CREATED_AT),
+            "A zoned column renders as an ISO-8601 STRING with its offset, which is what the retained " +
+                "response carries.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: DELETE answers 204 with an empty body whether or not a row matched")
+    fun deleteAnswersTwoZeroFourWhetherOrNotARowMatched() {
+        seedCard()
+        seedBookmark(TargetKind.CARD, CARD_ID)
+
+        val matched = deleteBookmark(TargetKind.CARD, CARD_ID)
+        val unmatched = deleteBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(STATUS_NO_CONTENT, matched.status, "A row matched, and the answer is 204.")
+        assertEquals(STATUS_NO_CONTENT, unmatched.status, "No row matched, and the answer is still 204.")
+        assertNull(matched.body, "The 204 body is null, not an empty array (`api/common.clj:310-312`).")
+        assertNull(unmatched.body, "Likewise when nothing was deleted.")
+        assertEquals(
+            2,
+            journal.countOf(EVENT_DELETE),
+            "Both requests reached the repository; the row count it reported was never inspected.",
+        )
+        assertEquals(
+            0,
+            journal.countOf(EVENT_CHECK_READ),
+            "`api.clj:64-74` performs NO permission check on delete; the statement is scoped by user_id " +
+                "instead. Adding one would change observable behaviour (AAP section 0.9.3 C-7).",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: no endpoint ever asks the facade for write access")
+    fun noEndpointEverAsksTheFacadeForWriteAccess() {
+        seedCard()
+
+        postBookmark(TargetKind.CARD, CARD_ID)
+        getBookmarks()
+        putOrdering("card" to CARD_ID)
+        deleteBookmark(TargetKind.CARD, CARD_ID)
+        dispatch(METHOD_POST, "/bogus/$CARD_ID")
+
+        assertEquals(
+            0,
+            journal.countOf(EVENT_CHECK_WRITE),
+            "`can-write?` is never invoked by any /api/bookmark code path. The boundary declares the " +
+                "operation because the request named it, and the parity matrix asserts it, but the port " +
+                "reproduces the current enforcement exactly -- including its absence (AAP section 0.9.3 C-7).",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: an empty orderings list reaches the repository as an empty replacement")
+    fun anEmptyOrderingsListReachesTheRepositoryAsAnEmptyReplacement() {
+        seedOrderingFixture()
+        putOrdering("card" to CARD_ID)
+
+        val response = dispatch(METHOD_PUT, ORDERING_PATH, "{\"orderings\":[]}")
+
+        assertEquals(STATUS_NO_CONTENT, response.status, "An empty list is a valid replacement, not a failure.")
+        assertNull(response.body)
+        assertEquals(
+            ACTING_USER_ID.toLong() to emptyList(),
+            orderingRepository.calls.last(),
+            "The repository is asked to replace with nothing, which is its documented no-insert path: the " +
+                "delete still happens and no row is written. The two separately committed transactions " +
+                "that implement it are asserted against a real engine in backend/module-verification.",
+        )
+        assertEquals(
+            emptyList(),
+            db.orderingOf(ACTING_USER_ID.toLong()),
+            "The previously written ordering is gone, which is what makes the delete observable.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: a missing orderings key is 400 with the captured missing-required-key body")
+    fun aMissingOrderingsKeyIsTranslatedIntoTheMalliMissingKeyBody() {
+        val response = dispatch(METHOD_PUT, ORDERING_PATH, "{}")
+
+        assertEquals(STATUS_BAD_REQUEST, response.status)
+        val body = jsonObject(response)
+        assertEquals(mapOf("orderings" to DESCRIBE_ORDERINGS), objectAt(body, WIRE_KEY_ERRORS))
+        assertEquals(
+            mapOf("orderings" to listOf(MESSAGE_MISSING_REQUIRED_KEY + RECEIVED_CLAUSE + "nil")),
+            objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+            "An absent key is reported as `missing required key`, distinct from a present-but-wrong value.",
+        )
+        assertEquals(
+            0,
+            journal.countOf(EVENT_REPLACE_ORDERING),
+            "The body never bound, so nothing reached the repository.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: an orderings value of the wrong type is 400 with the captured invalid-type body")
+    fun anOrderingsValueOfTheWrongTypeIsTranslatedIntoTheMalliInvalidTypeBody() {
+        val response = dispatch(METHOD_PUT, ORDERING_PATH, "{\"orderings\":\"nope\"}")
+
+        assertEquals(STATUS_BAD_REQUEST, response.status)
+        val body = jsonObject(response)
+        assertEquals(mapOf("orderings" to DESCRIBE_ORDERINGS), objectAt(body, WIRE_KEY_ERRORS))
+        assertEquals(
+            mapOf("orderings" to listOf(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "nil")),
+            objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+            "A value of the wrong shape is reported as `invalid type` at the same path, which is the one " +
+                "translation path the unreadable-body handler feeds.",
+        )
+        assertEquals(0, journal.countOf(EVENT_REPLACE_ORDERING))
+    }
+
+    @Test
+    @DisplayName("failure: an invalid ordering element is reported at its indexed path, through the @Valid cascade")
+    fun anInvalidOrderingElementIsReportedAtItsIndexedPath() {
+        val response = dispatch(
+            METHOD_PUT,
+            ORDERING_PATH,
+            "{\"orderings\":[{\"type\":\"bogus\",\"item_id\":0}]}",
+        )
+
+        assertEquals(STATUS_BAD_REQUEST, response.status)
+        val body = jsonObject(response)
+        assertEquals(
+            mapOf(
+                "orderings" to mapOf(
+                    "type" to DESCRIBE_MODELS_ENUM,
+                    "item_id" to DESCRIBE_POSITIVE_INT,
+                ),
+            ),
+            objectAt(body, WIRE_KEY_ERRORS),
+            "The `errors` projection drops list indices, so an element's failures collapse onto the " +
+                "member path.",
+        )
+        assertEquals(
+            mapOf(
+                "orderings" to listOf(
+                    mapOf(
+                        "type" to listOf(MESSAGE_MODELS_ENUM + RECEIVED_CLAUSE + "\"bogus\""),
+                        "item_id" to listOf(DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + "0"),
+                    ),
+                ),
+            ),
+            objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+            "The `specific-errors` projection PRESERVES the index, so the cascade onto element 0 is " +
+                "visible -- which is the whole observable effect of the @Valid cascade onto each element.",
+        )
+        assertEquals(0, journal.countOf(EVENT_REPLACE_ORDERING))
+    }
+
+    @Test
+    @DisplayName("failure: every JSON response carries exactly the frozen JSON content type")
+    fun jsonResponsesCarryExactlyTheFrozenJsonContentType() {
+        seedCard()
+
+        assertEquals(
+            listOf(HostServletResponse.JSON_CONTENT_TYPE),
+            contentTypeOf(postBookmark(TargetKind.CARD, CARD_ID)),
+            "The create response's content type is the one literal the retained stack emits.",
+        )
+        assertEquals(
+            listOf(HostServletResponse.JSON_CONTENT_TYPE),
+            contentTypeOf(getBookmarks()),
+            "So is the list response's.",
+        )
+        assertEquals(
+            "application/json; charset=utf-8",
+            HostServletResponse.JSON_CONTENT_TYPE,
+            "The literal itself is frozen: the charset parameter's spelling, casing and position are part " +
+                "of the wire contract, not a formatting choice.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: plain-text error bodies carry the bare text/plain content type and are unquoted")
+    fun plainTextErrorBodiesCarryTheBareTextPlainContentTypeUnquoted() {
+        seedCard()
+        seedBookmark(TargetKind.CARD, CARD_ID)
+
+        val response = postBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(
+            listOf("text/plain"),
+            contentTypeOf(response),
+            "No charset parameter at all, exactly as `server/middleware/misc.clj:40` labels a string body.",
+        )
+        assertFalse(
+            bodyText(response).startsWith("\""),
+            "The body must be raw text: a String routed through the JSON converter would arrive wrapped " +
+                "in quotes, which is why the plain-text converter is verified at context start.",
+        )
+        assertEquals(BODY_DUPLICATE, bodyText(response))
+    }
+
+    @Test
+    @DisplayName("failure: a response with no body emits no Content-Type at all")
+    fun emptyBodyResponsesEmitNoContentTypeAtAll() {
+        seedCard()
+
+        val deleted = deleteBookmark(TargetKind.CARD, CARD_ID)
+        val reordered = putOrdering("card" to CARD_ID)
+
+        assertNull(contentTypeOf(deleted), "There is nothing to label, so nothing is labelled.")
+        assertNull(contentTypeOf(reordered), "Likewise for the reorder 204.")
+        assertEquals(emptyMap(), deleted.headers, "The 204 carries no header of any kind.")
+        assertEquals(emptyMap(), reordered.headers, "Nor does the reorder 204.")
+    }
+
+    @Test
+    @DisplayName("failure: no response sets Content-Length or Transfer-Encoding")
+    fun noResponseSetsContentLengthOrTransferEncoding() {
+        seedCard()
+        val responses = listOf(
+            postBookmark(TargetKind.CARD, CARD_ID),
+            getBookmarks(),
+            deleteBookmark(TargetKind.CARD, CARD_ID),
+            putOrdering("card" to CARD_ID),
+            dispatch(METHOD_POST, "/bogus/$CARD_ID"),
+        )
+
+        responses.forEach { response ->
+            val emitted = response.headers.keys.map { name -> name.lowercase(Locale.ROOT) }
+            assertFalse(
+                emitted.contains("content-length"),
+                "Content-Length is the host's to set, not the module's; found $emitted.",
+            )
+            assertFalse(
+                emitted.contains("transfer-encoding"),
+                "Transfer-Encoding likewise; found $emitted.",
+            )
+        }
+    }
+
+    @Test
+    @DisplayName("failure: GET with no bookmarks is 200 with an empty JSON array")
+    fun getWithNoBookmarksIsTwoHundredWithAnEmptyJsonArray() {
+        val response = getBookmarks()
+
+        assertEquals(STATUS_OK, response.status)
+        assertEquals(
+            "[]",
+            bodyText(response),
+            "An empty list is an empty JSON array, never null and never an object.",
+        )
+        assertEquals(emptyList(), jsonArray(response))
+    }
+
+    @Test
+    @DisplayName("failure: an unexpected failure escapes dispatch rather than becoming an error body")
+    fun anUnexpectedFailureEscapesDispatchInsteadOfBecomingAnErrorBody() {
+        facade.scriptedUserId = null
+
+        val failure = assertFailsWith<Exception> { getBookmarks() }
+
+        assertTrue(
+            causeChainOf(failure).any { throwable -> throwable is IllegalStateException },
+            "The controller advice registers no catch-all for Exception or Throwable, so an unexpected " +
+                "failure escapes DispatcherServlet.service and reaches the host's own error handling " +
+                "unchanged. Swallowing it here would have turned a retained 500 into a module-shaped body.",
+        )
+    }
+
+    @Test
+    @DisplayName("failure: a null-valued key is dropped from the list row, which is the other half of :29")
+    fun getCardBookmarkOmitsDisplayKeyWhenTheCardHasNone() {
+        seedCard(display = null)
+        postBookmark(TargetKind.CARD, CARD_ID)
+
+        val cardRow = rowOfType(getBookmarks(), "card")
+
+        assertFalse(
+            cardRow.containsKey(WIRE_KEY_DISPLAY),
+            "Key presence is observable behaviour in both directions: `api_test.clj:29` asserts the key " +
+                "IS there for a card with a display, and NON_NULL must drop it for a card without one, " +
+                "reproducing the nil-dropping of `models/bookmark.clj:50`.",
+        )
+        assertFalse(cardRow.containsKey("description"), "The same holds for every optional member.")
+        assertTrue(
+            cardRow.keys.containsAll(setOf(WIRE_KEY_ID, WIRE_KEY_TYPE, WIRE_KEY_ITEM_ID, WIRE_KEY_NAME)),
+            "The four always-present members stay present.",
+        )
+    }
+
+    // =====================================================================================
+    // The servlet adapters -- the module's highest-risk code
+    //
+    // They have no retained counterpart to diff against, and a partial HttpServletRequest fails in
+    // ways Spring reports obscurely (AAP section 0.4.5), so their coverage is carried here.
+    // =====================================================================================
+
+    @TestFactory
+    @DisplayName("adapter: all four methods travel the production dispatch route to their own status")
+    fun allFourOperationsTravelTheProductionDispatchRoute(): List<DynamicTest> {
+        val operations = listOf(
+            Triple("GET /", METHOD_GET, STATUS_OK),
+            Triple("POST /{model}/{id}", METHOD_POST, STATUS_OK),
+            Triple("DELETE /{model}/{id}", METHOD_DELETE, STATUS_NO_CONTENT),
+            Triple("PUT /ordering", METHOD_PUT, STATUS_NO_CONTENT),
+        )
+        return operations.map { (name, method, expected) ->
+            DynamicTest.dynamicTest(name) {
+                resetCollaborators()
+                seedCard()
+                val response = when (method) {
+                    METHOD_GET -> getBookmarks()
+                    METHOD_POST -> postBookmark(TargetKind.CARD, CARD_ID)
+                    METHOD_DELETE -> deleteBookmark(TargetKind.CARD, CARD_ID)
+                    else -> putOrdering("card" to CARD_ID)
+                }
+                assertEquals(expected, response.status, "$name must resolve and answer its own status.")
+                assertTrue(
+                    journal.events().isNotEmpty(),
+                    "$name must reach a collaborator, which is what proves a handler ran rather than a " +
+                        "framework default answering in its place.",
+                )
+            }
+        }
+    }
+
+    @TestFactory
+    @DisplayName("adapter: both path variables bind from the relative path, for every target")
+    fun pathVariablesBindForEveryTargetFromTheRelativePath(): List<DynamicTest> =
+        TargetKind.entries.map { target ->
+            DynamicTest.dynamicTest(BookmarkTargets.wireNameOf(target)) {
+                resetCollaborators()
+                val itemId = seedItem(target)
+
+                assertEquals(STATUS_OK, postBookmark(target, itemId).status)
+
+                assertEquals(
+                    listOf(target to itemId),
+                    facade.readArguments,
+                    "The per-request attribute map is what @PathVariable resolution reads; without it " +
+                        "neither the model nor the id would bind and this would be a 500 rather than a 200.",
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("adapter: a query string does not disturb the request adapter")
+    fun aQueryStringDoesNotDisturbTheRequestAdapter() {
+        val response = dispatch(METHOD_GET, LIST_PATH, queryString = "ignored=1&other=two")
+
+        assertEquals(
+            STATUS_OK,
+            response.status,
+            "No /api/bookmark endpoint reads a query string, and the adapter must not break on one either.",
+        )
+        assertEquals(listOf(ACTING_USER_ID), unionQuery.userIds, "The list handler still ran.")
+    }
+
+    @Test
+    @DisplayName("adapter: the reorder body is deserialized through the Kotlin constructor, in order")
+    fun theReorderBodyIsDeserializedThroughTheKotlinConstructor() {
+        val response = dispatch(
+            METHOD_PUT,
+            ORDERING_PATH,
+            "{\"orderings\":[{\"type\":\"dashboard\",\"item_id\":12},{\"type\":\"card\",\"item_id\":11}]}",
+        )
+
+        assertEquals(STATUS_NO_CONTENT, response.status)
+        assertEquals(
+            listOf(
+                ACTING_USER_ID.toLong() to listOf(
+                    BookmarkOrderingEntry("dashboard", DASHBOARD_ID),
+                    BookmarkOrderingEntry("card", CARD_ID),
+                ),
+            ),
+            orderingRepository.calls,
+            "A Kotlin data class binds through its primary constructor only when the Kotlin module is " +
+                "registered, and the elements must arrive in wire order because the order IS the ordering.",
+        )
+    }
+
+    @Test
+    @DisplayName("adapter: an empty-body response carries a null body rather than an empty array")
+    fun emptyBodyResponsesCarryANullBodyRatherThanAnEmptyArray() {
+        seedCard()
+
+        val deleted = deleteBookmark(TargetKind.CARD, CARD_ID)
+
+        assertNull(
+            deleted.body,
+            "The response adapter emits null when nothing was written. Null versus an empty array is " +
+                "itself the parity contract, because `api/generic-204-no-content` is {:status 204, :body nil}.",
+        )
+    }
+
+    @TestFactory
+    @DisplayName("adapter: every error status arrives on the HostResponse verbatim")
+    fun everyErrorStatusArrivesOnTheHostResponseVerbatim(): List<DynamicTest> {
+        val scenarios = listOf<Triple<String, () -> HostResponse, Int>>(
+            Triple("validation 400", { dispatch(METHOD_POST, "/bogus/$CARD_ID") }, STATUS_BAD_REQUEST),
+            Triple(
+                "duplicate 400",
+                {
+                    seedCard()
+                    seedBookmark(TargetKind.CARD, CARD_ID)
+                    postBookmark(TargetKind.CARD, CARD_ID)
+                },
+                STATUS_BAD_REQUEST,
+            ),
+            Triple(
+                "forbidden 403",
+                {
+                    seedCard()
+                    facade.scriptedRead = AccessResult.Denied
+                    postBookmark(TargetKind.CARD, CARD_ID)
+                },
+                STATUS_FORBIDDEN,
+            ),
+            Triple(
+                "not found 404",
+                {
+                    seedCard()
+                    facade.scriptedRead = AccessResult.NotFound
+                    postBookmark(TargetKind.CARD, CARD_ID)
+                },
+                STATUS_NOT_FOUND,
+            ),
+            Triple("unmatched path 404", { dispatch(METHOD_GET, "/nope") }, STATUS_NOT_FOUND),
+            Triple(
+                "unmatched method 405",
+                { dispatch(METHOD_GET, itemPathOf(TargetKind.CARD, CARD_ID)) },
+                STATUS_METHOD_NOT_ALLOWED,
+            ),
+        )
+        return scenarios.map { (name, request, expected) ->
+            DynamicTest.dynamicTest(name) {
+                resetCollaborators()
+                assertEquals(expected, request().status, "$name must reach the HostResponse unchanged.")
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("adapter: the request adapter refuses asynchronous dispatch outright")
+    fun theRequestAdapterRefusesAsynchronousDispatch() {
+        val request = adapterFor(METHOD_GET, LIST_PATH)
+
+        assertFalse(
+            request.isAsyncSupported,
+            "No executor, async servlet or future may sit between the Ring handler and the controller: " +
+                "the caller's thread carries the retained per-request bindings the facade reads, and a " +
+                "hand-off would lose them silently rather than loudly.",
+        )
+        assertFailsWith<IllegalStateException>("startAsync() must refuse rather than return a context") {
+            request.startAsync()
+        }
+        assertFailsWith<IllegalStateException>("the two-argument arity must refuse too") {
+            request.startAsync(request, HostServletResponse())
+        }
+        assertFailsWith<IllegalStateException>("getAsyncContext() must refuse as well") {
+            request.asyncContext
+        }
+    }
+
+    @Test
+    @DisplayName("adapter: the request reports an empty context path and servlet path")
+    fun theRequestAdapterReportsAnEmptyContextPathAndServletPath() {
+        val request = adapterFor(METHOD_POST, itemPathOf(TargetKind.CARD, CARD_ID))
+
+        assertEquals(
+            "",
+            request.contextPath,
+            "The module owns no context path: the host mounted the prefix, and claiming one here would " +
+                "make every handler mapping miss.",
+        )
+        assertEquals("", request.servletPath, "Nor does it own a servlet path.")
+    }
+
+    @Test
+    @DisplayName("adapter: the request carries the raw prefix-relative path as both URI and path info")
+    fun theRequestAdapterCarriesTheRawPrefixRelativePath() {
+        val request = adapterFor(METHOD_POST, "/card/42")
+
+        assertEquals(
+            "/card/42",
+            request.pathInfo,
+            "`-route-map-handler` rewrites :path-info to the remainder before invoking the handler " +
+                "(`handlers.clj:18-25`), so this is already relative and must stay so.",
+        )
+        assertEquals("/card/42", request.requestURI, "The request URI is the same relative form.")
+        assertEquals(METHOD_POST, request.method, "The method is carried through verbatim.")
+    }
+
+    @Test
+    @DisplayName("adapter: the module binds no port, and its DispatcherServlet was nonetheless initialized")
+    fun theModuleBindsNoPortAndItsServletWasInitialized() {
+        assertEquals(-1, NoOpWebServerFactory.NO_PORT, "A module inside the host JVM binds no listener.")
+
+        val webServerContext = moduleContext as WebServerApplicationContext
+        val webServer = requireNotNull(webServerContext.webServer) {
+            "The servlet web-server application context has no WebServer, so Boot's servlet-web " +
+                "lifecycle never completed and no servlet was initialized."
+        }
+        assertEquals(
+            NoOpWebServerFactory.NO_PORT,
+            webServer.port,
+            "Boot's servlet-web lifecycle completed against the no-op factory, so no real container was " +
+                "auto-configured in its place.",
+        )
+        assertNotNull(
+            dispatcherServlet.servletConfig,
+            "The no-op web server's start() is the one site that calls Servlet.init, and without it the " +
+                "servlet would answer the first request with no handler mappings, no message converters " +
+                "and no exception resolvers.",
+        )
+        assertEquals(
+            1,
+            moduleContext.getBeansOfType(DispatcherServlet::class.java).size,
+            "Exactly one DispatcherServlet, or which one serves a request would be undefined.",
+        )
+    }
+
+    @Test
+    @DisplayName("adapter: ModuleHandler.init is total and opens no connection")
+    fun moduleInitIsTotalAndOpensNoConnection() {
+        val module = BookmarksModule()
+        val refusingDataSource = RefusingDataSource()
+        val initJournal = CallJournal()
+
+        module.init(HostServices(RecordingFacade(initJournal), refusingDataSource))
+        try {
+            assertEquals(
+                0,
+                refusingDataSource.connectionAttempts,
+                "init must open no JDBC connection, execute no transaction and probe no schema: it is " +
+                    "reached from an unconditional top-level definition on the retained side, evaluated " +
+                    "during the release ahead-of-time sweep, where no database exists to connect to.",
+            )
+            assertEquals(
+                emptyList(),
+                initJournal.events(),
+                "Nor may init consult the boundary facade; there is no request and so no principal.",
+            )
+            val servlet = requireNotNull(module.applicationContext) {
+                "init must leave a started context behind."
+            }.getBean(DispatcherServlet::class.java)
+            assertNotNull(
+                servlet.servletConfig,
+                "init verifies the servlet was initialized and fails loudly otherwise, so a started " +
+                    "module always has a usable servlet.",
+            )
+            assertEquals(
+                STATUS_NOT_FOUND,
+                module.handle(hostRequestFor(METHOD_GET, "/nope")).status,
+                "The production handle path answers an unmatched path from the module's own context, on " +
+                    "the calling thread, with no collaborator involved.",
+            )
+            assertEquals(
+                0,
+                refusingDataSource.connectionAttempts,
+                "And still no connection after a dispatch.",
+            )
+        } finally {
+            module.applicationContext?.close()
+        }
+    }
+
+    @Test
+    @DisplayName("adapter: the host DataSource is never asked for a connection by any request")
+    fun theHostDataSourceIsNeverAskedForAConnection() {
+        seedCard()
+
+        postBookmark(TargetKind.CARD, CARD_ID)
+        getBookmarks()
+        putOrdering("card" to CARD_ID)
+        deleteBookmark(TargetKind.CARD, CARD_ID)
+
+        assertEquals(
+            0,
+            hostDataSource.connectionAttempts,
+            "The persistence configuration connects lazily over the host DataSource and the stand-ins " +
+                "issue no statement, so this task needs no driver at all -- which is what makes it the " +
+                "fast, hermetic half of the two-task split. An assertion that genuinely needs a database " +
+                "belongs in backend/module-verification.",
+        )
+    }
+
+    // -------------------------------------------------------------------------------------
+    // Helpers used only by the adapter assertions
+    // -------------------------------------------------------------------------------------
+
+    /** A [HostRequest] with no body and no query string, for the adapter's own assertions. */
+    private fun hostRequestFor(method: String, pathInfo: String): HostRequest =
+        HostRequest(method, pathInfo, null, emptyMap(), ByteArrayInputStream(ByteArray(0)))
+
+    /** The production request adapter over [hostRequestFor], for assertions about the adapter itself. */
+    private fun adapterFor(method: String, pathInfo: String): HostServletRequest =
+        HostServletRequest(hostRequestFor(method, pathInfo), moduleServletContext)
+
+    /** A throwable and every cause beneath it, bounded so a self-referential chain cannot loop. */
+    private fun causeChainOf(throwable: Throwable): List<Throwable> {
+        val chain = mutableListOf<Throwable>()
+        var current: Throwable? = throwable
+        while (current != null && chain.size < MAX_CAUSE_DEPTH) {
+            chain += current
+            current = current.cause.takeIf { cause -> cause !== current }
+        }
+        return chain
+    }
+
+    private companion object {
+
+        /** The profile `src/test/resources/application-test.properties` is written for. */
+        const val TEST_PROFILE: String = "test"
+
+        /** The bean names the component scan gives the three Exposed implementations. */
+        const val BOOKMARK_REPOSITORY_BEAN_NAME: String = "exposedBookmarkRepository"
+        const val ORDERING_REPOSITORY_BEAN_NAME: String = "exposedBookmarkOrderingRepository"
+        const val UNION_QUERY_BEAN_NAME: String = "exposedBookmarksUnionQuery"
+
+        const val METHOD_GET: String = "GET"
+        const val METHOD_POST: String = "POST"
+        const val METHOD_PUT: String = "PUT"
+        const val METHOD_DELETE: String = "DELETE"
+
+        /** The prefix-relative paths the module is handed, per `handlers.clj:18-25`. */
+        const val LIST_PATH: String = "/"
+        const val ORDERING_PATH: String = "/ordering"
+
+        const val REQUEST_CONTENT_TYPE_HEADER: String = "Content-Type"
+        const val REQUEST_JSON_CONTENT_TYPE: String = "application/json"
+        const val ALLOW_HEADER: String = "Allow"
+
+        /** Item ids, one per target, distinct so a mis-wired path variable cannot go unnoticed. */
+        const val CARD_ID: Long = 11L
+        const val DASHBOARD_ID: Long = 12L
+        const val COLLECTION_ID: Long = 13L
+        const val DOCUMENT_ID: Long = 14L
+        const val EXPLORATION_ID: Long = 15L
+
+        /** The two card types rows 13 and 14 turn on. */
+        const val CARD_TYPE_QUESTION: String = "question"
+        const val CARD_TYPE_MODEL: String = "model"
+
+        /** Wire keys of the list row, from the closed `BookmarkResult` at `models/bookmark.clj:31-44`. */
+        const val WIRE_KEY_ID: String = "id"
+        const val WIRE_KEY_TYPE: String = "type"
+        const val WIRE_KEY_ITEM_ID: String = "item_id"
+        const val WIRE_KEY_NAME: String = "name"
+        const val WIRE_KEY_CARD_TYPE: String = "card_type"
+        const val WIRE_KEY_DISPLAY: String = "display"
+        const val WIRE_KEY_IS_REMOTE_SYNCED: String = "is_remote_synced"
+
+        /** Wire keys of the raw inserted row the create endpoint returns (`api.clj:58`). */
+        const val WIRE_KEY_USER_ID: String = "user_id"
+        const val WIRE_KEY_CREATED_AT: String = "created_at"
+
+        /** The two top-level keys of the validation body, hyphen included -- no naming strategy applies. */
+        const val WIRE_KEY_ERRORS: String = "errors"
+        const val WIRE_KEY_SPECIFIC_ERRORS: String = "specific-errors"
+
+        /** Frozen plain-text error bodies. */
+        const val BODY_DUPLICATE: String = "Bookmark already exists"
+        const val BODY_NOT_FOUND: String = "Not found."
+        const val BODY_FORBIDDEN: String = "You don't have permissions to do that."
+
+        /** Captured Malli `describe` and humanized strings, and the clause appended to the latter. */
+        const val DESCRIBE_MODELS_ENUM: String =
+            "enum of card, dashboard, collection, document, exploration"
+        const val DESCRIBE_POSITIVE_INT: String = "value must be an integer greater than zero."
+        const val DESCRIBE_ORDERINGS: String =
+            "sequence of map where {:type -> <enum of card, dashboard, collection, document, " +
+                "exploration>, :item_id -> <value must be an integer greater than zero.>}"
+        const val MESSAGE_MODELS_ENUM: String =
+            "should be either \"card\", \"dashboard\", \"collection\", \"document\" or \"exploration\""
+        const val MESSAGE_MISSING_REQUIRED_KEY: String = "missing required key"
+        const val MESSAGE_INVALID_TYPE: String = "invalid type"
+        const val RECEIVED_CLAUSE: String = ", received: "
+
+        const val STATUS_OK: Int = 200
+        const val STATUS_NO_CONTENT: Int = 204
+        const val STATUS_BAD_REQUEST: Int = 400
+        const val STATUS_FORBIDDEN: Int = 403
+        const val STATUS_NOT_FOUND: Int = 404
+        const val STATUS_METHOD_NOT_ALLOWED: Int = 405
+
+        /**
+         * A refusal message for the content-validation contract.
+         *
+         * Written as an arbitrary sentence on purpose. The four strings the enterprise implementation can
+         * throw are propagated rather than matched -- `ContentCheck.Rejected` carries whatever `ex-message`
+         * returned -- so asserting one of them here would imply a coupling the boundary deliberately does
+         * not have. What is asserted is that whatever text arrives is the text that reaches the wire.
+         */
+        const val CONTENT_REJECTION_MESSAGE: String =
+            "Only metrics can be added to the Metrics collection"
+
+        /** Bound on a cause-chain walk, so a self-referential chain cannot spin. */
+        const val MAX_CAUSE_DEPTH: Int = 16
+    }
+}

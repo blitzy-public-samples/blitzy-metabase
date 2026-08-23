@@ -265,6 +265,38 @@ dependencies {
     // across two loaders (AAP §0.4.4, §0.6.2).
     "testImplementation"(project(":clojure-compat"))
 
+    // `org.clojure:clojure`, COMPILE-TIME ONLY -- and the distinction between the compile and
+    // runtime classpaths is the whole content of this declaration. It mirrors
+    // `backend/clojure-compat/build.gradle.kts`, which declares the same coordinate `compileOnly`
+    // for the same reason; Gradle deliberately does not extend a `compileOnly` dependency into a
+    // consumer, so without this line `clojure.lang` is absent from THIS project's test COMPILE
+    // classpath even though `clojure-compat` is on it.
+    //
+    // AAP §0.5.2's TEST-ONLY allow-list names `backend/module-verification` explicitly as a
+    // permitted Clojure caller, and it has to be: the verification classes drive the retained
+    // harness (`mt/user-http-request`, `initialize-if-needed!`, `bookmarks-for-user`, the
+    // `test_bridge.clj` callbacks) over `clojure.lang.IFn` -- `metabase.compat.ClojureRuntime.fn`
+    // returns one, so a test cannot so much as call it without the type -- and they subclass
+    // `clojure.lang.AFn` to hand Kotlin bodies to the bridge's `do-with-*` wrappers, since a
+    // Kotlin body reaches a callback-taking Clojure function only as an `AFn`. Those are TYPES in
+    // a Kotlin source file, so they must resolve when `compileTestKotlin` runs -- and
+    // `Test.classpath` in section 9 is a RUNTIME classpath the Kotlin compiler never sees. Without
+    // this, the whole `metabase.verification` source set fails to compile with
+    // "Cannot access class 'clojure.lang.IFn'".
+    //
+    // `testCompileOnly` rather than `testImplementation` because the runtime story is already
+    // correct and must not change, and nothing the omission list below protects is weakened:
+    //   * `testCompileOnly` is not extended by `testRuntimeClasspath`, so the gate in section 8
+    //     sees exactly the same test RUNTIME classpath as before -- one Clojure, 1.12.3, arriving
+    //     from `clojure -Spath` (`deps.edn:147`) as element 1 of the composed classpath. That is
+    //     what the omission of a `testImplementation` Clojure was guarding, and it still holds.
+    //   * this project publishes nothing (section 4), so no POM can carry it.
+    //   * it is a version-catalog reference (`clojure = 1.12.3`, the same value `deps.edn` pins),
+    //     so it restates no version and can drift from neither authority (AAP §0.6.1).
+    // The distinction that matters is compile-visibility versus runtime-presence; only the latter
+    // was ever the constraint.
+    addProvider("testCompileOnly", catalogLibrary("clojure", "orgClojure", "org-clojure"))
+
     // ------------------------------------------------------------------------------------------
     // NOTHING ELSE IS DECLARED, AND EACH OMISSION BELOW IS LOAD-BEARING. The gate in section 8
     // fails the build if any of them reappears, whether declared here or dragged in transitively.
@@ -287,7 +319,12 @@ dependencies {
     //    modifying or replacing any JDBC driver jar, and declaring any of them here would create a
     //    second, divergent version on the same classpath.
     //
-    //  * `org.clojure:clojure`. Same reason: it arrives from `clojure -Spath` (`deps.edn:147`).
+    //  * `org.clojure:clojure` on any configuration that reaches a RUNTIME classpath -- so not
+    //    `testImplementation` and not `testRuntimeOnly`. Same reason as the entry above: the one and
+    //    only Clojure arrives from `clojure -Spath` (`deps.edn:147`), and a second copy here would be
+    //    a divergent version on the same classpath. The `testCompileOnly` declaration above is the
+    //    permitted form and is not an exception to this: it grants compile-visibility without
+    //    contributing an artifact to any runtime classpath.
     //
     //  * `project(":bookmarks")`, in ANY configuration -- not `implementation`, not
     //    `testImplementation`, not `compileOnly`, not `testRuntimeOnly`. AAP §0.4.1: this module runs
