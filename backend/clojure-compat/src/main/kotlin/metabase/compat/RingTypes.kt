@@ -1,0 +1,1139 @@
+/*
+ * metabase.compat.RingTypes
+ *
+ * The seam itself: the ONE place a host Ring map is read or built, and the ONE place the Ring
+ * `respond` and `raise` continuations are invoked.
+ *
+ * WHAT THIS FILE IS
+ * -------------------------------------------------------------------------------------
+ * Four conversions and one dispatch, and nothing else:
+ *
+ *   Ring request map      -> HostRequest      (Phase 1 below)
+ *   HostResponse          -> Ring response map (Phase 2)
+ *   the two together      -> one synchronous dispatch that calls `respond` exactly once (Phase 3)
+ *   a module's OpenAPI Map -> the Clojure data the host's documentation wrapper expects (Phase 4)
+ *
+ * WHY THE EXCLUSIVITY MATTERS
+ * -------------------------------------------------------------------------------------
+ * AAP 0.4.5 assigns this file a monopoly, and the monopoly is what makes AAP 0.2.4's seam rule
+ * MECHANICALLY true rather than merely promised: "No Clojure value crosses the seam ... The module
+ * never holds a `clojure.lang` value, which is what makes the previous rule mechanically checkable."
+ * A ported module receives a [HostRequest] built here -- five plain JDK values -- and returns a
+ * [HostResponse] of three plain JDK values. It is handed no map it could look a Var up in and no
+ * continuation it could invoke, so the claim that it cannot reach `permissions`, `session`, `users`
+ * or the app-db core behind the facade's back is a property of the type system rather than of
+ * anybody's discipline (AAP 0.9.2).
+ *
+ * Two consequences for whoever edits this package next:
+ *
+ *   1. `respond` and `raise` are invoked HERE and nowhere else in `backend/`. `ScopeGuard` does not
+ *      break that rule by re-applying the host's own `ensure-scopes-checked` middleware: that
+ *      middleware is retained Clojure and calls `respond` itself with its own 403 body
+ *      (`src/metabase/api/macros/scope.clj:76-82`), so the guard PASSES the two continuations on as
+ *      arguments -- exactly as the retained authentication wrapper does -- rather than invoking
+ *      them. Passing them along is not invoking them, and the audit `grep` for invocation sites
+ *      finds only this file.
+ *   2. Reading a Ring map is likewise confined here. `ScopeGuard` needs the request's method and
+ *      path in order to match an operation, so [requestMethod] and [requestPathInfo] exist for it;
+ *      it does not, and must not, look the keys up itself.
+ *
+ * THE CLOJURE-NAMING PERMISSION, AND ITS LIMITS
+ * -------------------------------------------------------------------------------------
+ * This is one of exactly five sources in this module permitted to NAME a Clojure type -- with
+ * `ClojureRuntime.kt`, `BoundaryFacadeImpl.kt`, `RingEntryPoint.kt` and `ScopeGuard.kt`
+ * (AAP 0.4.1). It uses that permission for the stable interop surface only: `IFn` to invoke the
+ * continuations, `IPersistentMap` and `IPersistentVector` as the shapes Ring middleware expects,
+ * `Keyword` to read one that arrives in a request map, and `RT` to build a map or a vector. Vars
+ * and functions are NOT resolved here: that is [ClojureRuntime]'s single job, and keywords are
+ * interned through it too rather than through a second, parallel lookup.
+ *
+ * Nothing outside `clojure.lang`, the JDK and the Kotlin standard library appears, because nothing
+ * else is on this module's compile classpath: no Spring, no servlet API, no persistence library and
+ * no JSON library (`backend/clojure-compat/build.gradle.kts`). There is no logger either -- this
+ * module deliberately declares no SLF4J dependency -- which is why every failure below is raised as
+ * an exception carrying its own diagnosis instead of being logged and swallowed.
+ *
+ * NO CLASS-INITIALIZATION SIDE EFFECTS
+ * -------------------------------------------------------------------------------------
+ * Loading this object resolves no Var, interns no keyword and touches no Clojure class: every
+ * Clojure name lives in a function body, and the interned keywords below are `Lazy<Any>` whose
+ * lambda descriptors name no Clojure type. That is the same discipline [ClojureRuntime] documents
+ * and it exists for the same reason: `src/metabase/api_routes/routes.clj:182` names this package on
+ * BOTH arms of the `-Dmb.bookmarks.impl=clojure` rollback switch, so a static initializer that
+ * loaded a Metabase namespace would open a connection pool in a build step that has no database,
+ * and one that threw would break the path that exists to recover from a failure of this port.
+ */
+
+package metabase.compat
+
+import clojure.lang.IFn
+import clojure.lang.IPersistentMap
+import clojure.lang.IPersistentVector
+import clojure.lang.Keyword
+import clojure.lang.RT
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+
+/**
+ * Conversion between the host's Ring representation and the Java-neutral module SPI.
+ *
+ * ## Phase 1 -- Ring request to [HostRequest]
+ *
+ * The five keys the SPI needs are read out of the request map and converted to plain JDK values:
+ * `:request-method` (a lower-case keyword) becomes an upper-case [String], `:path-info` falling
+ * back to `:uri` becomes the path, `:query-string` becomes a nullable [String] with the null-versus-
+ * empty distinction intact, `:headers` becomes a lower-case-keyed `Map<String, List<String>>`, and
+ * `:body` becomes a non-null [InputStream]. Nothing that reaches a [HostRequest] is a `clojure.lang`
+ * instance; [toHostRequest] is where that is enforced, one field at a time.
+ *
+ * ## Phase 2 -- [HostResponse] to a Ring response map
+ *
+ * Exactly `{:status ... :headers ... :body ...}`, with the body handed over as bytes. See
+ * [toRingResponse] for the two decisions that carry the most weight -- why the body must not be a
+ * Clojure collection, and why header names are re-cased on the way out.
+ *
+ * ## Phase 3 -- dispatch
+ *
+ * [dispatch] converts, calls the module, converts back and invokes `respond` once, synchronously,
+ * on the calling thread. An escaping exception goes to `raise`.
+ *
+ * ## Phase 4 -- OpenAPI
+ *
+ * [toRingOpenApiSpec] converts a module's plain-data description into the Clojure structure the
+ * host's documentation protocol validates. The conversion is POSITION-AWARE, and it has to be: a
+ * blanket keywordize fails the host's schema, and a blanket pass-through throws. The rules, with
+ * their sources, are on that function.
+ *
+ * ## Calling convention
+ *
+ * These are instance members of a Kotlin `object`, so the callers inside this module -- and only
+ * inside this module -- reach them as `RingTypes.foo(...)`. No `@JvmStatic` is added, deliberately:
+ * nothing in retained Clojure calls this type, so there is no Java-visible static ABI to keep
+ * (that obligation belongs to `RingEntryPoint`'s handler factory, which the route map names
+ * directly). A test driving these from Clojure therefore goes through the singleton --
+ * `(.toRingResponse RingTypes/INSTANCE response)` -- rather than through a static call.
+ */
+// Four conversions, each with the position-aware helpers it needs, add up to more members than
+// Detekt's per-object threshold allows. Splitting them is not available and would not be right if it
+// were: the whole point of this type is that reading ONE file tells you everything that crosses the
+// seam, and AAP 0.4.1 fixes this module at exactly fifteen sources, so a second conversion file
+// would be a sixteenth. The threshold is acknowledged and declined here rather than silently
+// tripped.
+@Suppress("TooManyFunctions")
+public object RingTypes {
+
+    // =============================================================================================
+    // Interned keys
+    //
+    // One keyword per Ring key this file reads or writes, interned on first use and reused
+    // thereafter. `Lazy<Any>` rather than `Lazy<Keyword>` on purpose: `Any` keeps every Clojure type
+    // out of this object's static initializer, for the reason the file header records.
+    // =============================================================================================
+
+    /** `:request-method` -- read in Phase 1. */
+    private val requestMethodKeyword: Lazy<Any> = lazy { keyword(KEY_REQUEST_METHOD) }
+
+    /** `:path-info` -- read in Phase 1, and preferred over `:uri`. */
+    private val pathInfoKeyword: Lazy<Any> = lazy { keyword(KEY_PATH_INFO) }
+
+    /** `:uri` -- the fallback when a request carries no `:path-info`. */
+    private val uriKeyword: Lazy<Any> = lazy { keyword(KEY_URI) }
+
+    /** `:query-string` -- read in Phase 1. */
+    private val queryStringKeyword: Lazy<Any> = lazy { keyword(KEY_QUERY_STRING) }
+
+    /** `:headers` -- read in Phase 1 and written in Phase 2. */
+    private val headersKeyword: Lazy<Any> = lazy { keyword(KEY_HEADERS) }
+
+    /** `:body` -- read in Phase 1 and written in Phase 2. */
+    private val bodyKeyword: Lazy<Any> = lazy { keyword(KEY_BODY) }
+
+    /** `:status` -- written in Phase 2. */
+    private val statusKeyword: Lazy<Any> = lazy { keyword(KEY_STATUS) }
+
+    // =============================================================================================
+    // Phase 1 -- Ring request to HostRequest
+    // =============================================================================================
+
+    /**
+     * Converts a host Ring request map into the Java-neutral [HostRequest] a module receives.
+     *
+     * This is the only construction site of a [HostRequest] in the whole port, and the only place
+     * the five values below are read. Every one of them is converted to a plain JDK value as it is
+     * read -- a [Keyword] becomes a [String], a Clojure vector of header values becomes a
+     * `List<String>` -- so no `clojure.lang` instance can reach the module. That neutrality is the
+     * file's whole purpose: the root build's bytecode reference check fails a ported module's build
+     * on any `clojure.*` reference, so a module could not name the type of a Clojure value even if
+     * one were handed to it, and a value that arrived anyway would be an untyped `Object` nobody
+     * could use. Converting here is what makes the gate an invariant rather than an obstacle.
+     *
+     * ### `pathInfo` is passed through UNCHANGED
+     *
+     * Not stripped, not re-prefixed, not normalised. The host's route map has already rewritten it:
+     * `split-path` returns `[prefix rest]` -- or `[path "/"]` when the path has no second slash --
+     * and `-route-map-handler` associates that remainder onto the request BEFORE calling the mounted
+     * handler (`src/metabase/api/util/handlers.clj:12-25`). So the values arriving here are already
+     * `"/"`, `"/card/42"` and `"/ordering"`, and a module's handler mappings are written against
+     * that relative form. Re-deriving the value here would produce a 404 on every endpoint while
+     * throwing nothing and reporting nothing (AAP 0.7.4).
+     *
+     * @param ringRequest the host's request map: a Clojure map, keyed by keyword.
+     * @return the request as the module sees it.
+     * @throws IllegalArgumentException if [ringRequest] is not a map, or if one of the five values
+     *   is of a type a Ring request cannot legally carry. Both are faults in the caller rather than
+     *   in a client request, and both surface through `raise` when they happen during [dispatch].
+     */
+    public fun toHostRequest(ringRequest: Any?): HostRequest =
+        HostRequest(
+            method = requestMethod(ringRequest),
+            pathInfo = requestPathInfo(ringRequest),
+            queryString = requestQueryString(ringRequest),
+            headers = requestHeaders(ringRequest),
+            body = requestBody(ringRequest),
+        )
+
+    /**
+     * The request's HTTP method, upper-cased -- `GET`, `POST`, `PUT`, `DELETE`.
+     *
+     * Ring carries `:request-method` as a LOWER-CASE keyword, and [HostRequest.method] declares the
+     * upper-case string form, so the case is normalised exactly once, here, and no consumer needs an
+     * `uppercase()` call of its own. Upper-casing is locale-independent (Kotlin's [String.uppercase]
+     * uses the root locale), which matters because the host JVM's default locale is configuration a
+     * customer controls and `"i".uppercase()` is not `"I"` in every locale.
+     *
+     * Exposed separately from [toHostRequest] so that `ScopeGuard` can match an operation without
+     * reading the request map itself -- see the file header on why that monopoly is kept.
+     *
+     * @throws IllegalArgumentException if the map carries no usable `:request-method`. A request map
+     *   without one is not a Ring request; the Jetty adapter always supplies it.
+     */
+    public fun requestMethod(ringRequest: Any?): String {
+        val raw = ringValue(ringRequest, requestMethodKeyword.value)
+        val method = textOf(raw)
+            ?: throw IllegalArgumentException(
+                "The Ring request carries no usable :request-method (found ${describe(raw)}). Ring " +
+                    "supplies it as a lower-case keyword such as :get, and every request that reaches a " +
+                    "mounted handler has one.",
+            )
+        return method.uppercase()
+    }
+
+    /**
+     * The request path, already relative to the module's mount point.
+     *
+     * Mirrors the retained accessor exactly -- `((some-fn :path-info :uri) request)`
+     * (`src/metabase/api/util/handlers.clj:20`) -- including Clojure's notion of truth: `:path-info`
+     * is used when it is present and not `false`, and `:uri` only otherwise. An EMPTY `:path-info`
+     * is therefore used rather than falling through, because `""` is logically true in Clojure.
+     *
+     * Nothing is normalised, and that is deliberate even though [HostRequest.pathInfo] documents a
+     * non-empty, slash-prefixed value. The route map's rewrite is what guarantees that form in
+     * production; manufacturing the guarantee here would make a hand-composed request behave
+     * DIFFERENTLY from the retained handler under the same input, and the differential parity suite
+     * composes handlers by hand (AAP 0.10.2). Fidelity beats tidiness at this seam.
+     *
+     * Exposed for `ScopeGuard`'s operation matching, for the reason [requestMethod] records.
+     *
+     * @throws IllegalArgumentException if neither key holds a string. `:uri` is mandatory in the
+     *   Ring specification, so this cannot arise from a served request.
+     */
+    public fun requestPathInfo(ringRequest: Any?): String {
+        val pathInfo = ringValue(ringRequest, pathInfoKeyword.value)
+        val path = if (isTruthy(pathInfo)) pathInfo else ringValue(ringRequest, uriKeyword.value)
+        return path as? String
+            ?: throw IllegalArgumentException(
+                "The Ring request carries neither a :path-info nor a :uri string (found " +
+                    "${describe(path)}). The route map rewrites :path-info to the path remainder before " +
+                    "calling a mounted handler, and :uri is mandatory in the Ring specification.",
+            )
+    }
+
+    /**
+     * The raw, still-encoded query string, or `null` when the request carried none.
+     *
+     * The null-versus-empty distinction is preserved rather than collapsed: `null` means the URL had
+     * no `?` at all and `""` means it had one with nothing after it, and [HostRequest.queryString]
+     * commits to both being legal and distinct. No decoding, splitting or parameter merging happens
+     * here -- the module's own web framework applies its ordinary rules to this request.
+     */
+    private fun requestQueryString(ringRequest: Any?): String? =
+        when (val raw = ringValue(ringRequest, queryStringKeyword.value)) {
+            null -> null
+            is String -> raw
+            else -> throw IllegalArgumentException(
+                "The Ring request's :query-string is ${describe(raw)}; Ring carries a string or nil.",
+            )
+        }
+
+    /**
+     * Every request header, as lower-case name to the complete list of values sent under it.
+     *
+     * Three conversions, each matching a contract [HostRequest.headers] states:
+     *
+     *  - **Keys are lower-cased.** Ring already lower-cases them, so this normally changes nothing;
+     *    doing it anyway makes the SPI's case convention unconditional rather than inherited, which
+     *    is what lets a module look a header up against a lower-case literal without a case-
+     *    insensitive helper. Two source keys that differ only in case merge into one entry, with
+     *    their values concatenated in encounter order.
+     *  - **A single value becomes a one-element list**, so no consumer needs a type test, and a
+     *    collection value (a Clojure vector or seq) is flattened into a list of strings in order.
+     *    Order is preserved because some header semantics depend on it.
+     *  - **An absent or empty value is an absent key**, never a key mapped to an empty list.
+     *
+     * The returned map is a snapshot: the module may read it freely and must not mutate it.
+     */
+    private fun requestHeaders(ringRequest: Any?): Map<String, List<String>> {
+        val raw = ringValue(ringRequest, headersKeyword.value) ?: return emptyMap()
+        val collected = LinkedHashMap<String, MutableList<String>>()
+        for ((rawName, rawValue) in mapEntriesOf(raw, CONTEXT_REQUEST_HEADERS)) {
+            val name = textOf(rawName)
+                ?: throw IllegalArgumentException(
+                    "A Ring request header name is ${describe(rawName)}; Ring keys the header map by " +
+                        "lower-case strings.",
+                )
+            val values = headerValuesOf(rawValue)
+            // A nameless header, and one with no values, are both "not present" rather than present
+            // and empty -- so neither reaches the map at all.
+            if (name.isNotEmpty() && values.isNotEmpty()) {
+                collected.getOrPut(name.lowercase()) { ArrayList(values.size) }.addAll(values)
+            }
+        }
+        return collected.mapValues { (_, values) -> values.toList() }
+    }
+
+    /**
+     * The request entity stream, never `null`.
+     *
+     * A request that carries no entity -- the bodiless `GET` and `DELETE` operations, and any
+     * request sent with an empty body -- becomes a stream that immediately reports end of stream,
+     * which is the representation [HostRequest.body] commits to and what lets a module read
+     * unconditionally instead of null-checking on every route. The host's own stream is handed over
+     * as it stands: not buffered, not copied, readable once, and closed by the host.
+     *
+     * A `String` or `byte[]` body is accepted as well as an [InputStream], because a request map
+     * built by hand carries one: `ring.mock.request` and the differential parity harness both
+     * compose requests without a servlet container (AAP 0.10.2), and the retained stack tolerates
+     * the same shapes -- its JSON body middleware slurps whatever `:body` holds. A string is decoded
+     * as UTF-8 explicitly rather than through the platform default, so the bytes a module parses do
+     * not depend on the host JVM's `file.encoding`.
+     */
+    private fun requestBody(ringRequest: Any?): InputStream =
+        when (val raw = ringValue(ringRequest, bodyKeyword.value)) {
+            null -> ByteArrayInputStream(EMPTY_BODY)
+            is InputStream -> raw
+            is ByteArray -> ByteArrayInputStream(raw)
+            is String -> ByteArrayInputStream(raw.toByteArray(Charsets.UTF_8))
+            else -> throw IllegalArgumentException(
+                "The Ring request's :body is ${describe(raw)}; a Ring body is an InputStream, or nil, " +
+                    "or -- in a hand-composed request -- a String or byte array.",
+            )
+        }
+
+    // =============================================================================================
+    // Phase 2 -- HostResponse to a Ring response map
+    // =============================================================================================
+
+    /**
+     * Converts a module's [HostResponse] into the Ring response map the host's middleware expects.
+     *
+     * Exactly three keys -- `:status`, `:headers` and `:body` -- which is the shape every retained
+     * handler produces and the shape the outer stack is written against. Nothing is validated and
+     * nothing is rewritten beyond the two conversions documented below: the status a module reports
+     * is the status the client receives, and no transport header is invented here (`Content-Length`,
+     * `Date` and `Server` belong to the container, and session cookies to the session middleware).
+     *
+     * ### The body is BYTES, and never a Clojure collection
+     *
+     * This single decision is what keeps an already-serialized response from being serialized twice.
+     * `wrap-streamed-json-response*` re-encodes the body -- and only then attaches a content type --
+     * when, and only when, `(coll? (:body response))` holds
+     * (`src/metabase/server/middleware/json.clj:62-68`). Handing it a Clojure map or vector would
+     * therefore JSON-encode the module's JSON a second time, producing a quoted string where an
+     * object belongs. A `byte[]` is not a `coll?`, so the bytes travel untouched; `ring.core.protocols`
+     * extends its response-body protocol to `byte[]` and to `nil`, so both are first-class.
+     *
+     * Two consequences worth stating rather than rediscovering:
+     *
+     *  - **The module owns `Content-Type`.** Because that middleware does not attach one to a
+     *    non-collection body, this conversion has to carry the module's header through faithfully --
+     *    which is also why the casing below is chosen the way it is.
+     *  - **Bytes are byte-exact.** A `String` body would be re-encoded downstream with the charset
+     *    parsed out of `Content-Type`, falling back to the JVM's default when none is declared,
+     *    whereas the retained streaming writer always forces UTF-8. Passing bytes removes the
+     *    round-trip and with it any dependence on `file.encoding`. The trade is visible in one place
+     *    only: the repository's gzip middleware compresses a String, seq, `InputStream` or `File`
+     *    body and leaves a `byte[]` alone, so a large ported response is sent uncompressed where the
+     *    retained one is sent gzipped. That is transfer encoding rather than wire format -- no client
+     *    observes a semantic difference, and `Content-Encoding` and `Content-Length` are outside the
+     *    header allow-list the differential suite compares (AAP 0.10.2).
+     *
+     * A `null` [HostResponse.body] becomes `:body nil`. That is the exact shape of
+     * `metabase.api.common/generic-204-no-content` -- `{:status 204, :body nil}`
+     * (`src/metabase/api/common.clj:310-312`) -- which both `DELETE /api/bookmark/{model}/{id}` and
+     * `PUT /api/bookmark/ordering` return today. An empty byte array would be a different thing: a
+     * zero-length entity that is present.
+     *
+     * ### Header names are canonicalised on the way out
+     *
+     * The SPI keys headers in lower case ([HostResponse.headers]), and Ring's own response
+     * convention is the conventional HTTP casing -- Metabase writes `{"Content-Type"
+     * "application/json"}` itself (`src/metabase/api/macros/scope.clj:80`). Two concrete reasons make
+     * the re-casing mandatory rather than cosmetic: the JSON middleware's `contains?` test above is
+     * against the exact-case string `"Content-Type"` (`:66`), and AAP 0.10.2 compares this header
+     * against the retained stack's output by name.
+     *
+     * The policy is deliberately minimal and idempotent: split on `-`, upper-case the FIRST
+     * character of each token, and leave the rest of each token exactly as given. So `content-type`
+     * becomes `Content-Type`, an already-canonical `Content-Type` is unchanged, and an acronym a
+     * module wrote itself -- `X-CSRF-Token` -- keeps its capitals instead of being mangled to
+     * `X-Csrf-Token` by a blanket title-case. Nothing else about a header is touched.
+     *
+     * A single-valued header is emitted as a bare string and a multi-valued one as a Clojure vector.
+     * Ring accepts either, and the bare string is what the retained code produces, so a comparison
+     * of two response maps is not tripped by a one-element wrapper.
+     *
+     * ### The status is widened to `Long`
+     *
+     * A Clojure integer literal is a `Long`, so every retained handler's `:status` is one. A boxed
+     * `Integer` would be equal under Clojure's `=` but not identical in type, and code that
+     * dispatches on a status with `case` or tests it with `instance?` is entitled to see what it has
+     * always seen. Widening costs nothing and removes the question.
+     *
+     * ### `:headers {}` versus no `:headers` key
+     *
+     * The map always carries all three keys, including an empty `:headers` where a module set none.
+     * The retained 204 has no `:headers` key at all, and the two are observationally identical
+     * downstream: the security middleware merges into it (`(update response :headers merge ...)`,
+     * which treats `nil` and `{}` alike), the JSON middleware's `contains?` test is false either way,
+     * and `assoc-in` creates the map when it is absent. A stable three-key shape is easier to reason
+     * about than a conditional one, so it is preferred over saving a key.
+     *
+     * @param response the module's response; its byte array is handed on by reference, not copied.
+     * @return the Ring response map, ready for the `respond` continuation.
+     * @throws IllegalArgumentException if a header name is blank, if a header maps to an empty list
+     *   -- the SPI says an unset header is an absent key -- or if two names collide once canonicalised.
+     */
+    public fun toRingResponse(response: HostResponse): IPersistentMap =
+        clojureMap(
+            listOf(
+                statusKeyword.value to response.status.toLong(),
+                headersKeyword.value to ringHeaders(response.headers),
+                bodyKeyword.value to response.body,
+            ),
+        )
+
+    /**
+     * The `:headers` value of a Ring response map: canonical names, Ring-shaped values.
+     *
+     * Empty in, empty out -- an empty Clojure map, never `nil`, for the reason [toRingResponse]
+     * records.
+     */
+    private fun ringHeaders(headers: Map<String, List<String>>): IPersistentMap =
+        clojureMap(
+            headers.map { (name, values) ->
+                canonicalHeaderName(name) to ringHeaderValue(name, values)
+            },
+        )
+
+    /**
+     * `content-type` becomes `Content-Type`; see [toRingResponse] for the policy and its two reasons.
+     */
+    private fun canonicalHeaderName(name: String): String {
+        require(name.isNotBlank()) {
+            "A response header name is blank. A module must not set a header it cannot name."
+        }
+        return name.split(HEADER_NAME_SEPARATOR).joinToString(HEADER_NAME_SEPARATOR.toString()) { token ->
+            if (token.isEmpty()) token else token[0].uppercaseChar() + token.substring(1)
+        }
+    }
+
+    /** A bare string for one value, a Clojure vector for several. Ring accepts both. */
+    private fun ringHeaderValue(name: String, values: List<String>): Any =
+        when (values.size) {
+            0 -> throw IllegalArgumentException(
+                "The response header \"$name\" maps to an empty list. A header a module did not set " +
+                    "must be an absent key rather than a key with no values.",
+            )
+            1 -> values[0]
+            else -> clojureVector(values)
+        }
+
+    // =============================================================================================
+    // Phase 3 -- dispatch, and the only invocation of `respond` or `raise` in the whole port
+    // =============================================================================================
+
+    /**
+     * Runs one request through a module and answers the host, synchronously, on the calling thread.
+     *
+     * The whole of the request path, in four steps and in this order:
+     *
+     *  1. convert the Ring request into a [HostRequest];
+     *  2. call the module;
+     *  3. convert the returned [HostResponse] into a Ring response map;
+     *  4. invoke `respond` with it -- ONCE.
+     *
+     * Anything that escapes steps 1 to 3 goes to `raise` instead, and `respond` is then not called
+     * at all. **The ordering is the guarantee**: all three conversions complete before the single
+     * `respond` call, so a conversion failure cannot arrive after the host has already been answered.
+     * That is the double-continuation bug this shape exists to make impossible -- a Ring handler must
+     * call exactly one of the two, exactly once, and a `respond` followed by a `raise` corrupts the
+     * response the client is already receiving.
+     *
+     * If `respond` itself throws, the exception propagates to the caller rather than being handed to
+     * `raise`. By then the host owns the response and a second continuation would be precisely the
+     * bug above.
+     *
+     * ### `raise` is the fallback, not the design
+     *
+     * A ported module maps its own outcomes -- 400, 403, 404 and the 204s -- and RETURNS them, with
+     * the bodies and headers the frozen wire format requires; [ModuleHandler.handle] states that
+     * contract. An exception travelling this path produces whatever the host's outermost error
+     * handling makes of it, which is not the body the differential parity suite compares against. So
+     * `raise` exists for genuine faults: a broken request map, a module defect, a database failure.
+     * Nothing is swallowed and no request thread dies silently, which is why the catch is broad.
+     *
+     * ### Synchronous, on this thread, with nothing in between
+     *
+     * No executor, no `CompletableFuture`, no asynchronous servlet and no thread pool may sit between
+     * the host's handler and the module (AAP 0.2.4, 0.7.3). The acting principal is not an argument:
+     * it lives in Clojure dynamic bindings the session middleware established for this request, on
+     * this thread, and [BoundaryFacade] reads them from there. Handing the work to another thread
+     * compiles cleanly, throws nothing, and answers wrongly -- the facade would see the unbound
+     * defaults and decide permissions for an anonymous caller.
+     *
+     * @param ringRequest the host's request map.
+     * @param respond the Ring success continuation; invoked with the response map.
+     * @param raise the Ring failure continuation; invoked with the escaping throwable.
+     * @param handler the module to dispatch to.
+     */
+    public fun dispatch(ringRequest: Any?, respond: IFn, raise: IFn, handler: ModuleHandler) {
+        dispatch(ringRequest, respond, raise, handler::handle)
+    }
+
+    /**
+     * [dispatch] over a function rather than a whole [ModuleHandler].
+     *
+     * The same four steps, the same guarantees, and the form to use when the module call is already
+     * wrapped -- a scope-guarded handler, or a recording stand-in in a test. Keeping one
+     * implementation for both is what makes "`respond` is invoked in exactly one place" checkable by
+     * reading this file.
+     */
+    public fun dispatch(ringRequest: Any?, respond: IFn, raise: IFn, handle: (HostRequest) -> HostResponse) {
+        val ringResponse: Any =
+            try {
+                toRingResponse(handle(toHostRequest(ringRequest)))
+            } catch (@Suppress("TooGenericExceptionCaught") failure: Throwable) {
+                // Deliberately broad, and deliberately not rethrown: `raise` is the host's own
+                // failure continuation and the retained handler wrappers hand it every `Throwable`
+                // they catch (`src/metabase/api/common.clj:321-326`). Narrowing to `Exception` would
+                // leave an `Error` to kill the request thread with no response at all.
+                raise.invoke(failure)
+                return
+            }
+        respond.invoke(ringResponse)
+    }
+
+    // =============================================================================================
+    // Phase 4 -- the OpenAPI contribution
+    //
+    // POSITION POLICY, stated once. Every rule below was read out of the host's own schemas in
+    // `src/metabase/api/open_api.clj`, and every one of them is load-bearing: the root document
+    // generator declares its return value to conform to `::spec` and marks it closed (`:326-331`),
+    // and the generated artifact is linted by a blocking build script -- so a key of the wrong TYPE
+    // is not a cosmetic difference. Verified rather than assumed: this converter's output was
+    // validated against `:metabase.api.open-api/spec` through the real route-map composition.
+    //
+    //   KEYWORD keys
+    //     :paths, :components, :schemas                                    ::spec, ::components  308-315, 300-303
+    //     the HTTP method under a path                        ::method [:enum :get :post ...]     77-78
+    //     the path-item keys -- :operationId :summary :description
+    //     :parameters :responses, and optional :requestBody :tags
+    //     :deprecated                                                      ::path-item            282-291
+    //     the parameter keys -- :name :in :description :required :schema    ::parameter            254-261
+    //     every key inside a schema -- :type :enum :minimum :properties
+    //     :items :required :format :$ref and the rest                      ::parameter.schema     230-252
+    //
+    //   STRING keys
+    //     the children of :paths                                           ::path :string         74-75
+    //     the children of :responses -- "200", "2XX", "default"            ::path-item.responses  270-280
+    //     the children of :content -- "application/json"                   ::path-item...         263-268
+    //     the children of :components -> :schemas                          ::components           300-303
+    //     the children of a schema's :properties and :definitions          ...schema.object       143-149
+    //
+    //   KEYWORD values -- the two enums that are declared over keywords rather than strings
+    //     :in    -> :query :header :path :cookie                           ::parameter.in         83-84
+    //     :type  -> :string :number :integer :boolean :null :object :array  ::parameter.type       80-81
+    //
+    //   LEAVES, untouched
+    //     :enum members, :required entries, :tags entries, :operationId, :summary, :description,
+    //     :$ref, :format, :minimum, :deprecated. `:format` is left a STRING deliberately: the schema
+    //     admits both spellings, `[:enum :binary "binary" :byte "byte" ...]` (`:105`), so the string
+    //     the module supplies already validates and lifting it would be a change for its own sake.
+    //
+    // TWO RULES THAT ARE NOT ABOUT VALIDATION AT ALL
+    //
+    //   * THE ROOT KEYS MUST BE KEYWORDS OR THE MERGE THROWS. `route-map->open-api-spec` transduces
+    //     every handler's contribution with `medley.core/deep-merge` into a `(sorted-map)`
+    //     (`src/metabase/api/util/handlers.clj:27-38`). A sorted map compares its keys, every other
+    //     handler contributes keyword root keys, and comparing a String to a Keyword raises a
+    //     `ClassCastException` from the comparator -- an error that names neither this module nor the
+    //     key that caused it.
+    //   * AND NO SINGLE MAP MAY MIX THE TWO. The generator rewrites EVERY map in the finished
+    //     document into a sorted map, `(walk/postwalk ... (into (sorted-map) x))`
+    //     (`src/metabase/api/docs.clj:22-31`), so the same comparator reaches every level. A map with
+    //     one keyword key and one string key therefore fails wherever it sits, however valid the
+    //     schema would consider it. Each position above is consistently one or the other, and the
+    //     conversion below keeps them that way.
+    // =============================================================================================
+
+    /**
+     * Converts a module's OpenAPI description into the Clojure data the host's documentation
+     * protocol expects.
+     *
+     * ### Why this exists at all
+     *
+     * Not for completeness. The host's protocol is extended to `Object` with a throw -- "Handler does
+     * not implement OpenAPISpec: did you forget to wrap it in handler-with-open-api-spec?"
+     * (`src/metabase/api/open_api.clj:27-31`) -- and `root-open-api-object` walks EVERY handler in
+     * the route map (`:326-345`). A mounted handler whose contribution is missing or malformed
+     * therefore does not merely omit its own paths: it makes `GET /api/docs/openapi.json` throw and
+     * breaks the blocking `generate-openapi` and `lint-openapi` scripts for the whole repository
+     * (`package.json:531-532`) -- a gate with nothing to do with bookmarks (AAP 0.7.4).
+     *
+     * ### What may be contributed
+     *
+     * `:paths` and `:components`, and nothing else. `root-open-api-object` assoc's `:openapi`,
+     * `:info`, `:security` and `[:components :securitySchemes]` itself, and declares its result to
+     * conform to a closed `::spec` (`:326-345`), so any other root key -- or a pre-filled one of
+     * those -- risks failing that conformance. A contribution may legitimately carry `:paths` alone: the
+     * retained per-namespace generator's `:components` is an empty `{:schemas {}}` that deep-merges
+     * to nothing, and the root object creates its own `:components` regardless. An unrecognised root
+     * key is rejected here, where the message can name it, rather than downstream in a malli
+     * explanation of the entire API document.
+     *
+     * ### The prefix is the module's business, not this function's
+     *
+     * The path keys arrive already absolute -- `"/api/bookmark"`, `"/api/bookmark/ordering"`,
+     * `"/api/bookmark/{model}/{id}"` -- because the value handed to [ModuleHandler.openApiSpec] is
+     * the FULLY CONCATENATED prefix: the generator descends the route map accumulating prefixes and
+     * calls each handler with `(str prefix next-prefix)`
+     * (`src/metabase/api/util/handlers.clj:31`), starting from `"/api"`
+     * (`src/metabase/api/open_api.clj:332`). Nothing is concatenated, stripped or normalised here.
+     *
+     * @param spec the module's description: plain `String`-keyed maps, lists, strings, numbers,
+     *   booleans and nulls.
+     * @return the same description as Clojure data, keyed per the position policy above.
+     * @throws IllegalArgumentException on an unrecognised root key, a method or `type` outside the
+     *   host's enums, a value where a map or list was required, or a leaf of a type the module
+     *   contract does not permit. Every message names the position that failed.
+     */
+    public fun toRingOpenApiSpec(spec: Map<String, Any?>): IPersistentMap =
+        clojureMap(
+            spec.map { (key, value) ->
+                when (key) {
+                    KEY_PATHS -> keyword(KEY_PATHS) to convertPaths(value)
+                    KEY_COMPONENTS -> keyword(KEY_COMPONENTS) to convertComponents(value)
+                    else -> throw IllegalArgumentException(
+                        "An OpenAPI contribution may carry \"$KEY_PATHS\" and \"$KEY_COMPONENTS\" only, " +
+                            "but it carries \"$key\". The root document generator supplies openapi, info, " +
+                            "security and components.securitySchemes itself and validates the result " +
+                            "against a closed schema.",
+                    )
+                }
+            },
+        )
+
+    /** `:paths` -- string path keys, each mapping to that path's operations. */
+    private fun convertPaths(source: Any?): IPersistentMap =
+        stringKeyedMap(source, CONTEXT_PATHS) { operations -> convertOperations(operations) }
+
+    /**
+     * One path's operations: keyword method keys, validated against `::method` (`:77-78`).
+     *
+     * Validation is not decoration. An unrecognised method would keywordize happily and then fail
+     * the closed root schema with an error about a map-of entry rather than about a typo, so it is
+     * rejected here where the message can name both the method and the path item it came from.
+     */
+    private fun convertOperations(source: Any?): IPersistentMap =
+        clojureMap(
+            mapEntriesOf(source, CONTEXT_PATH_ITEM).map { (rawMethod, operation) ->
+                val method = requireName(rawMethod, CONTEXT_PATH_ITEM).lowercase()
+                if (method !in HTTP_METHODS) {
+                    throw IllegalArgumentException(
+                        "\"$method\" is not an OpenAPI method. The host's schema admits " +
+                            "${HTTP_METHODS.joinToString()} and nothing else.",
+                    )
+                }
+                keyword(method) to convertPathItem(operation)
+            },
+        )
+
+    /** One operation: `::path-item` (`:282-291`). All keys are keywords. */
+    private fun convertPathItem(source: Any?): IPersistentMap =
+        keywordKeyedMap(source, CONTEXT_OPERATION) { key, value ->
+            when (key) {
+                KEY_PARAMETERS -> listValue(value, CONTEXT_PARAMETERS) { parameter -> convertParameter(parameter) }
+                KEY_REQUEST_BODY -> convertRequestBody(value)
+                KEY_RESPONSES -> convertResponses(value)
+                else -> convertData(value)
+            }
+        }
+
+    /** One parameter: `::parameter` (`:254-261`). `:in` is a keyword VALUE. */
+    private fun convertParameter(source: Any?): IPersistentMap =
+        keywordKeyedMap(source, CONTEXT_PARAMETER) { key, value ->
+            when (key) {
+                KEY_IN -> enumKeyword(value, KEY_IN, PARAMETER_LOCATIONS)
+                KEY_SCHEMA -> convertSchema(value)
+                else -> convertData(value)
+            }
+        }
+
+    /** `:requestBody` -- `::path-item.request-body` admits `:content` only (`:263-268`). */
+    private fun convertRequestBody(source: Any?): IPersistentMap =
+        keywordKeyedMap(source, CONTEXT_REQUEST_BODY) { key, value ->
+            when (key) {
+                KEY_CONTENT -> convertContent(value)
+                else -> convertData(value)
+            }
+        }
+
+    /** `:responses` -- STRING status keys such as `"200"` or `"2XX"` (`:270-280`). */
+    private fun convertResponses(source: Any?): IPersistentMap =
+        stringKeyedMap(source, CONTEXT_RESPONSES) { response -> convertResponse(response) }
+
+    /** One response: `:description` is required by the schema; `:content` nests media types. */
+    private fun convertResponse(source: Any?): IPersistentMap =
+        keywordKeyedMap(source, CONTEXT_RESPONSE) { key, value ->
+            when (key) {
+                KEY_CONTENT -> convertContent(value)
+                else -> convertData(value)
+            }
+        }
+
+    /** `:content` -- STRING media-type keys, each holding a `{:schema ...}` map (`:263-268`). */
+    private fun convertContent(source: Any?): IPersistentMap =
+        stringKeyedMap(source, CONTEXT_CONTENT) { mediaType -> convertMediaType(mediaType) }
+
+    /** One media type's `{:schema ...}`. */
+    private fun convertMediaType(source: Any?): IPersistentMap =
+        keywordKeyedMap(source, CONTEXT_MEDIA_TYPE) { key, value ->
+            when (key) {
+                KEY_SCHEMA -> convertSchema(value)
+                else -> convertData(value)
+            }
+        }
+
+    /**
+     * `:components` -- `:schemas` only.
+     *
+     * `:securitySchemes` is rejected rather than converted: `root-open-api-object` writes it itself
+     * (`src/metabase/api/open_api.clj:341-345`), so a module contributing one would either be
+     * overwritten or would collide, and neither outcome is worth discovering in a generated artifact.
+     */
+    private fun convertComponents(source: Any?): IPersistentMap =
+        keywordKeyedMap(source, CONTEXT_COMPONENTS) { key, value ->
+            when (key) {
+                KEY_SCHEMAS -> stringKeyedMap(value, CONTEXT_SCHEMAS) { schema -> convertSchema(schema) }
+                else -> throw IllegalArgumentException(
+                    "A module's \"$KEY_COMPONENTS\" may carry \"$KEY_SCHEMAS\" only, but it carries " +
+                        "\"$key\". The root document generator owns securitySchemes.",
+                )
+            }
+        }
+
+    /**
+     * A schema object: `::parameter.schema` and the typed variants it dispatches to (`:86-252`).
+     *
+     * Every key becomes a keyword. The values that are not plain data are recursed into by position:
+     *
+     *  - `:type` becomes a keyword, validated against `::parameter.type` (`:80-81`);
+     *  - `:properties` and `:definitions` are `[:map-of :string schema]` (`:143-149`), so their keys
+     *    stay strings and their values are schemas;
+     *  - `:items` is either one schema or a sequence of them, for a tuple (`:156-161`);
+     *  - `:oneOf`, `:anyOf` and `:allOf` are sequences of schemas (`:190-212`);
+     *  - `:additionalProperties` is either `false` or a schema (`:144-147`).
+     *
+     * Anything else is treated as data, and an unrecognised key whose value is a map is treated as a
+     * nested schema -- which is what an unrecognised map-valued key in a schema object is, in
+     * OpenAPI, nine times out of ten. Genuinely free-form data belongs under `:enum`, `:default` or
+     * `:const`, which are handled as data above.
+     */
+    private fun convertSchema(source: Any?): IPersistentMap =
+        keywordKeyedMap(source, CONTEXT_SCHEMA) { key, value ->
+            when {
+                key == KEY_TYPE -> enumKeyword(value, KEY_TYPE, SCHEMA_TYPES)
+                key == KEY_ITEMS -> convertItems(value)
+                key == KEY_ADDITIONAL_PROPERTIES -> convertAdditionalProperties(value)
+                key in SCHEMA_MAP_OF_SCHEMA_KEYS -> stringKeyedMap(value, key) { schema -> convertSchema(schema) }
+                key in SCHEMA_LIST_OF_SCHEMA_KEYS -> listValue(value, key) { schema -> convertSchema(schema) }
+                key in SCHEMA_DATA_KEYS -> convertData(value)
+                value is Map<*, *> -> convertSchema(value)
+                else -> convertData(value)
+            }
+        }
+
+    /** `:items` is one schema, or -- for a tuple -- a sequence of them (`:156-161`). */
+    private fun convertItems(source: Any?): Any =
+        if (source is Map<*, *>) {
+            convertSchema(source)
+        } else {
+            listValue(source, KEY_ITEMS) { schema -> convertSchema(schema) }
+        }
+
+    /** `:additionalProperties` is `false`, or a schema (`:144-147`). */
+    private fun convertAdditionalProperties(source: Any?): Any =
+        if (source is Boolean) source else convertSchema(source)
+
+    /**
+     * Plain JSON data: a string, a number, a boolean, `null`, or a list or map of the same.
+     *
+     * Keys inside a data map stay STRINGS -- data is not a schema and its keys are not structural --
+     * and a leaf of any other type is rejected. The rejection is the module contract stated at the
+     * seam: [ModuleHandler.openApiSpec] promises "maps keyed by `String`, lists, strings, numbers,
+     * booleans and `null` -- and nothing framework-specific", and a stray object would otherwise
+     * reach the JSON writer and be rendered by whatever `toString` it happens to have.
+     */
+    private fun convertData(source: Any?): Any? =
+        when (source) {
+            null -> null
+            is String, is Boolean, is Number -> source
+            is Map<*, *> -> stringKeyedMap(source, CONTEXT_DATA) { element -> convertData(element) }
+            is Iterable<*> -> clojureVector(source.map { element -> convertData(element) })
+            else -> throw IllegalArgumentException(
+                "An OpenAPI value is ${describe(source)}. A module's description carries strings, " +
+                    "numbers, booleans, nulls, lists and maps only.",
+            )
+        }
+
+    /** A map whose keys stay strings and whose values are converted by [transform]. */
+    private fun stringKeyedMap(source: Any?, context: String, transform: (Any?) -> Any?): IPersistentMap =
+        clojureMap(
+            mapEntriesOf(source, context).map { (key, value) ->
+                requireName(key, context) to transform(value)
+            },
+        )
+
+    /**
+     * A map whose keys become keywords and whose values are converted by [transform], which receives
+     * the key's name so it can dispatch on position.
+     */
+    private fun keywordKeyedMap(
+        source: Any?,
+        context: String,
+        transform: (String, Any?) -> Any?,
+    ): IPersistentMap =
+        clojureMap(
+            mapEntriesOf(source, context).map { (key, value) ->
+                val name = requireName(key, context)
+                keyword(name) to transform(name, value)
+            },
+        )
+
+    /** A sequential position, converted elementwise into a Clojure vector. */
+    private fun listValue(source: Any?, context: String, transform: (Any?) -> Any?): IPersistentVector =
+        when (source) {
+            is Iterable<*> -> clojureVector(source.map { element -> transform(element) })
+            else -> throw IllegalArgumentException(
+                "Expected \"$context\" to be a list, got ${describe(source)}.",
+            )
+        }
+
+    /**
+     * One of the two enum positions the host declares over keywords rather than strings.
+     *
+     * Validated against the host's own member list, because an out-of-range value keywordizes
+     * silently and then fails the closed root schema with a message about a multi-schema dispatch.
+     */
+    private fun enumKeyword(source: Any?, key: String, permitted: Set<String>): Any {
+        val value = textOf(source)
+            ?: throw IllegalArgumentException(
+                "An OpenAPI \"$key\" is ${describe(source)}; it must be one of " +
+                    "${permitted.joinToString()}.",
+            )
+        if (value !in permitted) {
+            throw IllegalArgumentException(
+                "\"$value\" is not a permitted OpenAPI \"$key\". The host's schema admits " +
+                    "${permitted.joinToString()} and nothing else.",
+            )
+        }
+        return keyword(value)
+    }
+
+    /** A map key's name, for a position where a key must be nameable. */
+    private fun requireName(key: Any?, context: String): String =
+        textOf(key)
+            ?: throw IllegalArgumentException(
+                "A key in \"$context\" is ${describe(key)}; keys there are strings.",
+            )
+
+    // =============================================================================================
+    // Clojure construction
+    //
+    // The two builders every conversion above ends in. `RT.map` and `RT.vector` are Clojure's own
+    // Java entry points for building a persistent map and a persistent vector -- the same values
+    // Clojure's own literals produce -- so nothing downstream can tell a converted structure from a
+    // hand-written one.
+    // =============================================================================================
+
+    /**
+     * Builds a Clojure map from key/value pairs, preserving encounter order.
+     *
+     * `RT.map` checks for duplicate keys and throws on one, which is exactly the behaviour wanted:
+     * the only way a duplicate can arise here is a conversion that mapped two distinct source keys
+     * onto one -- two header names that differ only in case, say -- and that is a fault worth
+     * failing on rather than silently resolving in favour of whichever came last.
+     *
+     * The spread is how a Kotlin caller reaches Clojure's variadic builder, and the array copy it
+     * costs is one small array per converted map. The alternative -- calling a concrete map
+     * implementation's array constructor directly to avoid the spread -- would also take over
+     * `RT.map`'s choice BETWEEN implementations, producing a linear-lookup array map for a large
+     * schema collection where Clojure's own reader would have produced a hash map. Matching what a
+     * Clojure literal produces matters more here than one array copy during conversion.
+     */
+    @Suppress("SpreadOperator")
+    private fun clojureMap(entries: List<Pair<Any, Any?>>): IPersistentMap {
+        val flattened = arrayOfNulls<Any?>(entries.size * 2)
+        var index = 0
+        for ((key, value) in entries) {
+            flattened[index++] = key
+            flattened[index++] = value
+        }
+        return RT.map(*flattened)
+    }
+
+    /** Builds a Clojure vector, preserving order. Spread as in [clojureMap], for the same reason. */
+    @Suppress("SpreadOperator")
+    private fun clojureVector(elements: List<Any?>): IPersistentVector = RT.vector(*elements.toTypedArray())
+
+    // =============================================================================================
+    // Constants
+    //
+    // `const val` throughout, so every one is inlined at its use site and no initialization-order
+    // question arises between these and the lazy keywords above.
+    // =============================================================================================
+
+    /** Ring request key: the HTTP method, as a lower-case keyword. */
+    private const val KEY_REQUEST_METHOD = "request-method"
+
+    /** Ring request key: the path remainder the route map rewrote for the mounted handler. */
+    private const val KEY_PATH_INFO = "path-info"
+
+    /** Ring request key: the full request URI; the fallback for [KEY_PATH_INFO]. */
+    private const val KEY_URI = "uri"
+
+    /** Ring request key: the raw query string. */
+    private const val KEY_QUERY_STRING = "query-string"
+
+    /** Ring request and response key: the header map. */
+    private const val KEY_HEADERS = "headers"
+
+    /** Ring request and response key: the entity. */
+    private const val KEY_BODY = "body"
+
+    /** Ring response key: the status code. */
+    private const val KEY_STATUS = "status"
+
+    /** Shared empty body for a request that carries no entity. Zero-length, so sharing is safe. */
+    private val EMPTY_BODY = ByteArray(0)
+
+    /** The separator that delimits the tokens of an HTTP header name. */
+    private const val HEADER_NAME_SEPARATOR = '-'
+
+    /** OpenAPI root key: the path map. */
+    private const val KEY_PATHS = "paths"
+
+    /** OpenAPI root key: the reusable-component container. */
+    private const val KEY_COMPONENTS = "components"
+
+    /** The one `components` child a module may contribute. */
+    private const val KEY_SCHEMAS = "schemas"
+
+    /** Path-item key: the parameter list. */
+    private const val KEY_PARAMETERS = "parameters"
+
+    /** Path-item key: the request body. */
+    private const val KEY_REQUEST_BODY = "requestBody"
+
+    /** Path-item key: the response map, keyed by status string. */
+    private const val KEY_RESPONSES = "responses"
+
+    /** Request-body and response key: the media-type map. */
+    private const val KEY_CONTENT = "content"
+
+    /** Media-type and parameter key: the schema. */
+    private const val KEY_SCHEMA = "schema"
+
+    /** Parameter key whose VALUE is a keyword. */
+    private const val KEY_IN = "in"
+
+    /** Schema key whose VALUE is a keyword. */
+    private const val KEY_TYPE = "type"
+
+    /** Schema key: the element schema, or a sequence of them for a tuple. */
+    private const val KEY_ITEMS = "items"
+
+    /** Schema key: `false`, or a schema. */
+    private const val KEY_ADDITIONAL_PROPERTIES = "additionalProperties"
+
+    /** `::method` -- the methods the host's schema admits (`src/metabase/api/open_api.clj:77-78`). */
+    private val HTTP_METHODS: Set<String> = setOf("get", "post", "put", "delete", "patch")
+
+    /** `::parameter.in` (`src/metabase/api/open_api.clj:83-84`). */
+    private val PARAMETER_LOCATIONS: Set<String> = setOf("query", "header", "path", "cookie")
+
+    /** `::parameter.type` (`src/metabase/api/open_api.clj:80-81`). */
+    private val SCHEMA_TYPES: Set<String> =
+        setOf("string", "number", "integer", "boolean", "null", "object", "array")
+
+    /** Schema keys holding `[:map-of :string schema]` (`src/metabase/api/open_api.clj:143-149`). */
+    private val SCHEMA_MAP_OF_SCHEMA_KEYS: Set<String> = setOf("properties", "definitions")
+
+    /** Schema keys holding a sequence of schemas (`src/metabase/api/open_api.clj:190-212`). */
+    private val SCHEMA_LIST_OF_SCHEMA_KEYS: Set<String> = setOf("oneOf", "anyOf", "allOf")
+
+    /**
+     * Schema keys whose values are plain data rather than nested schemas.
+     *
+     * Enumerated rather than inferred, because two of them decide a type question: a schema
+     * object's `:required` is a list of property NAMES while a parameter's `:required` is a boolean,
+     * and `:enum` members are the JSON values themselves -- the five bookmark model names are
+     * strings and must stay strings, since the retained generator produces them from a Malli
+     * `[:enum "card" ...]` (`src/metabase/bookmarks/api.clj:14-17`).
+     */
+    private val SCHEMA_DATA_KEYS: Set<String> =
+        setOf(
+            "enum",
+            "const",
+            "default",
+            "description",
+            "format",
+            "optional",
+            "title",
+            "example",
+            "examples",
+            "pattern",
+            "required",
+            "minimum",
+            "maximum",
+            "minLength",
+            "maxLength",
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "additionalItems",
+            "\$ref",
+        )
+
+    /** Named positions, used only to make a conversion failure say where it happened. */
+    private const val CONTEXT_REQUEST_HEADERS = "the Ring request's :headers"
+    private const val CONTEXT_PATHS = "paths"
+    private const val CONTEXT_PATH_ITEM = "a path item"
+    private const val CONTEXT_OPERATION = "an operation"
+    private const val CONTEXT_PARAMETERS = "parameters"
+    private const val CONTEXT_PARAMETER = "a parameter"
+    private const val CONTEXT_REQUEST_BODY = "requestBody"
+    private const val CONTEXT_RESPONSES = "responses"
+    private const val CONTEXT_RESPONSE = "a response"
+    private const val CONTEXT_CONTENT = "content"
+    private const val CONTEXT_MEDIA_TYPE = "a media type"
+    private const val CONTEXT_COMPONENTS = "components"
+    private const val CONTEXT_SCHEMAS = "components.schemas"
+    private const val CONTEXT_SCHEMA = "a schema"
+    private const val CONTEXT_DATA = "an OpenAPI data value"
+
+    // =============================================================================================
+    // Shared helpers
+    // =============================================================================================
+
+    /**
+     * Interns a keyword through [ClojureRuntime], which is this module's single interop primitive.
+     *
+     * Deliberately not `Keyword.intern` directly: the point of routing through [ClojureRuntime] is
+     * that its validation applies (a blank name, or a name containing `/`, is rejected where it is
+     * introduced rather than surfacing later as a malformed key), and that this file adds no second
+     * lookup path to audit.
+     */
+    private fun keyword(name: String): Any = ClojureRuntime.keyword(null, name)
+
+    /**
+     * Reads one key out of a Ring map.
+     *
+     * The [IPersistentMap] branch is the production path -- a Ring request is a Clojure map, and
+     * `valAt` is the lookup Clojure itself performs. The [Map] branch follows it for a request map
+     * built by hand in a test; a Clojure map satisfies both, and the first branch claims it.
+     */
+    private fun ringValue(ringRequest: Any?, key: Any): Any? =
+        when (ringRequest) {
+            is IPersistentMap -> ringRequest.valAt(key)
+            is Map<*, *> -> ringRequest[key]
+            else -> throw IllegalArgumentException(
+                "Expected a Ring map, got ${describe(ringRequest)}. A mounted handler is called with " +
+                    "the request map the host's middleware stack built.",
+            )
+        }
+
+    /**
+     * The entries of a map-valued position, in encounter order.
+     *
+     * A Clojure map implements `java.util.Map`, so one branch serves both it and a hand-built map.
+     */
+    private fun mapEntriesOf(source: Any?, context: String): List<Pair<Any?, Any?>> =
+        when (source) {
+            is Map<*, *> -> source.entries.map { entry -> entry.key to entry.value }
+            else -> throw IllegalArgumentException("Expected $context to be a map, got ${describe(source)}.")
+        }
+
+    /**
+     * A header value as a list of strings: one element for a single value, several for a collection.
+     *
+     * `null` yields an empty list, which the caller reads as "this header is not present" rather
+     * than as "this header has no values" -- the distinction [HostRequest.headers] insists on. A
+     * `nil` INSIDE a collection is skipped for the same reason, while every other element is
+     * rendered as text: Ring carries header values as strings, and a value that somehow is not one
+     * is still worth passing on rather than dropping, since the module -- not this seam -- is the
+     * one that knows whether it matters.
+     */
+    private fun headerValuesOf(value: Any?): List<String> =
+        when (value) {
+            null -> emptyList()
+            is String -> listOf(value)
+            is Iterable<*> -> value.mapNotNull { element -> element?.let { textOf(it) ?: it.toString() } }
+            else -> listOf(value.toString())
+        }
+
+    /**
+     * The string form of a value that may legitimately be either a [String] or a [Keyword].
+     *
+     * Returns `null` for anything else, leaving the caller to raise an error that names the
+     * position -- which produces a far better message than a blanket `toString()` would.
+     */
+    private fun textOf(value: Any?): String? =
+        when (value) {
+            is String -> value
+            is Keyword -> value.name
+            else -> null
+        }
+
+    /**
+     * Clojure's notion of truth: everything except `nil` and `false`.
+     *
+     * Needed because [requestPathInfo] mirrors `some-fn`, which falls through on `false` as well as
+     * on `nil` -- and because an empty string, which a Kotlin `isNotEmpty()` test would reject, is
+     * truthy in Clojure and must be used rather than skipped.
+     */
+    private fun isTruthy(value: Any?): Boolean = value != null && value != false
+
+    /**
+     * A value's type and content, for an error message. Never throws, and never dumps a whole body.
+     */
+    private fun describe(value: Any?): String =
+        when (value) {
+            null -> "nil"
+            is String -> "the string \"${value.take(DESCRIBE_LIMIT)}\""
+            else -> "an instance of ${value.javaClass.name}"
+        }
+
+    /** How much of a string to quote back in an error message. */
+    private const val DESCRIBE_LIMIT = 60
+}

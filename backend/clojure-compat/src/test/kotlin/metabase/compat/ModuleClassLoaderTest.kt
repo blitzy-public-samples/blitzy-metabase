@@ -1,0 +1,1161 @@
+/*
+ * backend/clojure-compat/src/test/kotlin/metabase/compat/ModuleClassLoaderTest.kt
+ *
+ * The gate on the per-package delegation table of AAP 0.4.4 -- the single mechanism that lets a
+ * shaded Kotlin module run inside the retained Metabase Clojure JVM.
+ *
+ * WHY THIS TEST EXISTS (AAP 0.9.3 conflict C-11)
+ * -------------------------------------------------------------------------------------------------
+ * Spring Framework 7.0.8 compiles against Jakarta Servlet 6.1.0, while Metabase's Jetty EE9 stack
+ * supplies Servlet 5.0 IN THE SAME `jakarta.servlet` packages (deps.edn:168-169), and the EE9
+ * artifact cannot be dropped because the websocket server needs it. The delegation table is the
+ * whole resolution: the parent keeps Servlet 5.0 for Jetty and Ring, the child carries 6.1, and
+ * neither loader sees the other's. Get a row wrong and the symptom is a LinkageError or a
+ * NoSuchMethodError deep inside a request -- never a build failure -- so the table is asserted here,
+ * exhaustively, row by row.
+ *
+ * Two `Class` objects with the same name is the exact bug being hunted. Every assertion below is
+ * therefore an IDENTITY assertion (`assertSame` / `assertNotSame`) plus an origin marker read
+ * reflectively; a name comparison would pass while the bug remained.
+ *
+ * WHAT IS UNDER TEST, AND WHAT IS NOT
+ * -------------------------------------------------------------------------------------------------
+ * Under test, and nothing else:
+ *   1. class delegation -- the six child-first rows and the seven parent-first rows;
+ *   2. the SPI single-`Class` invariant, without which `ServiceLoader.load(ModuleHandler, loader)`
+ *      silently finds nothing (AAP 0.4.4);
+ *   3. one child loader per artifact, never a shared loader over several jars (AAP 0.9.1.3);
+ *   4. resource delegation, which class delegation alone does not cover;
+ *   5. the thread-context-classloader install/restore helper, including the exception path -- "the
+ *      failure that otherwise appears only under load, on a thread nobody tested" (AAP 0.4.4).
+ *
+ * Deliberately NOT here, because AAP 0.4.1 and 0.9.1.2 place them in `backend/module-verification`,
+ * whose test runtime classpath is the retained-Clojure classpath plus the SHADED jar and excludes
+ * the module's own output: anything touching the real shaded bookmarks artifact, ServiceLoader
+ * discovery across real artifacts, the Jakarta Validation provider or `application.properties`
+ * resolving during `init` and dispatch, the uberjar-embedded versus local-Maven-repository
+ * resolution legs, and any Spring context. Nor is anything here about `RingEntryPoint` (that is
+ * `RingEntryPointTest`) or about the facade (`BoundaryFacadeParityTest`).
+ *
+ * THE SYNTHETIC ARTIFACTS ARE A DESIGN CHOICE, NOT A SHORTCUT
+ * -------------------------------------------------------------------------------------------------
+ * AAP 0.4.4 requires this test to assert the table "directly, over a synthetic two-class jar rather
+ * than the real module so the unit test stays independent of packaging". This file therefore
+ * generates Java sources as strings, compiles them in-process with `javax.tools`, and packages three
+ * jars per run:
+ *
+ *   * a HOST artifact, loaded by a plain `URLClassLoader` that becomes the PARENT of every
+ *     `ModuleClassLoader` built here. It is what makes a genuine two-version scenario available for
+ *     every row without depending on which libraries happen to be on the real classpath;
+ *   * two MODULE artifacts, A and B, carrying the same fully-qualified names with different origin
+ *     markers, which is how "the child's copy won" is proved rather than assumed, and how the
+ *     one-loader-per-artifact isolation of AAP 0.9.1.3 is proved with two artifacts rather than two
+ *     classes on one classpath.
+ *
+ * Two consequences of that mechanism are recorded because they shape the assertions:
+ *
+ *   * `javac` refuses to compile a class into a package that belongs to a named platform module
+ *     ("package exists in another module: java.sql"), so there is no synthetic `java.` or
+ *     `javax.sql.` probe. Those two parent-first rows are asserted against the real
+ *     `java.lang.String` and `javax.sql.DataSource` instead, which is stronger evidence anyway;
+ *   * every OTHER package named below -- Spring, Jakarta Servlet and Validation, Jackson 3, Exposed,
+ *     Hibernate Validator -- appears ONLY as a string literal and as generated Java source. It can
+ *     appear no other way: this module's three dependencies are Clojure (compile-only),
+ *     kotlin-stdlib and kotlin-test-junit5 (backend/clojure-compat/build.gradle.kts), so none of
+ *     those libraries is on the classpath and a compile-time reference would not compile. A later
+ *     reader must NOT "helpfully" add a dependency to make one resolve.
+ *
+ * Naming `clojure.lang` types here is legitimate: `backend/clojure-compat` is the INSIDE of the
+ * three seam checks of AAP 0.2.4, and `backend/build.gradle.kts` exempts it from them explicitly.
+ *
+ * TEST-LIBRARY CONSTRAINTS
+ * -------------------------------------------------------------------------------------------------
+ * The only test dependency is kotlin-test-junit5 2.3.20, which brings `kotlin.test` and
+ * junit-jupiter 5.10.1. `junit-jupiter-params` is absent, so `@ParameterizedTest`, `@ValueSource`
+ * and `@MethodSource` are unavailable and every table is a `@TestFactory` producing `DynamicTest`s.
+ * No mocking framework exists anywhere in the build, so every double here is a hand-written
+ * construct. `backend/build.gradle.kts` sets `failOnNoDiscoveredTests = true`, so each case below is
+ * a genuinely discovered, independently executing test.
+ *
+ * No user-specified rule governs this file: `review_rules` reports that no rules were provided for
+ * this project (AAP 0.8, 0.11.2), so enterprise-standard JUnit 5 practice applies and the AAP
+ * sections cited above are what bind.
+ *
+ * EDITING NOTE. Kotlin block comments NEST, unlike Java's, so package globs are written here as
+ * trailing-dot prefixes ("jakarta.servlet.") rather than in glob form.
+ */
+package metabase.compat
+
+import clojure.lang.IFn
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.DynamicNode
+import org.junit.jupiter.api.DynamicTest
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestFactory
+import org.junit.jupiter.api.TestInstance
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.net.URL
+import java.net.URLClassLoader
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.jar.JarEntry
+import java.util.jar.JarFile
+import java.util.jar.JarOutputStream
+import java.util.jar.Manifest
+import javax.sql.DataSource
+import javax.tools.DiagnosticCollector
+import javax.tools.JavaFileObject
+import javax.tools.ToolProvider
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
+import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
+import kotlin.test.fail
+
+@Suppress("LargeClass")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@DisplayName("ModuleClassLoader: the AAP 0.4.4 delegation table, one loader per artifact, and TCCL install/restore")
+class ModuleClassLoaderTest {
+    // `LargeClass` is suppressed rather than fixed, and the reason is structural rather than a
+    // preference: AAP 0.3.1, 0.4.1 and 0.5.1 fix this module at exactly three test sources plus one
+    // test resource, so the synthetic-artifact fixture -- source generation, in-process compilation
+    // and jar packaging -- has to live inside this class as private members. The alternative is a
+    // fourth committed file, which the plan does not allow. The same suppression, for the same
+    // reason, appears on the sibling BoundaryFacadeParityTest. Detekt is advisory in this build
+    // (`ignoreFailures = true`); the failing seam control is the bytecode reference check.
+
+    // =============================================================================================
+    // The delegation table, restated as data so a failure names the row it broke
+    // =============================================================================================
+
+    /**
+     * One row of AAP 0.4.4's table, paired with the synthetic probe class that proves it.
+     *
+     * @param rulePrefix the package prefix `ModuleClassLoader` matches on, trailing dot included.
+     * @param probeClass a fully-qualified probe name UNDER that prefix, present in every synthetic
+     *   artifact with an artifact-specific origin marker. Deliberately in a sub-package where one
+     *   exists, so the assertion also proves the rule covers everything beneath the prefix.
+     * @param reason why the row exists, quoted into the test name so CI output explains itself.
+     */
+    private class DelegationRow(val rulePrefix: String, val probeClass: String, val reason: String) {
+        val displayName: String get() = "$rulePrefix -> $probeClass ($reason)"
+    }
+
+    /**
+     * A parent-first row asserted against a REAL type this module's test runtime already carries,
+     * rather than against a synthetic probe.
+     *
+     * @param expected the one `Class` object both sides must agree on.
+     */
+    private class RealTypeRow(val rulePrefix: String, val expected: Class<*>, val reason: String) {
+        val displayName: String get() = "$rulePrefix -> ${expected.name} ($reason)"
+    }
+
+    /**
+     * A parent-first row where the module artifact deliberately carries a class of the SAME
+     * fully-qualified name as a real host type -- the shaded-copy-cannot-shadow-the-host case.
+     *
+     * The expected value is resolved by name through the host loader rather than named as a type,
+     * because SLF4J and jackson-annotations are supplied by the retained-Clojure test runtime and are
+     * not on this module's compile classpath.
+     */
+    private class ShadowRow(val rulePrefix: String, val className: String, val reason: String) {
+        val displayName: String get() = "$rulePrefix -> $className ($reason)"
+    }
+
+    /** The six child-first rows: the module's version must win because the parent's is wrong or absent. */
+    private val childFirstRows: List<DelegationRow> = listOf(
+        DelegationRow(
+            "jakarta.servlet.",
+            "jakarta.servlet.http.DelegationProbe",
+            "Jetty EE9 supplies Servlet 5.0 in these packages; Spring 7.0.8 needs 6.1.0 -- conflict C-11"
+        ),
+        DelegationRow(
+            "jakarta.validation.",
+            "jakarta.validation.constraints.DelegationProbe",
+            "validation and its provider exist only inside the shaded jar"
+        ),
+        DelegationRow(
+            "org.springframework.",
+            "org.springframework.web.servlet.DelegationProbe",
+            "the host classpath has no Spring at all"
+        ),
+        DelegationRow(
+            "tools.jackson.",
+            "tools.jackson.databind.DelegationProbe",
+            "Jackson 3 belongs to the module; the host pins Jackson 2 under a different groupId"
+        ),
+        DelegationRow(
+            "org.jetbrains.exposed.",
+            "org.jetbrains.exposed.v1.core.DelegationProbe",
+            "Exposed is the module's DSL and is absent from the host, which keeps Toucan 2 untouched"
+        ),
+        DelegationRow(
+            "org.hibernate.validator.",
+            "org.hibernate.validator.internal.DelegationProbe",
+            "the shaded validation provider must never bind on the parent"
+        ),
+    )
+
+    /**
+     * The five parent-first rows whose packages can be synthesised, each asserted with a probe
+     * present in BOTH the host artifact and the module artifact so the assertion is about
+     * precedence rather than about mere availability.
+     *
+     * `java.` and `javax.sql.` are absent by necessity and appear in [realTypeRows] instead: `javac`
+     * rejects a class compiled into a package owned by a named platform module.
+     */
+    private val parentFirstRows: List<DelegationRow> = listOf(
+        DelegationRow(
+            "clojure.",
+            "clojure.lang.DelegationProbe",
+            "one Clojure runtime: the facade reads the bindings the request thread already carries"
+        ),
+        DelegationRow(
+            "kotlin.",
+            "kotlin.collections.DelegationProbe",
+            "one Kotlin 2.3.20 runtime across both loaders"
+        ),
+        DelegationRow(
+            "org.slf4j.",
+            "org.slf4j.spi.DelegationProbe",
+            "SLF4J routes the module's logs to Metabase's Log4j 2 provider"
+        ),
+        DelegationRow(
+            "com.fasterxml.jackson.annotation.",
+            "com.fasterxml.jackson.annotation.DelegationProbe",
+            "annotations are the one Jackson package shared across the seam and must be ONE type"
+        ),
+        DelegationRow(
+            "metabase.compat.",
+            "metabase.compat.DelegationProbe",
+            "the SPI both sides implement"
+        ),
+    )
+
+    /** Parent-first rows asserted against real types, including the two that cannot be synthesised. */
+    private val realTypeRows: List<RealTypeRow> = listOf(
+        RealTypeRow(
+            "java.",
+            String::class.java,
+            "JDK types are always the platform's; no synthetic java. probe is possible"
+        ),
+        RealTypeRow(
+            "javax.sql.",
+            DataSource::class.java,
+            "ApplicationDB crosses the boundary AS A VALUE, so two copies would make it uncastable"
+        ),
+        RealTypeRow(
+            "clojure.",
+            IFn::class.java,
+            "a second Clojure would give the module Vars that are not the host's"
+        ),
+        RealTypeRow(
+            "kotlin.",
+            Unit::class.java,
+            "the compat POM declares kotlin-stdlib and the shaded jar contains it too"
+        ),
+    )
+
+    /** Real host types the module artifact shadows by name; the host's copy must still win. */
+    private val shadowRows: List<ShadowRow> = listOf(
+        ShadowRow("clojure.", "clojure.lang.IFn", "the host's Clojure runtime"),
+        ShadowRow("kotlin.", "kotlin.Unit", "the host's Kotlin 2.3.20 runtime"),
+        ShadowRow("org.slf4j.", "org.slf4j.Logger", "the host's SLF4J API, bound to Log4j 2"),
+        ShadowRow(
+            "com.fasterxml.jackson.annotation.",
+            "com.fasterxml.jackson.annotation.JsonInclude",
+            "jackson-annotations at the host's transitively resolved 2.21"
+        ),
+        ShadowRow("metabase.compat.", "metabase.compat.ModuleHandler", "the SPI interface itself"),
+    )
+
+    /**
+     * The eight types AAP 0.2.4 allows a ported module to reference. Every one crosses the seam, so
+     * every one must be a single `Class` object however many loaders are live -- widening the
+     * allow-list later must not be able to break that silently.
+     */
+    private val serviceProviderInterfaceTypes: List<Class<*>> = listOf(
+        ModuleHandler::class.java,
+        HostServices::class.java,
+        HostRequest::class.java,
+        HostResponse::class.java,
+        BoundaryFacade::class.java,
+        TargetKind::class.java,
+        AccessResult::class.java,
+        ContentCheck::class.java,
+    )
+
+    // =============================================================================================
+    // Fixture state
+    // =============================================================================================
+
+    /** The synthetic host artifact: the parent of every [ModuleClassLoader] built here. */
+    private lateinit var hostArtifact: Path
+
+    /** Module artifact A -- the "real" module under test. */
+    private lateinit var moduleArtifactA: Path
+
+    /** Module artifact B -- a second, independent module, for the isolation assertions. */
+    private lateinit var moduleArtifactB: Path
+
+    private lateinit var hostLoader: URLClassLoader
+    private lateinit var moduleLoaderA: ModuleClassLoader
+    private lateinit var moduleLoaderB: ModuleClassLoader
+
+    /**
+     * The thread context classloader as this test found it, captured per test and restored
+     * afterwards so no ordering between tests -- or between this class and its two siblings in the
+     * same Gradle task -- can leak a TCCL.
+     */
+    private var contextClassLoaderOnEntry: ClassLoader? = null
+
+    // =============================================================================================
+    // Fixture lifecycle
+    // =============================================================================================
+
+    /**
+     * Compiles and packages the three synthetic artifacts once for the class, then builds the loader
+     * graph `test classpath <- hostLoader <- {moduleLoaderA, moduleLoaderB}`.
+     *
+     * `@TempDir` on a lifecycle-method parameter under `Lifecycle.PER_CLASS` yields one directory for
+     * the whole class, removed after `@AfterAll` has closed the loaders.
+     */
+    @BeforeAll
+    fun buildSyntheticArtifacts(@TempDir workspace: Path) {
+        hostArtifact = buildArtifact(
+            workspace = workspace,
+            artifactName = "synthetic-host",
+            origin = HOST_ORIGIN,
+            classNames = hostClassNames(),
+            resources = hostResources(),
+        )
+        moduleArtifactA = buildArtifact(
+            workspace = workspace,
+            artifactName = "synthetic-module-a",
+            origin = MODULE_A_ORIGIN,
+            classNames = moduleClassNames(listOf(ONLY_IN_MODULE_A_CLASS, PARENT_FIRST_ONLY_IN_MODULE_CLASS)),
+            resources = moduleResources(MODULE_A_ORIGIN),
+        )
+        moduleArtifactB = buildArtifact(
+            workspace = workspace,
+            artifactName = "synthetic-module-b",
+            origin = MODULE_B_ORIGIN,
+            classNames = moduleClassNames(listOf(ONLY_IN_MODULE_B_CLASS)),
+            resources = moduleResources(MODULE_B_ORIGIN),
+        )
+
+        // A plain URLClassLoader, hand-written rather than mocked -- no mocking framework exists in
+        // this build, and none is wanted: the parent has to be a real loader for identity to mean
+        // anything. Its own parent is this test's classloader, which is where the retained-Clojure
+        // classpath (Clojure, SLF4J, jackson-annotations, both Jakarta Servlet API versions) lives.
+        hostLoader = URLClassLoader(
+            "synthetic-host-artifact",
+            arrayOf(hostArtifact.toUri().toURL()),
+            javaClass.classLoader,
+        )
+        moduleLoaderA = ModuleClassLoader(moduleArtifactA.toUri().toURL(), hostLoader)
+        moduleLoaderB = ModuleClassLoader(moduleArtifactB.toUri().toURL(), hostLoader)
+    }
+
+    /**
+     * Closes every loader this class opened, so the jar handles are released before the temporary
+     * directory is removed and nothing leaks into the two sibling test classes in this task.
+     */
+    @AfterAll
+    fun closeLoaders() {
+        moduleLoaderA.close()
+        moduleLoaderB.close()
+        hostLoader.close()
+    }
+
+    @BeforeEach
+    fun captureContextClassLoader() {
+        contextClassLoaderOnEntry = Thread.currentThread().contextClassLoader
+    }
+
+    @AfterEach
+    fun restoreContextClassLoader() {
+        Thread.currentThread().contextClassLoader = contextClassLoaderOnEntry
+    }
+
+    // =============================================================================================
+    // Synthetic artifact construction -- generate, compile in-process, package
+    // =============================================================================================
+
+    /** Every class the host artifact carries. */
+    private fun hostClassNames(): List<String> =
+        childFirstRows.map { it.probeClass } +
+            parentFirstRows.map { it.probeClass } +
+            ONLY_IN_HOST_CLASS
+
+    /**
+     * Every class a module artifact carries: one probe per delegation row, a same-named shadow of
+     * each real host type, a synthetic `jakarta.servlet.Servlet` for the C-11 assertion, and whatever
+     * [extras] the caller wants exclusive to this artifact.
+     */
+    private fun moduleClassNames(extras: List<String>): List<String> =
+        childFirstRows.map { it.probeClass } +
+            parentFirstRows.map { it.probeClass } +
+            shadowRows.map { it.className } +
+            SYNTHETIC_SERVLET_CLASS +
+            extras
+
+    /** Resources the host artifact carries; the module-owned names are deliberately duplicated. */
+    private fun hostResources(): Map<String, String> = mapOf(
+        BOOT_PROPERTIES_RESOURCE to "origin=$HOST_ORIGIN",
+        MODULE_HANDLER_SERVICE_RESOURCE to "$HOST_ORIGIN.HostModuleHandler",
+        HOST_ONLY_SERVICE_RESOURCE to "$HOST_ORIGIN.HostOnlyProvider",
+        UNCLAIMED_RESOURCE to HOST_ORIGIN,
+        CLOJURE_NAMESPACE_RESOURCE to HOST_ORIGIN,
+    )
+
+    /** The same resource names in a module artifact, so "which copy won" is answerable. */
+    private fun moduleResources(origin: String): Map<String, String> = mapOf(
+        BOOT_PROPERTIES_RESOURCE to "origin=$origin",
+        MODULE_HANDLER_SERVICE_RESOURCE to "$origin.ModuleHandlerProvider",
+        UNCLAIMED_RESOURCE to origin,
+        CLOJURE_NAMESPACE_RESOURCE to origin,
+    )
+
+    /**
+     * Generates, compiles and packages one synthetic artifact, returning the jar's path.
+     *
+     * Compilation is in-process through `javax.tools`, against an isolated classpath containing only
+     * the output directory, so `javac` cannot see the real `clojure.lang.IFn`, `kotlin.Unit`,
+     * `org.slf4j.Logger` or `metabase.compat.ModuleHandler` and therefore raises no duplicate-class
+     * error while compiling their same-named shadows.
+     */
+    private fun buildArtifact(
+        workspace: Path,
+        artifactName: String,
+        origin: String,
+        classNames: List<String>,
+        resources: Map<String, String>,
+    ): Path {
+        val sourceRoot = Files.createDirectories(workspace.resolve(artifactName).resolve("src"))
+        val classRoot = Files.createDirectories(workspace.resolve(artifactName).resolve("classes"))
+        val sources = classNames.distinct().sorted().map { className ->
+            writeProbeSource(sourceRoot, className, origin)
+        }
+        compileProbes(sources, classRoot, artifactName)
+        val jar = workspace.resolve("$artifactName.jar")
+        packageJar(classRoot, resources, jar, artifactName, origin)
+        return jar
+    }
+
+    /**
+     * Writes one probe class. The body is deliberately minimal -- a private constructor and a static
+     * `origin()` -- so nothing outside the JDK is referenced and the artifact stays independent of
+     * every library the delegation table mentions.
+     *
+     * `origin()` is a method rather than a `public static final String`, so the marker is always read
+     * from the class that actually loaded and can never be answered by a folded compile-time constant
+     * in a caller.
+     */
+    private fun writeProbeSource(sourceRoot: Path, className: String, origin: String): File {
+        val packageName = className.substringBeforeLast('.')
+        val simpleName = className.substringAfterLast('.')
+        val directory = Files.createDirectories(sourceRoot.resolve(packageName.replace('.', '/')))
+        val source = """
+            package $packageName;
+
+            /** Synthetic delegation probe generated by ModuleClassLoaderTest: the $origin copy. */
+            public final class $simpleName {
+
+                private static final String ORIGIN = "$origin";
+
+                private $simpleName() {
+                }
+
+                public static String origin() {
+                    return ORIGIN;
+                }
+            }
+        """.trimIndent() + "\n"
+        val file = directory.resolve("$simpleName.java")
+        Files.writeString(file, source, StandardCharsets.UTF_8)
+        return file.toFile()
+    }
+
+    /** Compiles [sources] into [classRoot], failing the test with every diagnostic on any error. */
+    private fun compileProbes(sources: List<File>, classRoot: Path, artifactName: String) {
+        // Asserted rather than dereferenced: a JRE-only image has no compiler, and the resulting NPE
+        // would say nothing about why. The build's `jvmToolchain(25)` provisions a full JDK, so this
+        // is a guard rather than an expected path.
+        val compiler = ToolProvider.getSystemJavaCompiler()
+            ?: fail(
+                "javax.tools.ToolProvider.getSystemJavaCompiler() returned null, so the synthetic " +
+                    "delegation artifacts cannot be built. This test requires a JDK (the Gradle " +
+                    "toolchain pins JDK 25), not a JRE."
+            )
+        val diagnostics = DiagnosticCollector<JavaFileObject>()
+        compiler.getStandardFileManager(diagnostics, null, StandardCharsets.UTF_8).use { fileManager ->
+            val options = listOf(
+                "-d", classRoot.toString(),
+                // The isolated classpath. Anything else here would let javac see the real types the
+                // shadows deliberately share names with.
+                "-classpath", classRoot.toString(),
+                "-proc:none",
+                "-nowarn",
+            )
+            val units = fileManager.getJavaFileObjectsFromFiles(sources)
+            val succeeded = compiler.getTask(null, fileManager, diagnostics, options, null, units).call()
+            if (succeeded != true) {
+                fail(
+                    "javac failed while building the synthetic artifact \"$artifactName\":\n" +
+                        diagnostics.diagnostics.joinToString(separator = "\n") { it.toString() }
+                )
+            }
+        }
+    }
+
+    /** Packages compiled classes and text resources into a jar with a minimal manifest. */
+    private fun packageJar(
+        classRoot: Path,
+        resources: Map<String, String>,
+        jar: Path,
+        artifactName: String,
+        origin: String,
+    ) {
+        val manifest = Manifest()
+        manifest.mainAttributes.putValue("Manifest-Version", "1.0")
+        manifest.mainAttributes.putValue("Implementation-Title", artifactName)
+        manifest.mainAttributes.putValue("Implementation-Version", origin)
+        JarOutputStream(Files.newOutputStream(jar), manifest).use { stream ->
+            Files.walk(classRoot).use { tree ->
+                tree.filter { candidate -> Files.isRegularFile(candidate) }.sorted().forEach { classFile ->
+                    stream.putNextEntry(JarEntry(classRoot.relativize(classFile).joinToString("/")))
+                    Files.copy(classFile, stream)
+                    stream.closeEntry()
+                }
+            }
+            resources.toSortedMap().forEach { (name, content) ->
+                stream.putNextEntry(JarEntry(name))
+                stream.write(content.toByteArray(StandardCharsets.UTF_8))
+                stream.closeEntry()
+            }
+        }
+    }
+
+    // =============================================================================================
+    // Assertion helpers
+    // =============================================================================================
+
+    /** Reads a probe's origin marker reflectively, which is the only way to know WHICH copy loaded. */
+    private fun originOf(type: Class<*>): String =
+        assertNotNull(
+            type.getMethod(PROBE_ORIGIN_METHOD).invoke(null) as String?,
+            "${type.name} loaded by ${type.classLoader} returned no origin marker"
+        )
+
+    /** Reads a resource's body, for the resource-delegation assertions. */
+    private fun bodyOf(resource: URL): String =
+        resource.openStream().use { stream -> String(stream.readBytes(), StandardCharsets.UTF_8) }
+
+    // =============================================================================================
+    // 1. Child-first rows: the module's copy must win
+    // =============================================================================================
+
+    @TestFactory
+    @DisplayName("Child-first: for every package the ported module owns, the module's copy wins")
+    fun childFirstRowsResolveFromTheModuleArtifact(): List<DynamicNode> =
+        childFirstRows.map { row ->
+            DynamicTest.dynamicTest("child-first ${row.displayName}") {
+                val fromModule = moduleLoaderA.loadClass(row.probeClass)
+                val fromHost = hostLoader.loadClass(row.probeClass)
+                assertSame(
+                    moduleLoaderA,
+                    fromModule.classLoader,
+                    "${row.probeClass} must be defined by the module loader, not by ${fromModule.classLoader}"
+                )
+                assertEquals(
+                    MODULE_A_ORIGIN,
+                    originOf(fromModule),
+                    "the copy that loaded through the module loader must be the module artifact's"
+                )
+                // The two-version proof: the same fully-qualified name IS available on the parent, so
+                // this is precedence being asserted rather than mere availability.
+                assertNotSame(
+                    fromHost,
+                    fromModule,
+                    "${row.probeClass} must be two distinct Class objects, one per side of the seam"
+                )
+                assertEquals(
+                    HOST_ORIGIN,
+                    originOf(fromHost),
+                    "the host's own copy must be unaffected by the module loader"
+                )
+                assertSame(hostLoader, fromHost.classLoader, "the host's copy must come from the host artifact")
+            }
+        }
+
+    @Test
+    @DisplayName("C-11: jakarta.servlet resolves from the module even though the host classpath has Servlet 5.0")
+    fun jakartaServletResolvesFromTheModuleArtifactRatherThanTheHostServletApi() {
+        // The retained-Clojure classpath really does carry jakarta.servlet.Servlet -- Jetty EE9's
+        // Servlet 5.0 toolchain artifact (deps.edn:168-169) -- so this is conflict C-11 asserted
+        // against a genuine host type rather than against another synthetic probe.
+        val fromModule = moduleLoaderA.loadClass(SYNTHETIC_SERVLET_CLASS)
+        val fromHost = hostLoader.loadClass(SYNTHETIC_SERVLET_CLASS)
+        assertSame(
+            moduleLoaderA,
+            fromModule.classLoader,
+            "the module's servlet API must win: this row IS the resolution of conflict C-11"
+        )
+        assertEquals(MODULE_A_ORIGIN, originOf(fromModule), "the module's own $SYNTHETIC_SERVLET_CLASS must load")
+        assertNotSame(fromHost, fromModule, "the host's Servlet API and the module's must stay distinct types")
+        assertTrue(
+            fromHost.isInterface,
+            "the host's $SYNTHETIC_SERVLET_CLASS is the real Servlet API interface supplied by Jetty EE9, " +
+                "so the parent keeps Servlet 5.0 while the child carries its own"
+        )
+        assertNotSame(
+            moduleLoaderA,
+            fromHost.classLoader,
+            "the host's Servlet API must not be attributed to the module loader"
+        )
+    }
+
+    @Test
+    @DisplayName("Child-first is precedence, not visibility: a host-only class under a child-first prefix still loads")
+    fun childFirstFallsBackToTheHostWhenTheModuleDoesNotCarryTheClass() {
+        val loaded = moduleLoaderA.loadClass(ONLY_IN_HOST_CLASS)
+        assertSame(
+            hostLoader.loadClass(ONLY_IN_HOST_CLASS),
+            loaded,
+            "a child-first package the module does not actually carry must fall back to the parent"
+        )
+        assertSame(hostLoader, loaded.classLoader, "the fallback copy must be the parent's")
+        assertEquals(HOST_ORIGIN, originOf(loaded), "the fallback must not fabricate a module-side copy")
+    }
+
+    // =============================================================================================
+    // 2. Parent-first rows: a shared type must be exactly ONE type
+    // =============================================================================================
+
+    @TestFactory
+    @DisplayName("Parent-first: for every shared package, the host's copy wins even though the module carries one")
+    fun parentFirstRowsResolveFromTheHost(): List<DynamicNode> =
+        parentFirstRows.map { row ->
+            DynamicTest.dynamicTest("parent-first ${row.displayName}") {
+                val throughModuleLoader = moduleLoaderA.loadClass(row.probeClass)
+                val fromHost = hostLoader.loadClass(row.probeClass)
+                assertSame(
+                    fromHost,
+                    throughModuleLoader,
+                    "${row.probeClass} must be ONE Class object on both sides of the seam"
+                )
+                assertSame(
+                    hostLoader,
+                    throughModuleLoader.classLoader,
+                    "${row.probeClass} must be defined by the parent, not by the module loader"
+                )
+                assertEquals(
+                    HOST_ORIGIN,
+                    originOf(throughModuleLoader),
+                    "the module artifact also carries ${row.probeClass}; the host's copy must still win"
+                )
+            }
+        }
+
+    @TestFactory
+    @DisplayName("Parent-first, real types: the platform, Clojure and Kotlin runtimes stay the host's")
+    fun parentFirstRowsResolveRealHostTypes(): List<DynamicNode> =
+        realTypeRows.map { row ->
+            DynamicTest.dynamicTest("parent-first ${row.displayName}") {
+                assertSame(
+                    row.expected,
+                    moduleLoaderA.loadClass(row.expected.name),
+                    "${row.expected.name} must resolve to the one Class object this JVM already has"
+                )
+                assertSame(
+                    row.expected,
+                    moduleLoaderB.loadClass(row.expected.name),
+                    "${row.expected.name} must be the same Class object for every module loader"
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("javax.sql is parent-first because the app-DB DataSource crosses the boundary as a value")
+    fun theDataSourceHostServicesHandsOverStaysOneType() {
+        // HostServices.appDb is the ApplicationDB the host hands the module at init: it implements
+        // javax.sql.DataSource itself and takes a reentrant read lock around every acquisition
+        // (src/metabase/app_db/connection.clj:45-57). Two copies of the interface would make that
+        // value uncastable inside the module, which is why the row exists.
+        val throughModuleLoader = moduleLoaderA.loadClass("javax.sql.DataSource")
+        assertSame(DataSource::class.java, throughModuleLoader, "javax.sql.DataSource must be one type")
+        assertSame(
+            throughModuleLoader,
+            HostServices::class.java.getMethod("getAppDb").returnType,
+            "the type HostServices exposes must be the same type a module loader resolves"
+        )
+    }
+
+    @TestFactory
+    @DisplayName("A shaded copy cannot shadow a shared host type, however the module artifact names it")
+    fun sameNamedModuleCopiesDoNotShadowSharedHostTypes(): List<DynamicNode> =
+        shadowRows.map { row ->
+            DynamicTest.dynamicTest("shadowed ${row.displayName}") {
+                val expected = hostLoader.loadClass(row.className)
+                val actual = moduleLoaderA.loadClass(row.className)
+                assertSame(
+                    expected,
+                    actual,
+                    "${row.className} is present in the module artifact too; the host's copy must win"
+                )
+                assertNotSame(
+                    moduleLoaderA,
+                    actual.classLoader,
+                    "${row.className} must not be defined by the module loader"
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("Parent-first is precedence, not invisibility: a module-only class under a shared prefix loads")
+    fun parentFirstStillSeesAClassOnlyTheModuleCarries() {
+        val loaded = moduleLoaderA.loadClass(PARENT_FIRST_ONLY_IN_MODULE_CLASS)
+        assertSame(
+            moduleLoaderA,
+            loaded.classLoader,
+            "a parent-first prefix orders the search; it does not hide the module's own classes"
+        )
+        assertEquals(MODULE_A_ORIGIN, originOf(loaded), "the module's copy is the only one that exists")
+        assertFailsWith<ClassNotFoundException>(
+            "the host genuinely does not carry $PARENT_FIRST_ONLY_IN_MODULE_CLASS, which is what makes " +
+                "the assertion above meaningful"
+        ) {
+            hostLoader.loadClass(PARENT_FIRST_ONLY_IN_MODULE_CLASS)
+        }
+    }
+
+    // =============================================================================================
+    // 3. The SPI single-Class invariant -- the headline case
+    // =============================================================================================
+
+    @TestFactory
+    @DisplayName("SPI identity: each of the eight allow-listed metabase.compat types is ONE Class object")
+    fun serviceProviderInterfaceTypesAreLoadedExactlyOnce(): List<DynamicNode> =
+        serviceProviderInterfaceTypes.map { type ->
+            DynamicTest.dynamicTest("SPI ${type.name} resolves to the same Class on both sides") {
+                assertSame(
+                    type,
+                    moduleLoaderA.loadClass(type.name),
+                    "${type.name} loaded twice is the classic SPI failure: ServiceLoader would then find nothing"
+                )
+                assertSame(
+                    type,
+                    moduleLoaderB.loadClass(type.name),
+                    "${type.name} must also be the host's type for a second, independent module"
+                )
+                assertNotSame(
+                    moduleLoaderA,
+                    moduleLoaderA.loadClass(type.name).classLoader,
+                    "${type.name} must never be defined by a module loader"
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("Fixture honesty: the module artifact really does carry the shadow classes")
+    fun theModuleArtifactContainsTheShadowEntries() {
+        val expectedEntries = (shadowRows.map { it.className } + SYNTHETIC_SERVLET_CLASS)
+            .map { className -> className.replace('.', '/') + ".class" }
+        JarFile(moduleArtifactA.toFile()).use { jar ->
+            expectedEntries.forEach { entry ->
+                assertNotNull(
+                    jar.getJarEntry(entry),
+                    "$entry must be inside ${moduleArtifactA.fileName}, otherwise the delegation " +
+                        "assertions above would pass for the trivial reason that there was nothing to shadow"
+                )
+            }
+        }
+    }
+
+    // =============================================================================================
+    // 4. One loader per artifact (AAP 0.9.1.3)
+    // =============================================================================================
+
+    @Test
+    @DisplayName("One loader per artifact: two modules get their own child-first Class objects")
+    fun eachArtifactGetsItsOwnLoaderAndItsOwnChildFirstClasses() {
+        assertNotSame(moduleLoaderA, moduleLoaderB, "each artifact must have its own loader")
+        childFirstRows.forEach { row ->
+            val fromA = moduleLoaderA.loadClass(row.probeClass)
+            val fromB = moduleLoaderB.loadClass(row.probeClass)
+            assertNotSame(
+                fromA,
+                fromB,
+                "a shared loader over several jars would merge two modules' private graphs and let one " +
+                    "module's ${row.rulePrefix} version decide the other's behaviour"
+            )
+            assertSame(moduleLoaderA, fromA.classLoader, "${row.probeClass} for A must come from A's loader")
+            assertSame(moduleLoaderB, fromB.classLoader, "${row.probeClass} for B must come from B's loader")
+            assertEquals(MODULE_A_ORIGIN, originOf(fromA), "A must see its own copy of ${row.probeClass}")
+            assertEquals(MODULE_B_ORIGIN, originOf(fromB), "B must see its own copy of ${row.probeClass}")
+        }
+    }
+
+    @Test
+    @DisplayName("One loader per artifact: neither loader can see the other artifact's classes")
+    fun neitherModuleLoaderSeesTheOtherArtifactsClasses() {
+        assertSame(
+            moduleLoaderA,
+            moduleLoaderA.loadClass(ONLY_IN_MODULE_A_CLASS).classLoader,
+            "A must load its own exclusive class"
+        )
+        assertSame(
+            moduleLoaderB,
+            moduleLoaderB.loadClass(ONLY_IN_MODULE_B_CLASS).classLoader,
+            "B must load its own exclusive class"
+        )
+        assertFailsWith<ClassNotFoundException>("B must not see A's classes") {
+            moduleLoaderB.loadClass(ONLY_IN_MODULE_A_CLASS)
+        }
+        assertFailsWith<ClassNotFoundException>("A must not see B's classes") {
+            moduleLoaderA.loadClass(ONLY_IN_MODULE_B_CLASS)
+        }
+    }
+
+    @Test
+    @DisplayName("One loader per artifact: the shared types stay shared, which is what keeps two modules interoperable")
+    fun bothModuleLoadersAgreeOnEveryParentFirstType() {
+        assertSame(
+            ModuleHandler::class.java,
+            moduleLoaderA.loadClass("metabase.compat.ModuleHandler"),
+            "the SPI must be the host's type for A"
+        )
+        assertSame(
+            ModuleHandler::class.java,
+            moduleLoaderB.loadClass("metabase.compat.ModuleHandler"),
+            "the SPI must be the host's type for B"
+        )
+        assertSame(
+            IFn::class.java,
+            moduleLoaderA.loadClass("clojure.lang.IFn"),
+            "one Clojure runtime, however many module loaders are live"
+        )
+        assertSame(
+            moduleLoaderA.loadClass("clojure.lang.IFn"),
+            moduleLoaderB.loadClass("clojure.lang.IFn"),
+            "isolation between modules must not fragment the host's runtime"
+        )
+        parentFirstRows.forEach { row ->
+            assertSame(
+                moduleLoaderA.loadClass(row.probeClass),
+                moduleLoaderB.loadClass(row.probeClass),
+                "${row.probeClass} is parent-first, so both loaders must agree on it"
+            )
+        }
+    }
+
+    // =============================================================================================
+    // 5. The thread-context-classloader helper
+    // =============================================================================================
+    //
+    // `loadClass` delegation alone does not cover this. AAP 0.4.4: "Spring's resource loading and the
+    // Jakarta Validation provider lookup both consult the thread context classloader, and the request
+    // thread arrives carrying the parent -- so a child-only Hibernate Validator or a child-only
+    // application.properties would be invisible."
+
+    @Test
+    @DisplayName("TCCL: the module loader is installed for the block and the caller's loader restored after it")
+    fun theContextClassLoaderIsInstalledAndRestored() {
+        URLClassLoader("tccl-sentinel", emptyArray<URL>(), javaClass.classLoader).use { sentinel ->
+            Thread.currentThread().contextClassLoader = sentinel
+            val insideBlock = moduleLoaderA.withContextClassLoader { Thread.currentThread().contextClassLoader }
+            assertSame(
+                moduleLoaderA,
+                insideBlock,
+                "the module loader must be the TCCL for the duration of the block"
+            )
+            assertSame(
+                sentinel,
+                Thread.currentThread().contextClassLoader,
+                "the loader the request thread arrived with must be restored, by identity"
+            )
+        }
+    }
+
+    @Test
+    @DisplayName("TCCL: the helper returns the block's value unchanged")
+    fun theContextClassLoaderHelperReturnsTheBlocksValue() {
+        val handle = Any()
+        assertSame(
+            handle,
+            moduleLoaderA.withContextClassLoader { handle },
+            "the helper is how a module's handler is obtained and dispatched, so it must be transparent"
+        )
+        assertEquals(
+            42,
+            moduleLoaderA.withContextClassLoader { 21 * 2 },
+            "the helper must be generic over the block's result type"
+        )
+    }
+
+    @Test
+    @DisplayName("TCCL: a throwing block still restores the previous loader, and the exception propagates unchanged")
+    fun theContextClassLoaderIsRestoredWhenTheBlockThrows() {
+        URLClassLoader("tccl-sentinel-throwing", emptyArray<URL>(), javaClass.classLoader).use { sentinel ->
+            Thread.currentThread().contextClassLoader = sentinel
+            val failure = IllegalStateException("dispatch failed inside the module")
+            val thrown = assertFailsWith<IllegalStateException> {
+                moduleLoaderA.withContextClassLoader<Unit> { throw failure }
+            }
+            assertSame(failure, thrown, "the helper must not wrap, replace or swallow the module's failure")
+            assertSame(
+                sentinel,
+                Thread.currentThread().contextClassLoader,
+                "restoration happens in a finally: this is the failure that otherwise appears only under " +
+                    "load, on a thread nobody tested"
+            )
+        }
+    }
+
+    @Test
+    @DisplayName("TCCL: a null previous loader -- the bootstrap loader -- is restored as null, not as a default")
+    fun aNullContextClassLoaderIsRestoredAsNull() {
+        Thread.currentThread().contextClassLoader = null
+        val insideBlock = ModuleClassLoader.withContextClassLoader(moduleLoaderA) {
+            Thread.currentThread().contextClassLoader
+        }
+        assertSame(moduleLoaderA, insideBlock, "the companion form must install the loader it is given")
+        assertNull(
+            Thread.currentThread().contextClassLoader,
+            "null is a legitimate TCCL value meaning the bootstrap loader and must be restored as such"
+        )
+    }
+
+    @Test
+    @DisplayName("TCCL: nested installs unwind in order, so a module dispatching through another is safe")
+    fun nestedContextClassLoaderInstallsUnwindInOrder() {
+        URLClassLoader("tccl-sentinel-nested", emptyArray<URL>(), javaClass.classLoader).use { sentinel ->
+            Thread.currentThread().contextClassLoader = sentinel
+            val observed = mutableListOf<ClassLoader?>()
+            moduleLoaderA.withContextClassLoader {
+                observed += Thread.currentThread().contextClassLoader
+                moduleLoaderB.withContextClassLoader {
+                    observed += Thread.currentThread().contextClassLoader
+                }
+                observed += Thread.currentThread().contextClassLoader
+            }
+            observed += Thread.currentThread().contextClassLoader
+            assertEquals(
+                listOf<ClassLoader?>(moduleLoaderA, moduleLoaderB, moduleLoaderA, sentinel),
+                observed,
+                "each install must restore exactly what it displaced, in reverse order"
+            )
+        }
+    }
+
+    // =============================================================================================
+    // 6. Resource delegation -- what class delegation cannot cover
+    // =============================================================================================
+
+    @Test
+    @DisplayName("Resources: the module's own configuration wins, even though the host carries the same name")
+    fun moduleOwnedResourcesResolveFromTheModuleArtifact() {
+        val resource = assertNotNull(
+            moduleLoaderA.getResource(BOOT_PROPERTIES_RESOURCE),
+            "$BOOT_PROPERTIES_RESOURCE must be resolvable through the module loader"
+        )
+        assertEquals(
+            "origin=$MODULE_A_ORIGIN",
+            bodyOf(resource),
+            "a host jar carrying the same name must not supply the module's configuration"
+        )
+        assertEquals(
+            "origin=$HOST_ORIGIN",
+            bodyOf(assertNotNull(hostLoader.getResource(BOOT_PROPERTIES_RESOURCE))),
+            "the host's own copy must be unaffected, which is what makes the assertion above a precedence claim"
+        )
+    }
+
+    @Test
+    @DisplayName("Resources: service descriptors are offered module-first, with the host's still reachable")
+    fun serviceDescriptorsAreEnumeratedModuleFirst() {
+        val bodies = moduleLoaderA.getResources(MODULE_HANDLER_SERVICE_RESOURCE).toList().map(::bodyOf)
+        assertEquals(
+            "$MODULE_A_ORIGIN.ModuleHandlerProvider",
+            bodies.firstOrNull(),
+            "the module's provider descriptor must be offered first, which is how ServiceLoader finds it"
+        )
+        assertTrue(
+            bodies.contains("$HOST_ORIGIN.HostModuleHandler"),
+            "child-first ORDER, never child-only: the host's descriptors must stay reachable, found $bodies"
+        )
+    }
+
+    @Test
+    @DisplayName("Resources: a module-owned name the module does not carry falls back to the host")
+    fun moduleOwnedResourceNamesFallBackToTheHost() {
+        val resource = assertNotNull(
+            moduleLoaderA.getResource(HOST_ONLY_SERVICE_RESOURCE),
+            "a descriptor only the host carries must still resolve through the module loader"
+        )
+        assertEquals("$HOST_ORIGIN.HostOnlyProvider", bodyOf(resource), "the host's descriptor must be returned")
+    }
+
+    @Test
+    @DisplayName("Resources: an unclaimed resource name keeps the JDK's parent-first order")
+    fun unclaimedResourceNamesStayParentFirst() {
+        val resource = assertNotNull(
+            moduleLoaderA.getResource(UNCLAIMED_RESOURCE),
+            "$UNCLAIMED_RESOURCE must be resolvable through the module loader"
+        )
+        assertEquals(
+            HOST_ORIGIN,
+            bodyOf(resource),
+            "a resource the module does not OWN must resolve parent-first, even when the module has one"
+        )
+    }
+
+    @Test
+    @DisplayName("Resources: a Clojure namespace stays reachable while this loader is the TCCL")
+    fun clojureNamespaceResourcesStayReachableFromTheHost() {
+        // Clojure's own loading path resolves namespaces through the thread context classloader, so a
+        // `.clj` under a parent-first package must come from the host while this loader is installed.
+        val resource = assertNotNull(
+            moduleLoaderA.getResource(CLOJURE_NAMESPACE_RESOURCE),
+            "$CLOJURE_NAMESPACE_RESOURCE must be resolvable through the module loader"
+        )
+        assertEquals(
+            HOST_ORIGIN,
+            bodyOf(resource),
+            "the retained runtime's namespaces must not be shadowed by a module copy"
+        )
+        val insideBlock = moduleLoaderA.withContextClassLoader {
+            bodyOf(assertNotNull(Thread.currentThread().contextClassLoader.getResource(CLOJURE_NAMESPACE_RESOURCE)))
+        }
+        assertEquals(
+            HOST_ORIGIN,
+            insideBlock,
+            "the same must hold through the TCCL, which is how the retained runtime looks a namespace up"
+        )
+    }
+
+    // =============================================================================================
+    // 7. Hygiene: the loader's own contract, and no collateral damage
+    // =============================================================================================
+
+    @Test
+    @DisplayName("A loader built over a known jar reports exactly that one artifact")
+    fun aLoaderBuiltOverAKnownJarExposesThatArtifact() {
+        val artifactUrl = moduleArtifactA.toUri().toURL()
+        assertEquals(artifactUrl, moduleLoaderA.resolveArtifactUrl(), "the artifact URL must be the one supplied")
+        assertEquals(
+            listOf(artifactUrl),
+            moduleLoaderA.getURLs().toList(),
+            "ONE artifact per loader: a loader over several jars is what AAP 0.9.1.3 forbids"
+        )
+        assertTrue(
+            moduleLoaderA.artifactDescription.contains(artifactUrl.toExternalForm()),
+            "the description must name the artifact, so a diagnostic is legible without a debugger"
+        )
+        assertTrue(
+            moduleLoaderA.toString().contains(hostLoader.toString()),
+            "toString must name the parent, which is the other half of any delegation diagnostic"
+        )
+    }
+
+    @Test
+    @DisplayName("Closing a module loader leaves the parent and every other loader intact")
+    fun closingOneLoaderDoesNotDisturbTheParentOrItsSiblings() {
+        val probe = childFirstRows.first().probeClass
+        val throwaway = ModuleClassLoader(moduleArtifactB.toUri().toURL(), hostLoader)
+        val fromThrowaway = throwaway.loadClass(probe)
+        assertEquals(MODULE_B_ORIGIN, originOf(fromThrowaway), "the throwaway loader must serve its own artifact")
+        throwaway.close()
+
+        assertEquals(
+            HOST_ORIGIN,
+            originOf(hostLoader.loadClass(probe)),
+            "closing a child must not close or corrupt the parent"
+        )
+        assertEquals(
+            MODULE_A_ORIGIN,
+            originOf(moduleLoaderA.loadClass(probe)),
+            "closing one module's loader must not affect another module's"
+        )
+        assertSame(
+            ModuleHandler::class.java,
+            moduleLoaderA.loadClass("metabase.compat.ModuleHandler"),
+            "the SPI must still be one type after a loader has been closed"
+        )
+    }
+
+    @Test
+    @DisplayName("Construction is lazy: naming a route prefix locates no jar and reads no manifest")
+    fun constructingALoaderForARoutePrefixPerformsNoInputOutput() {
+        // `RingEntryPoint.ringHandler` is evaluated while the route map is built -- including at
+        // AOT-compile time, before the uberjar's embedded copy exists -- and the rollback arm
+        // (-Dmb.bookmarks.impl=clojure) names the class without ever calling it. Construction must
+        // therefore not fail, and must not resolve anything. Which of the two location legs would
+        // eventually serve this prefix is asserted in module-verification, not here.
+        val prefix = "/module-that-this-test-never-resolves"
+        ModuleClassLoader.forRoutePrefix(prefix, hostLoader).use { lazyLoader ->
+            assertTrue(
+                lazyLoader.getURLs().isEmpty(),
+                "no artifact may be added until the module is first used"
+            )
+            assertTrue(
+                lazyLoader.artifactDescription.contains(prefix),
+                "the description must name the route prefix while the jar is still unknown"
+            )
+            assertSame(
+                ModuleHandler::class.java,
+                lazyLoader.loadClass("metabase.compat.ModuleHandler"),
+                "a parent-first type must resolve without the artifact being located at all"
+            )
+        }
+    }
+
+    private companion object {
+
+        /** Origin markers, one per synthetic artifact; the whole point is that they differ. */
+        const val HOST_ORIGIN = "host"
+        const val MODULE_A_ORIGIN = "module-a"
+        const val MODULE_B_ORIGIN = "module-b"
+
+        /** The static accessor every generated probe exposes. */
+        const val PROBE_ORIGIN_METHOD = "origin"
+
+        /** A child-first package class that only the host artifact carries. */
+        const val ONLY_IN_HOST_CLASS = "org.springframework.web.servlet.OnlyInHostArtifact"
+
+        /** Child-first package classes exclusive to one module artifact, for the isolation assertions. */
+        const val ONLY_IN_MODULE_A_CLASS = "org.springframework.web.servlet.OnlyInModuleArtifactA"
+        const val ONLY_IN_MODULE_B_CLASS = "org.springframework.web.servlet.OnlyInModuleArtifactB"
+
+        /** A parent-first package class only module A carries: precedence is not invisibility. */
+        const val PARENT_FIRST_ONLY_IN_MODULE_CLASS = "clojure.lang.OnlyInModuleArtifact"
+
+        /**
+         * The conflict C-11 probe: a name the retained classpath genuinely occupies with Jetty EE9's
+         * Servlet 5.0 API, so the child-first row is asserted against a real host type.
+         */
+        const val SYNTHETIC_SERVLET_CLASS = "jakarta.servlet.Servlet"
+
+        /** Module-owned resources, per the loader's resource table. */
+        const val BOOT_PROPERTIES_RESOURCE = "application.properties"
+        const val MODULE_HANDLER_SERVICE_RESOURCE = "META-INF/services/metabase.compat.ModuleHandler"
+        const val HOST_ONLY_SERVICE_RESOURCE = "META-INF/services/metabase.compat.HostOnlyService"
+
+        /** A resource no row claims, so the JDK's parent-first order must apply. */
+        const val UNCLAIMED_RESOURCE = "metabase-module-probe/shared-resource.txt"
+
+        /** A Clojure namespace resource, which must keep resolving from the host. */
+        const val CLOJURE_NAMESPACE_RESOURCE = "clojure/module_probe_namespace.clj"
+    }
+}

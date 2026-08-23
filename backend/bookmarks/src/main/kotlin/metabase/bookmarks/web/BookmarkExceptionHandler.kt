@@ -1,0 +1,1406 @@
+/*
+ * backend/bookmarks/src/main/kotlin/metabase/bookmarks/web/BookmarkExceptionHandler.kt
+ *
+ * The single owner of the `/api/bookmark` ERROR WIRE FORMAT, and of the empty 204 the two
+ * mutating endpoints answer with.
+ *
+ * AAP §0.2.4 freezes "paths, methods, status codes, JSON key names, key presence and absence, error
+ * bodies, and the OAuth scope check", and AAP §0.10.2 compares the status code, the complete
+ * top-level key set, the JSON type of every value, and the `message` / `errors` / `specific-errors`
+ * fields BY DIRECT EQUALITY between the retained Clojure leg and this one. A one-character
+ * difference in this file fails the REST-parity gate, so nothing below is a message that can be
+ * improved, re-worded, re-cased or re-punctuated.
+ *
+ * ## The frozen table
+ *
+ * | Condition                  | Status | Body on the wire                             | Media type |
+ * |----------------------------|--------|----------------------------------------------|------------|
+ * | duplicate create           | 400    | `Bookmark already exists` -- NOT JSON-quoted  | text/plain |
+ * | target missing             | 404    | `Not found.`                                  | text/plain |
+ * | permission denied          | 403    | `You don't have permissions to do that.`      | text/plain |
+ * | collection content refused | 400    | the boundary's message, verbatim              | text/plain |
+ * | request validation         | 400    | object with exactly `specific-errors`+`errors` | JSON       |
+ * | DELETE, PUT /ordering      | 204    | empty -- no body at all                       | none       |
+ *
+ * ## Why four of the five error bodies are not JSON
+ *
+ * This is the one fact a reader will not guess, and it comes from the retained middleware rather
+ * than from anything in the bookmarks module. `api/check` delegates to `check-one`, which throws
+ * `(ex-info (str message) {:status-code code})` -- note the `(str message)`, which stringifies the
+ * i18n value *before* it becomes the exception message (`src/metabase/api/common.clj:142-149`).
+ * `api-exception-response` then returns `(.getMessage e)` -- a bare Java `String` -- whenever a
+ * status code other than 500 was given and the ex-data carries nothing else
+ * (`src/metabase/server/middleware/exceptions.clj:33-38`). `wrap-streamed-json-response*`
+ * JSON-encodes only when `(coll? body)` (`src/metabase/server/middleware/json.clj:62-68`), so a
+ * `String` passes through UNQUOTED, and `add-content-type*` then labels a `String` body
+ * `text/plain` and everything else `application/json; charset=utf-8`
+ * (`src/metabase/server/middleware/misc.clj:36-41`).
+ *
+ * Returning a Kotlin `String` from an `@ExceptionHandler` without an explicit media type would let
+ * the JSON converter serialize it, emitting `"Bookmark already exists"` WITH quotes under
+ * `application/json` -- two simultaneous parity failures, on the body and on a header §0.10.2
+ * compares. Every plain-text response below therefore names its media type explicitly.
+ *
+ * The validation body is the other arm of the same `cond`: when `:errors` is present the response is
+ * the ex-data minus `:status-code` and friends (`exceptions.clj:40-44`), which for
+ * `decode-and-validate-params` is exactly `{:specific-errors … :errors …}`
+ * (`src/metabase/api/macros.clj:415-424`). It is a map, so it is JSON, and it carries NO `message`
+ * key -- the `"Invalid route parameters"` / `"Invalid body"` text is the exception's message and
+ * never reaches the wire.
+ *
+ * ## Content type: this file chooses the media type and nothing else
+ *
+ * `servlet/HostServletResponse` normalizes the header name to exactly `Content-Type`, renders any
+ * JSON media type as exactly `application/json; charset=utf-8`, renders `text/plain` with or without
+ * a charset as exactly `text/plain`, and omits the header entirely when the body is null. So the
+ * only decision here is plain text, JSON, or nothing -- never a hand-assembled header string.
+ *
+ * `text/plain` is nonetheless requested WITH an explicit UTF-8 charset. The charset never reaches
+ * the wire (the adapter strips it), but it fixes the encoding the string converter uses instead of
+ * inheriting whatever default is configured, which is what makes the BYTES deterministic as well as
+ * the label. Every media type is also set explicitly so that content negotiation is bypassed: the
+ * retained endpoints answer `text/plain` regardless of `Accept`, and a negotiated response would
+ * turn a client sending `Accept: application/json` into a 406.
+ *
+ * ## Header hygiene
+ *
+ * `add-security-headers*` merges as `(merge security-headers handler-headers cors-headers)`
+ * (`src/metabase/server/middleware/security.clj`), so the handler's headers WIN. Nothing here sets
+ * `Cache-Control`, `Vary`, `Content-Length` or any `X-` header: any one of them would silently
+ * override a retained security or cache header and fail the §0.10.2 header allow-list comparison.
+ *
+ * ## What this file deliberately does not handle
+ *
+ *  - **No `ResponseEntityExceptionHandler` base class.** In Spring 6/7 it emits RFC 9457
+ *    `ProblemDetail` bodies under `application/problem+json` and pre-registers handlers for a long
+ *    list of Spring exceptions -- a guaranteed parity failure on both body shape and media type.
+ *  - **No `NoHandlerFoundException` / `HttpRequestMethodNotSupportedException` handler.**
+ *    `metabase.bookmarks.BookmarksModule` owns unmatched-path and unmatched-method normalization.
+ *    Recorded here so the two files cannot drift: the retained behaviour is NOT a 405 and NOT
+ *    `Not found.`. An unmatched path or method under the prefix makes the namespace handler
+ *    `(respond nil)`, which falls through to `not-found-handler`
+ *    (`src/metabase/api_routes/routes.clj:146-152`) = `{:status 404, :body (deferred-tru "API
+ *    endpoint does not exist.")}`; because that value is a RECORD it is `coll?`, so it is
+ *    JSON-encoded -- the wire result is 404 with the JSON-QUOTED string
+ *    `"API endpoint does not exist."` under `application/json; charset=utf-8`. Intercepting either
+ *    exception here would replace that with a body the retained stack never produces.
+ *  - **No `HandlerMethodValidationException` handler.** `web/BookmarkController` must validate its
+ *    `{model}` and `{id}` path segments explicitly and throw [BookmarkRequestInvalidException] --
+ *    see [BookmarkValidationErrors.invalidModelFailure] and
+ *    [BookmarkValidationErrors.invalidIdFailure], which exist for exactly that call. Constraint
+ *    ANNOTATIONS on the path variables would raise that exception instead, and it is left unmapped
+ *    on purpose: a handler for an exception the controller is designed never to raise would be
+ *    speculative dead code, and leaving it unmapped makes a divergence loud rather than silent.
+ *  - **No catch-all `Exception` / `Throwable` handler.** An unexpected failure MUST escape
+ *    `DispatcherServlet.service` so the module hands it to Ring's `raise` and the retained
+ *    `catch-api-exceptions` produces the identical 500 (the full stacktrace map, or the
+ *    `hide-stacktraces` variant). Swallowing it into a home-made 500 breaks parity on a path the
+ *    differential suite exercises.
+ *  - **No scope enforcement.** `ScopeGuard` re-applies `ensure-scopes-checked` per matched operation
+ *    and owns its own 403 body (`src/metabase/api/macros/scope.clj`). That body is never emitted
+ *    from here.
+ *  - **No 403 or 404 for `DELETE`.** The retained delete is scoped by `user_id`, performs no
+ *    permission check at all and answers 204 whether or not a row matched
+ *    (`src/metabase/bookmarks/api.clj:64-74`, AAP §0.9.3 C-7). If a delete ever needs one of those
+ *    statuses, the service is wrong, not this file.
+ *  - **No identity, permission or database access, and nothing asynchronous.** Dispatch is
+ *    synchronous throughout (AAP §0.2.4, §0.7.3): no executor, no `CompletableFuture`, no coroutine
+ *    and no `suspend` function appears below.
+ *
+ * ## Known limitations, for `backend/bookmarks/PARITY.md`
+ *
+ *  1. **No localization.** The retained bodies pass through `tru` / `deferred-tru`; the constants
+ *     here are plain English. That is accepted for this pilot because the parity gate runs under
+ *     `-Duser.language=en -Duser.country=US` (the `:dev` alias, `deps.edn:302-315`), but a
+ *     non-English locale would diverge on all four plain-text bodies.
+ *  2. **Explicit `null` versus an absent key** in the `PUT /ordering` body. The retained schema
+ *     distinguishes them (`value must be an integer greater than zero., received: nil` for an
+ *     explicit null against `missing required key, received: nil` for an absent key); `@NotNull`
+ *     cannot, so both are reported as the absent-key form. Owned by the DTO's constraint set.
+ *  3. **`item_id: 1.5` is accepted**, because Jackson coerces it to `1` before validation runs,
+ *     where the retained `[:int]` schema rejects it. Owned by the DTO's property type.
+ *  4. **`type: 7` is reported as `received: "7"`**, because Jackson coerces the number to a string
+ *     before validation sees it, where the retained schema reports `received: 7`.
+ *  5. **A body Jackson cannot bind and cannot attribute a value to** -- `{"orderings":"nope"}`, an
+ *     out-of-range `item_id` -- is reported as `received: nil`, because only
+ *     `InvalidFormatException` carries the offending value and the request body has already been
+ *     consumed by the time this advice runs. See [BookmarkValidationErrors.translate].
+ *
+ * No user-specified rules were provided for this project: `review_rules` reports exactly that, and
+ * AAP §0.8 and §0.11.2 record it independently. No rule governs this file and none is invented here.
+ * What binds instead is the AAP, and the absence of rules is not licence to lower the bar -- hence
+ * explicit types on every declaration, KDoc on every public and internal one, no wildcard import, no
+ * `!!`, no reflection, no mutable static state, an exhaustive `when` over the sealed refusal
+ * hierarchy with no `else` arm for a future member to hide in, and every wire string carried as a
+ * named constant whose value was captured from the retained implementation rather than reasoned out.
+ */
+
+package metabase.bookmarks.web
+
+import metabase.bookmarks.service.BookmarkAccessDeniedException
+import metabase.bookmarks.service.BookmarkAlreadyExistsException
+import metabase.bookmarks.service.BookmarkContentRejectedException
+import metabase.bookmarks.service.BookmarkServiceException
+import metabase.bookmarks.service.BookmarkTargetNotFoundException
+import org.springframework.http.HttpStatus
+import org.springframework.http.MediaType
+import org.springframework.http.ResponseEntity
+import org.springframework.http.converter.HttpMessageNotReadableException
+import org.springframework.validation.FieldError
+import org.springframework.web.bind.MethodArgumentNotValidException
+import org.springframework.web.bind.annotation.ExceptionHandler
+import org.springframework.web.bind.annotation.RestControllerAdvice
+import tools.jackson.core.JacksonException
+import tools.jackson.databind.exc.InvalidFormatException
+import java.math.BigDecimal
+import java.math.BigInteger
+import java.nio.charset.StandardCharsets
+import java.util.Collections
+
+// =====================================================================================
+// Canonical wire text
+// =====================================================================================
+//
+// Captured from the retained implementation, not composed from a reading of it. These three are
+// `internal` so `BookmarkControllerTest` asserts against the constant rather than re-typing the
+// string, which is how a typo in a test becomes impossible to mistake for a passing parity check.
+
+/**
+ * The duplicate-create body -- **400**.
+ *
+ * Verbatim from `(api/check … [400 "Bookmark already exists"])`
+ * (`src/metabase/bookmarks/api.clj:55-57`): no full stop, no capitalisation change, and no JSON
+ * quotes on the wire. `service/BookmarkAlreadyExistsException` carries the same text; the two are
+ * pinned together at start-up by [BookmarkExceptionHandler].
+ */
+internal const val BOOKMARK_ALREADY_EXISTS_BODY: String = "Bookmark already exists"
+
+/**
+ * The missing-target body -- **404**.
+ *
+ * `generic-404` is `[404 (deferred-tru "Not found.")]` (`src/metabase/api/common.clj:264-265`),
+ * reached through the `check-404` arm of `api/read-check`, which runs BEFORE `check-403`
+ * (`:333-353`). The trailing full stop is part of the body.
+ */
+internal const val TARGET_NOT_FOUND_BODY: String = "Not found."
+
+/**
+ * The permission-denied body -- **403**.
+ *
+ * `generic-403` is `[403 (tru "You don''t have permissions to do that.")]`
+ * (`src/metabase/api/common.clj:282-283`). The doubled apostrophe there is ICU escaping, so the
+ * value on the wire carries a SINGLE apostrophe -- reproduced exactly below.
+ */
+internal const val PERMISSION_DENIED_BODY: String = "You don't have permissions to do that."
+
+/**
+ * The empty body substituted when a content rejection arrives without a message.
+ *
+ * Unreachable in practice: `service/BookmarkContentRejectedException` takes a non-null `String`, and
+ * the enterprise implementation always supplies one
+ * (`enterprise/backend/src/metabase_enterprise/library/validation.clj:13-21`). It exists so the
+ * handler needs no `!!`. The retained stack with a nil message would answer 400 with no body and no
+ * `Content-Type`; an empty string answers 400 with `text/plain` and zero bytes. The difference is
+ * recorded rather than papered over.
+ */
+internal const val EMPTY_BODY: String = ""
+
+/**
+ * A refused `/api/bookmark` request whose parameters or body did not satisfy the frozen schema --
+ * **400** with the two-key validation object.
+ *
+ * Declared here rather than in `service/`, because the two maps it carries ARE the wire body: they
+ * are the `:specific-errors` and `:errors` values of the retained ex-data
+ * (`src/metabase/api/macros.clj:415-424`), already projected into the exact shape that goes out. The
+ * service layer never raises it -- the retained validation happens before the handler body runs
+ * (`src/metabase/bookmarks/api.clj:50-52`), so its port belongs at the web boundary.
+ *
+ * `web/BookmarkController` throws it for a `{model}` outside the five-member enum and for a
+ * non-positive `{id}`; [BookmarkValidationErrors] constructs it for a rejected request body. Build
+ * it through [BookmarkValidationErrors.exceptionFor] rather than directly, so the projection rules
+ * are applied in one place.
+ *
+ * Both maps are defensively copied and wrapped unmodifiable on construction: they are read on the
+ * response path after the throw site has returned, so a caller that kept a mutable reference could
+ * otherwise change a body already being serialized.
+ *
+ * @property errors the nested map with list indices REMOVED and one describe string per path.
+ * @property specificErrors the humanized projection, with list indices PRESERVED and a list of
+ *   messages at each leaf.
+ */
+public class BookmarkRequestInvalidException(
+    errors: Map<String, Any?>,
+    specificErrors: Map<String, Any?>,
+) : RuntimeException(MESSAGE) {
+
+    /** See the class documentation. Unmodifiable, and a copy of what was handed in. */
+    public val errors: Map<String, Any?> = Collections.unmodifiableMap(LinkedHashMap(errors))
+
+    /** See the class documentation. Unmodifiable, and a copy of what was handed in. */
+    public val specificErrors: Map<String, Any?> = Collections.unmodifiableMap(LinkedHashMap(specificErrors))
+
+    public companion object {
+
+        /**
+         * The exception's own message, which never reaches the wire.
+         *
+         * The retained equivalent is `"Invalid route parameters"` or `"Invalid body"`
+         * (`src/metabase/api/macros.clj:404-412`), and `api-exception-response` returns only the
+         * ex-data for a response carrying `:errors` -- so the retained body has no `message` key at
+         * all. This text exists for logs and stack traces, and one deliberately generic value is
+         * used for both origins so that nobody can mistake it for wire content.
+         */
+        public const val MESSAGE: String = "Invalid /api/bookmark request"
+    }
+}
+
+/**
+ * One rejected parameter or body member, described the way the wire body needs it.
+ *
+ * A deliberately thin value: it names WHERE the failure is and WHAT to say about it, and leaves every
+ * projection rule to [BookmarkValidationErrors]. That is what lets the controller report a bad
+ * `{model}` and a bad `{id}` with the same vocabulary the body validator uses, without either side
+ * knowing how the two output maps are shaped.
+ *
+ * @property propertyPath the failing member in Jakarta property-path form -- `model`, `id`,
+ *   `orderings`, `orderings[0].item_id`. This is exactly what `FieldError.getField()` produces, so a
+ *   bean-validation failure needs no rewriting, and a hand-built failure reads the same way.
+ * @property message the humanized message WITHOUT the `, received: …` clause, which
+ *   [BookmarkValidationErrors] appends. One of the four captured forms -- see
+ *   [BookmarkValidationErrors.MESSAGE_MODELS_ENUM], [BookmarkValidationErrors.MESSAGE_POSITIVE_INT],
+ *   [BookmarkValidationErrors.MESSAGE_MISSING_REQUIRED_KEY] and
+ *   [BookmarkValidationErrors.MESSAGE_INVALID_TYPE].
+ * @property rejectedValue the offending value, rendered with Clojure `pr-str` semantics by
+ *   [BookmarkValidationErrors.renderValue]. `null` renders as `nil`, which is also what the retained
+ *   implementation reports for an absent key.
+ */
+internal class BookmarkValidationFailure(
+    internal val propertyPath: String,
+    internal val message: String,
+    internal val rejectedValue: Any?,
+)
+
+/**
+ * The translator: Spring and Jakarta failures in, the two frozen validation maps out.
+ *
+ * ## Every string below is a CAPTURED BASELINE
+ *
+ * The describe strings and message prefixes were captured by driving the retained
+ * `metabase.api.macros/decode-and-validate-params` against the two schemas of
+ * `src/metabase/bookmarks/api.clj:50-52` and `:84-85` and reading the resulting ex-data -- they were
+ * NOT composed from a reading of Malli's humanizer, and they must be RE-CAPTURED if either schema,
+ * `ms/PositiveInt` (`src/metabase/util/malli/schema.clj:138-146`) or the `Models` enum changes. AAP
+ * §0.10.2 is explicit that a captured baseline wins over any expectation stated here: if the
+ * differential harness disagrees with a constant below, the constant is what changes.
+ *
+ * ## Two projections of one explanation, and they are NOT the same shape
+ *
+ * This is the detail that is easy to get exactly backwards.
+ *
+ *  - **`errors`** (`invalid-params-errors`, `src/metabase/api/macros.clj:379-398`) is a nested map
+ *    whose path is `(remove integer? in)` -- list INDICES ARE DROPPED. A failure at
+ *    `orderings[0].item_id` lands at `{"orderings": {"item_id": …}}`, and several failing elements
+ *    collapse onto the same path. The leaf is a SINGLE STRING: the `describe` of the schema at that
+ *    path, which makes it a function of the path alone and not of what went wrong -- an absent
+ *    `item_id` and a zero `item_id` produce the identical `errors` leaf. Where a path already carries
+ *    an error the FIRST one is kept.
+ *  - **`specific-errors`** (`invalid-params-specific-errors`, `:368-377`) is `me/humanize` with
+ *    `mu/humanize-include-value`, so it PRESERVES list structure -- index positions are kept, a
+ *    non-failing element is `null`, and the list is truncated after the highest FAILING index rather
+ *    than padded to the input length (captured: three elements with only the second failing yields
+ *    `[null, {…}]`, length two). Each leaf is a LIST OF STRINGS shaped
+ *    `"<message>, received: <pr-str value>"` (`src/metabase/util/malli.cljc:23-27`). A slot holds a
+ *    map when a member inside the element failed and a list of strings when the element ITSELF
+ *    failed.
+ *
+ * ## Nothing short-circuits
+ *
+ * Malli validates the whole map and reports every failure, so a request with both a bad `{model}`
+ * and a bad `{id}`, or with several bad `orderings` elements, produces one response naming all of
+ * them. Failures are ordered by the schemas' own declaration order ([FIELD_ORDER]) rather than by
+ * whatever order Hibernate Validator happens to report, because the JSON member order of the nested
+ * maps follows insertion order and the retained order is the declaration order.
+ */
+internal object BookmarkValidationErrors {
+
+    // ---------------------------------------------------------------------------------
+    // Top-level body keys
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * The humanized projection's key.
+     *
+     * A HYPHEN, from the Clojure keyword `:specific-errors`. This is why the body is assembled as a
+     * `Map` rather than a data class: a Kotlin property named `specificErrors` could not produce
+     * this key without a naming strategy, and a naming strategy is a global setting that would reach
+     * every other response in the module.
+     */
+    internal const val KEY_SPECIFIC_ERRORS: String = "specific-errors"
+
+    /** The describe projection's key. */
+    internal const val KEY_ERRORS: String = "errors"
+
+    // ---------------------------------------------------------------------------------
+    // Property names, in the schemas' declaration order
+    // ---------------------------------------------------------------------------------
+
+    /** The `POST`/`DELETE` route parameter naming the bookmark type. */
+    internal const val FIELD_MODEL: String = "model"
+
+    /** The `POST`/`DELETE` route parameter naming the item id. */
+    internal const val FIELD_ID: String = "id"
+
+    /** The `PUT /ordering` body's only member. */
+    internal const val FIELD_ORDERINGS: String = "orderings"
+
+    /** An ordering element's bookmark type. */
+    internal const val FIELD_TYPE: String = "type"
+
+    /** An ordering element's item id. */
+    internal const val FIELD_ITEM_ID: String = "item_id"
+
+    /**
+     * The Kotlin property name behind [FIELD_ITEM_ID].
+     *
+     * Bean validation reports JAVA property names, not JSON ones: a violation on the ordering
+     * element's item id arrives as `orderings[0].itemId`, because that is what the property is
+     * called, while the frozen wire key is `item_id`. Jackson, by contrast, reports the JSON name,
+     * because `@JsonProperty` has already renamed it by the time a binding failure is raised.
+     *
+     * So one of the two entry points needs translating and the other does not, and [wireNameOf]
+     * applies the same table to both so the invariant "a parsed path carries wire names" holds no
+     * matter which one produced it. Getting this wrong is invisible at compile time and produces a
+     * body with a `itemId` key that no client reads and no retained response contains -- which is how
+     * this constant came to exist: the parity harness caught exactly that.
+     *
+     * `model`, `id`, `orderings` and `type` need no entry: their property and wire names coincide.
+     */
+    private const val PROPERTY_ITEM_ID: String = "itemId"
+
+    /**
+     * Java property name to frozen wire name, for the names where the two differ.
+     *
+     * A property absent from this table passes through unchanged, so a wire name is idempotent under
+     * it and an unknown property is left alone rather than mangled. A property renamed in a request
+     * DTO without a matching entry here surfaces immediately: its wire key becomes the Java name and
+     * its `errors` leaf loses the describe string, both of which the differential suite compares.
+     */
+    private val WIRE_NAMES_BY_PROPERTY: Map<String, String> = mapOf(PROPERTY_ITEM_ID to FIELD_ITEM_ID)
+
+    /** The frozen wire name for [name], which is [name] itself unless the two forms differ. */
+    private fun wireNameOf(name: String): String = WIRE_NAMES_BY_PROPERTY[name] ?: name
+
+    // ---------------------------------------------------------------------------------
+    // Captured describe strings -- the `errors` leaves
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * `describe` of the `Models` enum (`src/metabase/bookmarks/api.clj:14-17`).
+     *
+     * Captured verbatim. Note the shape: bare names, comma-separated, NOT quoted -- the quoted form
+     * belongs to the humanized message, [MESSAGE_MODELS_ENUM], and mixing the two up is the single
+     * most likely way to fail this gate.
+     */
+    internal const val DESCRIBE_MODELS_ENUM: String =
+        "enum of card, dashboard, collection, document, exploration"
+
+    /**
+     * `describe` of `ms/PositiveInt`.
+     *
+     * The schema carries `:description` and an `:error/fn` returning the SAME text
+     * (`src/metabase/util/malli/schema.clj:138-146`), which is why [MESSAGE_POSITIVE_INT] is defined
+     * as this constant rather than repeated: the coincidence is a property of that schema, and
+     * stating it once means the two cannot drift apart if the schema ever separates them.
+     */
+    internal const val DESCRIBE_POSITIVE_INT: String = "value must be an integer greater than zero."
+
+    /**
+     * `describe` of the whole `BookmarkOrderings` schema
+     * (`src/metabase/bookmarks/api.clj:19-23`), reported when `orderings` itself is absent or is not
+     * a sequence, and also -- because indices are dropped -- when an ELEMENT rather than a member of
+     * an element failed.
+     *
+     * Captured verbatim, including the Clojure keyword rendering and the angle brackets.
+     */
+    internal const val DESCRIBE_BOOKMARK_ORDERINGS: String =
+        "sequence of map where {:type -> <enum of card, dashboard, collection, document, " +
+            "exploration>, :item_id -> <value must be an integer greater than zero.>}"
+
+    // ---------------------------------------------------------------------------------
+    // Captured humanized messages -- the `specific-errors` leaf prefixes
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * Malli's humanized message for a value outside the `Models` enum.
+     *
+     * Captured verbatim: each member DOUBLE-QUOTED, comma-separated, with `or` before the last and
+     * no comma before it, and no trailing full stop.
+     */
+    internal const val MESSAGE_MODELS_ENUM: String =
+        "should be either \"card\", \"dashboard\", \"collection\", \"document\" or \"exploration\""
+
+    /** Humanized message for a value that is not a positive integer. See [DESCRIBE_POSITIVE_INT]. */
+    internal const val MESSAGE_POSITIVE_INT: String = DESCRIBE_POSITIVE_INT
+
+    /** Humanized message for a key the request omitted entirely. */
+    internal const val MESSAGE_MISSING_REQUIRED_KEY: String = "missing required key"
+
+    /**
+     * Humanized message for a value of the wrong shape at a path whose schema declares no message of
+     * its own -- `orderings` given a string, or an element that is not a map.
+     */
+    internal const val MESSAGE_INVALID_TYPE: String = "invalid type"
+
+    /**
+     * The clause `mu/humanize-include-value` appends to every humanized message
+     * (`src/metabase/util/malli.cljc:23-27`).
+     *
+     * The word `received` passes through `tru` there; under the `en`/`US` locale the parity gate runs
+     * in, it is this literal. See limitation 1 in the file header.
+     */
+    internal const val RECEIVED_CLAUSE: String = ", received: "
+
+    /** Clojure's rendering of `nil`, which is also how an absent or unrecoverable value is reported. */
+    internal const val RENDERED_NIL: String = "nil"
+
+    // ---------------------------------------------------------------------------------
+    // The path contract table
+    // ---------------------------------------------------------------------------------
+
+    private const val PATH_SEPARATOR: String = "."
+
+    /** `orderings.type` -- the index-stripped path of an ordering element's type. */
+    internal const val PATH_ORDERINGS_TYPE: String = FIELD_ORDERINGS + PATH_SEPARATOR + FIELD_TYPE
+
+    /** `orderings.item_id` -- the index-stripped path of an ordering element's item id. */
+    internal const val PATH_ORDERINGS_ITEM_ID: String = FIELD_ORDERINGS + PATH_SEPARATOR + FIELD_ITEM_ID
+
+    /**
+     * What the retained schema says about one index-stripped path.
+     *
+     * @property description the `errors` leaf: the `describe` of the schema at this path.
+     * @property invalidValueMessage the `specific-errors` prefix for a value of the wrong shape at
+     *   this path. Only a fallback for bean validation, whose own constraint message is authoritative
+     *   (see [failureOf]); it is the primary source for a body Jackson could not bind at all, where
+     *   no constraint ever ran.
+     */
+    private class PathContract(val description: String, val invalidValueMessage: String)
+
+    /**
+     * Every path the two frozen schemas can fail at, in declaration order.
+     *
+     * `orderings` covers the container and, because [insertDescription] drops indices, an element as
+     * well -- which is exactly what the retained projection does, and why both captured cases agree
+     * on `DESCRIBE_BOOKMARK_ORDERINGS` and `invalid type`.
+     */
+    private val PATH_CONTRACTS: Map<String, PathContract> = linkedMapOf(
+        FIELD_MODEL to PathContract(DESCRIBE_MODELS_ENUM, MESSAGE_MODELS_ENUM),
+        FIELD_ID to PathContract(DESCRIBE_POSITIVE_INT, MESSAGE_POSITIVE_INT),
+        FIELD_ORDERINGS to PathContract(DESCRIBE_BOOKMARK_ORDERINGS, MESSAGE_INVALID_TYPE),
+        PATH_ORDERINGS_TYPE to PathContract(DESCRIBE_MODELS_ENUM, MESSAGE_MODELS_ENUM),
+        PATH_ORDERINGS_ITEM_ID to PathContract(DESCRIBE_POSITIVE_INT, MESSAGE_POSITIVE_INT),
+    )
+
+    /**
+     * Rank of each property name, used to order failures the way the schemas declare them.
+     *
+     * Hibernate Validator reports constraint violations in an unspecified order, so without this the
+     * JSON member order of `{"model": …, "id": …}` and `{"type": …, "item_id": …}` would vary
+     * between runs. A single flat table suffices because no name repeats at two levels of these two
+     * schemas; an unranked name sorts last, alphabetically, so the order stays deterministic even
+     * for a path this table does not know.
+     */
+    private val FIELD_ORDER: Map<String, Int> =
+        listOf(FIELD_MODEL, FIELD_ID, FIELD_ORDERINGS, FIELD_TYPE, FIELD_ITEM_ID)
+            .withIndex()
+            .associate { (rank, name) -> name to rank }
+
+    /** How far [jacksonCauseOf] walks a cause chain before giving up. */
+    private const val MAX_CAUSE_DEPTH: Int = 16
+
+    /**
+     * The message code that identifies an absent-key failure.
+     *
+     * `SpringValidatorAdapter` builds a bean-validation error's codes from most to least specific --
+     * `NotNull.reorderRequest.orderings`, `NotNull.orderings`, `NotNull.java.util.List`, `NotNull` --
+     * and `FieldError.getCode()` returns the LAST of them, which is the constraint's simple name.
+     * `@NotNull` is the only constraint in these DTOs that means "the request omitted this", so
+     * comparing against this one name is the whole of the classification [failureOf] needs.
+     */
+    private const val CODE_NOT_NULL: String = "NotNull"
+
+    // ---------------------------------------------------------------------------------
+    // Public entry points
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * Projects [failures] into the two frozen maps and wraps them in the exception the advice maps to
+     * a 400.
+     *
+     * Pure and directly callable: it opens nothing, reads no request state and touches no Spring
+     * type, so `BookmarkControllerTest` can assert the exact body for a given failure set without a
+     * dispatch. Every other entry point on this object funnels through it, which is what keeps the
+     * two projections consistent no matter which layer detected the problem.
+     *
+     * A failure whose [BookmarkValidationFailure.propertyPath] cannot be parsed is dropped rather
+     * than guessed at; see [parsePropertyPath]. An empty [failures] list therefore yields
+     * `{"specific-errors": {}, "errors": {}}` -- still a shape-correct 400, which is the only safe
+     * answer once nothing is known about what failed.
+     *
+     * @param failures the rejected members, in any order; they are sorted here.
+     * @return the exception carrying the two projections.
+     */
+    internal fun exceptionFor(failures: List<BookmarkValidationFailure>): BookmarkRequestInvalidException {
+        val resolved: List<ResolvedFailure> = failures
+            .mapNotNull { failure ->
+                parsePropertyPath(failure.propertyPath)?.let { segments -> ResolvedFailure(segments, failure) }
+            }
+            .sortedWith(FAILURE_ORDER)
+        return BookmarkRequestInvalidException(
+            errors = describeProjectionOf(resolved),
+            specificErrors = humanizedProjectionOf(resolved),
+        )
+    }
+
+    /**
+     * Translates a bean-validation failure on the `PUT /ordering` body.
+     *
+     * The message comes from this file, not from the violated constraint. The constraint is consulted
+     * for one thing only -- WHICH KIND of failure it was -- because the retained schema reports an
+     * absent key differently from a present-but-wrong value at the same path
+     * (`missing required key` against the path's own message), and the path alone cannot say which
+     * happened. `@NotNull` is the only constraint that means "absent", and Spring's final message code
+     * for a bean-validation error is the constraint's simple name (see [CODE_NOT_NULL]), so that one
+     * comparison is the whole classification.
+     *
+     * Deriving the text here rather than from `FieldError.getDefaultMessage()` is deliberate. The DTOs
+     * do carry the humanized prefixes as their constraint messages, and reading them would work
+     * today; but then an edit to a constraint message in another file would silently change a body the
+     * differential harness compares byte for byte, and the wire text would have two homes. It keeps
+     * one. `getDefaultMessage()` survives only as the last fallback for a path
+     * [PATH_CONTRACTS] does not know, which is the one case where this file genuinely has nothing to
+     * say.
+     *
+     * Only field errors are read. The two DTOs declare no class-level constraint, so
+     * `getGlobalErrors()` is always empty; a global error has no path in the retained body's shape,
+     * and inventing a top-level key the retained response can never contain would be a worse failure
+     * than reporting nothing.
+     *
+     * @param exception the failure Spring raised after validating the bound body.
+     * @return the 400 carrying every field error, ordered by [FIELD_ORDER].
+     */
+    internal fun translate(exception: MethodArgumentNotValidException): BookmarkRequestInvalidException =
+        exceptionFor(exception.fieldErrors.map(::failureOf))
+
+    /**
+     * Translates a body Jackson could not bind at all.
+     *
+     * Reachable for a type mismatch -- `{"orderings":"nope"}`, `item_id: "abc"`, a null element -- and
+     * for a body that is missing or JSON `null`. NOT reachable for syntactically malformed JSON:
+     * `wrap-json-body` parses the body outside the route map
+     * (`src/metabase/server/middleware/json.clj`), so what reaches the module is a re-serialization
+     * of an already-parsed value.
+     *
+     * The path comes from Jackson's own reference chain, which yields exactly the Jakarta form this
+     * object already understands -- `orderings`, `orderings[0].item_id` -- so the two origins share
+     * one projection. No constraint ran, so the message comes from [PATH_CONTRACTS].
+     *
+     * The rejected value is recovered only where Jackson carries it: `InvalidFormatException` exposes
+     * it and covers the realistic scalar mismatch, giving a body identical to the retained one. Where
+     * it does not -- a container given a scalar, an out-of-range number -- the value is unrecoverable
+     * and is reported as `nil` (limitation 5 in the file header). The request body cannot be re-read
+     * to find it: `servlet/HostServletRequest` buffers it once and memoizes a single stream, which
+     * the message converter has already drained.
+     *
+     * With no Jackson path at all -- a missing or `null` body -- the failure is reported as an absent
+     * `orderings` key, which is exactly what the retained leg answers: an empty body decodes to an
+     * empty parameter map, and the schema then reports `missing required key` at `orderings`.
+     *
+     * @param exception the failure Spring raised while reading the body.
+     * @return the 400 carrying the single failure Jackson could attribute.
+     */
+    internal fun translate(exception: HttpMessageNotReadableException): BookmarkRequestInvalidException {
+        val cause: JacksonException? = jacksonCauseOf(exception)
+        val segments: List<PathSegment>? = cause?.path?.let(::segmentsOf)
+        val failure: BookmarkValidationFailure = if (cause == null || segments == null) {
+            missingOrderingsFailure()
+        } else {
+            BookmarkValidationFailure(
+                propertyPath = propertyPathOf(segments),
+                message = contractFor(segments)?.invalidValueMessage ?: MESSAGE_INVALID_TYPE,
+                rejectedValue = rejectedValueOf(cause),
+            )
+        }
+        return exceptionFor(listOf(failure))
+    }
+
+    /**
+     * The failure to report for a `{model}` route segment outside the five-member enum.
+     *
+     * Provided here, and not left to the controller, because the message and the rendered value are
+     * both wire content and this file owns all of it. The raw segment is reported as received: the
+     * retained schema decodes route parameters as strings and reports the string it was given.
+     *
+     * @param rawModel the segment exactly as it arrived, or `null` if it was absent.
+     */
+    internal fun invalidModelFailure(rawModel: String?): BookmarkValidationFailure =
+        BookmarkValidationFailure(
+            propertyPath = FIELD_MODEL,
+            message = if (rawModel == null) MESSAGE_MISSING_REQUIRED_KEY else MESSAGE_MODELS_ENUM,
+            rejectedValue = rawModel,
+        )
+
+    /**
+     * The failure to report for an `{id}` route segment that is not a positive integer.
+     *
+     * The rendered value follows the retained decoder rather than the raw text: see
+     * [routeParameterValue] for why `"0"` is reported as `0` while `"abc"` is reported as `"abc"`.
+     *
+     * @param rawId the segment exactly as it arrived, or `null` if it was absent.
+     */
+    internal fun invalidIdFailure(rawId: String?): BookmarkValidationFailure =
+        BookmarkValidationFailure(
+            propertyPath = FIELD_ID,
+            message = if (rawId == null) MESSAGE_MISSING_REQUIRED_KEY else MESSAGE_POSITIVE_INT,
+            rejectedValue = routeParameterValue(rawId),
+        )
+
+    /**
+     * The value a rejected route segment is reported as.
+     *
+     * The retained pipeline decodes route parameters BEFORE validating them
+     * (`src/metabase/api/macros.clj:400-403`), and the string-to-integer decoder leaves a value it
+     * cannot parse untouched. So the reported value is a NUMBER when the segment parses as one and
+     * the STRING otherwise -- captured: `"0"` reports `0`, `"-5"` reports `-5`, `"abc"` reports
+     * `"abc"`, `""` reports `""`, and `"99999999999999999999"` reports the quoted string because it
+     * overflows. Kotlin's `toLongOrNull` accepts exactly what `Long/parseLong` does, including a
+     * leading sign and rejecting surrounding whitespace, so the two decoders agree.
+     *
+     * @param raw the segment as it arrived.
+     * @return a `Long` when [raw] parses as one, otherwise [raw] itself, or `null` for a null input.
+     */
+    internal fun routeParameterValue(raw: String?): Any? = raw?.let { text -> text.toLongOrNull() ?: text }
+
+    /**
+     * Renders [value] the way Clojure's `pr-str` renders it, for the `, received: …` clause.
+     *
+     * `pr-str` is what `mu/humanize-include-value` calls
+     * (`src/metabase/util/malli.cljc:23-27`), so this is a wire-format function and not a debugging
+     * convenience. The rules that matter, all captured from the retained implementation:
+     *
+     *  - `null` renders as `nil`, unquoted.
+     *  - a string is DOUBLE-QUOTED, with `pr-str`'s escape set applied -- backslash, double quote,
+     *    and the six control characters Clojure names. Every other character, printable or not, is
+     *    emitted as-is, which is `pr-str`'s behaviour rather than a JSON escape rule.
+     *  - a `BigInteger` gains Clojure's `N` suffix and a `BigDecimal` its `M` suffix, because those
+     *    are the literals `pr-str` emits for arbitrary-precision values.
+     *  - every other number and a boolean render through `toString`, which agrees with `pr-str`
+     *    character for character: `0`, `-5`, `1.5`, `1.0`, `true`.
+     *
+     * The final fallback covers no value these two schemas can carry; it renders `toString` rather
+     * than throwing, because a response path is the wrong place to fail over a diagnostic string.
+     *
+     * @param value the rejected value.
+     * @return its `pr-str` rendering.
+     */
+    internal fun renderValue(value: Any?): String = when (value) {
+        null -> RENDERED_NIL
+        is String -> renderString(value)
+        is BigInteger -> value.toString() + BIG_INTEGER_SUFFIX
+        is BigDecimal -> value.toString() + BIG_DECIMAL_SUFFIX
+        else -> value.toString()
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Path parsing
+    // ---------------------------------------------------------------------------------
+
+    /** One step of a property path: a named member, or a position in a list. */
+    private sealed interface PathSegment {
+
+        /** A named member, such as `orderings` or `item_id`. */
+        class Field(val name: String) : PathSegment
+
+        /** A zero-based position in a list. */
+        class Index(val index: Int) : PathSegment
+    }
+
+    /** A failure whose path has been parsed, paired with the failure it came from. */
+    private class ResolvedFailure(val segments: List<PathSegment>, val failure: BookmarkValidationFailure)
+
+    /** Clojure's arbitrary-precision integer literal suffix. */
+    private const val BIG_INTEGER_SUFFIX: String = "N"
+
+    /** Clojure's arbitrary-precision decimal literal suffix. */
+    private const val BIG_DECIMAL_SUFFIX: String = "M"
+
+    /**
+     * Parses a Jakarta property path into segments, or returns `null` if it is not one.
+     *
+     * Accepts `model`, `orderings`, `orderings[0]` and `orderings[0].item_id`, including repeated
+     * subscripts, and translates each member name to its frozen wire form through [wireNameOf] --
+     * which is why a bean-validation path naming `itemId` still produces the `item_id` key. Returns
+     * `null` -- and so drops the failure -- for an empty path, an empty member name, an unbalanced
+     * bracket, or a subscript that is not a non-negative integer. Jakarta uses
+     * the same bracket syntax for a MAP key, which neither of these DTOs has; refusing it is
+     * preferable to inventing a position for it, because a fabricated index would place a message
+     * against the wrong element.
+     */
+    private fun parsePropertyPath(propertyPath: String): List<PathSegment>? {
+        val segments = mutableListOf<PathSegment>()
+        var valid = propertyPath.isNotEmpty()
+        for (token in propertyPath.split(PATH_SEPARATOR)) {
+            if (!valid) {
+                break
+            }
+            val bracket = token.indexOf('[')
+            val name = if (bracket < 0) token else token.substring(0, bracket)
+            valid = name.isNotEmpty()
+            if (valid) {
+                segments += PathSegment.Field(wireNameOf(name))
+                if (bracket >= 0) {
+                    valid = appendSubscripts(token.substring(bracket), segments)
+                }
+            }
+        }
+        return segments.takeIf { valid }
+    }
+
+    /**
+     * Appends the `[n]` subscripts of [subscripts] to [segments], reporting whether they parsed.
+     *
+     * Split out from [parsePropertyPath] so each function does one thing: this one understands
+     * brackets, that one understands dots.
+     */
+    private fun appendSubscripts(subscripts: String, segments: MutableList<PathSegment>): Boolean {
+        var remaining = subscripts
+        var valid = true
+        while (valid && remaining.isNotEmpty()) {
+            val close = if (remaining.first() == '[') remaining.indexOf(']') else -1
+            val index = if (close < 0) {
+                null
+            } else {
+                remaining.substring(1, close).toIntOrNull()?.takeIf { it >= 0 }
+            }
+            if (index == null) {
+                valid = false
+            } else {
+                segments += PathSegment.Index(index)
+                remaining = remaining.substring(close + 1)
+            }
+        }
+        return valid
+    }
+
+    /**
+     * Converts Jackson's reference chain into segments, or returns `null` if it names no member.
+     *
+     * A reference carries either a property name or a list index -- `getPropertyName()` is null for
+     * the latter and `getIndex()` is negative for the former. A chain that does not begin with a
+     * named member cannot be placed in the body's shape and is refused.
+     */
+    private fun segmentsOf(references: List<JacksonException.Reference>): List<PathSegment>? {
+        val segments = mutableListOf<PathSegment>()
+        for (reference in references) {
+            val property: String? = reference.propertyName
+            if (property != null) {
+                segments += PathSegment.Field(wireNameOf(property))
+            } else {
+                val index: Int = reference.index
+                if (index < 0) {
+                    return null
+                }
+                segments += PathSegment.Index(index)
+            }
+        }
+        return segments.takeIf { it.isNotEmpty() && it.first() is PathSegment.Field }
+    }
+
+    /** Renders [segments] back into Jakarta property-path form, for [BookmarkValidationFailure]. */
+    private fun propertyPathOf(segments: List<PathSegment>): String = buildString {
+        for (segment in segments) {
+            when (segment) {
+                is PathSegment.Field -> {
+                    if (isNotEmpty()) {
+                        append(PATH_SEPARATOR)
+                    }
+                    append(segment.name)
+                }
+                is PathSegment.Index -> append('[').append(segment.index).append(']')
+            }
+        }
+    }
+
+    /** The member names of [segments], with list indices dropped -- the `errors` path. */
+    private fun fieldNamesOf(segments: List<PathSegment>): List<String> =
+        segments.filterIsInstance<PathSegment.Field>().map(PathSegment.Field::name)
+
+    /** The [PATH_CONTRACTS] entry for [segments], keyed by its index-stripped path. */
+    private fun contractFor(segments: List<PathSegment>): PathContract? =
+        PATH_CONTRACTS[fieldNamesOf(segments).joinToString(PATH_SEPARATOR)]
+
+    // ---------------------------------------------------------------------------------
+    // Deterministic ordering
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * Orders failures the way the retained schemas declare their members.
+     *
+     * Used with a stable sort, so failures that compare equal keep the order they were reported in.
+     */
+    private val FAILURE_ORDER: Comparator<ResolvedFailure> =
+        Comparator { left, right -> comparePaths(left.segments, right.segments) }
+
+    /** Compares two paths segment by segment, the shorter one first when one is a prefix. */
+    private fun comparePaths(left: List<PathSegment>, right: List<PathSegment>): Int {
+        val shared = minOf(left.size, right.size)
+        for (position in 0 until shared) {
+            val comparison = compareSegments(left[position], right[position])
+            if (comparison != 0) {
+                return comparison
+            }
+        }
+        return left.size.compareTo(right.size)
+    }
+
+    /**
+     * Compares two segments at the same depth.
+     *
+     * Indices compare numerically so elements are reported in list order. Names compare by
+     * [FIELD_ORDER]. A name sorts before an index at the same depth, so a container's own failure is
+     * reported before its elements' -- an ordering the retained projections never have to express,
+     * because one explanation never contains both, but one that has to be decided rather than left
+     * to chance.
+     */
+    private fun compareSegments(left: PathSegment, right: PathSegment): Int = when {
+        left is PathSegment.Index && right is PathSegment.Index -> left.index.compareTo(right.index)
+        left is PathSegment.Field && right is PathSegment.Field -> compareFieldNames(left.name, right.name)
+        left is PathSegment.Field -> -1
+        else -> 1
+    }
+
+    /** Compares member names by [FIELD_ORDER], falling back to alphabetical for an unranked name. */
+    private fun compareFieldNames(left: String, right: String): Int {
+        val leftRank = FIELD_ORDER[left] ?: Int.MAX_VALUE
+        val rightRank = FIELD_ORDER[right] ?: Int.MAX_VALUE
+        return if (leftRank == rightRank) left.compareTo(right) else leftRank.compareTo(rightRank)
+    }
+
+    // ---------------------------------------------------------------------------------
+    // The two projections
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * One node of a projected body. Shared by both projections so they render identically, differing
+     * only in what is inserted and where.
+     */
+    private sealed interface BodyNode
+
+    /** A JSON object. Insertion-ordered, because member order follows insertion order on the wire. */
+    private class BodyObject : BodyNode {
+        val fields: LinkedHashMap<String, BodyNode> = LinkedHashMap()
+    }
+
+    /** A JSON array, held sparsely by index and rendered with `null` in the gaps. */
+    private class BodyArray : BodyNode {
+        val slots: LinkedHashMap<Int, BodyNode> = LinkedHashMap()
+    }
+
+    /** A single describe string -- an `errors` leaf. */
+    private class BodyText(val text: String) : BodyNode
+
+    /** A list of humanized messages -- a `specific-errors` leaf. */
+    private class BodyMessages : BodyNode {
+        val messages: MutableList<String> = mutableListOf()
+    }
+
+    /**
+     * Builds the `errors` map: indices dropped, one describe string per path, first error wins.
+     *
+     * The describe string comes from [PATH_CONTRACTS], which makes it a function of the path alone --
+     * faithfully, since the retained projection reads `describe` of the schema at that path and never
+     * looks at what went wrong. A path the table does not know falls back to the failure's own
+     * message, so both projections stay populated rather than one of them silently losing a member;
+     * that can only happen if a request DTO grows a property the two frozen schemas do not have.
+     */
+    private fun describeProjectionOf(failures: List<ResolvedFailure>): Map<String, Any?> {
+        val root = BodyObject()
+        for (resolved in failures) {
+            val description = contractFor(resolved.segments)?.description ?: resolved.failure.message
+            insertDescription(root, resolved.segments, description)
+        }
+        return renderObject(root)
+    }
+
+    /**
+     * Builds the `specific-errors` map: indices preserved, a list of messages at each leaf.
+     *
+     * Several messages at one path accumulate in encounter order, matching a humanizer that reports
+     * every error rather than the first.
+     */
+    private fun humanizedProjectionOf(failures: List<ResolvedFailure>): Map<String, Any?> {
+        val root = BodyObject()
+        for (resolved in failures) {
+            insertMessage(root, resolved.segments, humanizedMessageOf(resolved.failure))
+        }
+        return renderObject(root)
+    }
+
+    /** `"<message>, received: <pr-str value>"` -- the frozen leaf shape. */
+    private fun humanizedMessageOf(failure: BookmarkValidationFailure): String =
+        failure.message + RECEIVED_CLAUSE + renderValue(failure.rejectedValue)
+
+    /**
+     * Inserts a describe string at the index-stripped path of [segments].
+     *
+     * Returns without writing when an ancestor of the path already holds a describe string, which is
+     * the shape clash the retained `assoc-in` would hit; the retained code would fail outright there,
+     * and both behaviours are unreachable because one explanation never reports a container and a
+     * member of it together. Keeping the first value at a path is the retained rule, expressed here
+     * by `putIfAbsent`.
+     */
+    private fun insertDescription(root: BodyObject, segments: List<PathSegment>, description: String) {
+        val names = fieldNamesOf(segments)
+        if (names.isEmpty()) {
+            return
+        }
+        var current: BodyObject = root
+        for (position in 0 until names.size - 1) {
+            val child = current.fields.getOrPut(names[position]) { BodyObject() }
+            current = child as? BodyObject ?: return
+        }
+        current.fields.putIfAbsent(names.last(), BodyText(description))
+    }
+
+    /**
+     * Inserts a humanized message at the full path of [segments], indices included.
+     *
+     * Each container is created according to the NEXT segment -- an array when an index follows, an
+     * object when a name does -- so `orderings[0].item_id` produces an array of objects while
+     * `orderings[0]` alone produces an array of message lists, which is exactly the difference
+     * between the two captured shapes. A segment that meets an incompatible existing node stops the
+     * insertion rather than overwriting it, so the first failure at a path wins and no clash can
+     * throw on the response path.
+     */
+    private fun insertMessage(root: BodyObject, segments: List<PathSegment>, message: String) {
+        var current: BodyNode = root
+        for (position in segments.indices) {
+            val segment = segments[position]
+            val child: BodyNode? = when (segment) {
+                is PathSegment.Field ->
+                    (current as? BodyObject)?.fields?.getOrPut(segment.name) { childFor(segments, position) }
+                is PathSegment.Index ->
+                    (current as? BodyArray)?.slots?.getOrPut(segment.index) { childFor(segments, position) }
+            }
+            current = child ?: return
+        }
+        (current as? BodyMessages)?.messages?.add(message)
+    }
+
+    /** The container -- or leaf -- that must sit at [position] of [segments]. */
+    private fun childFor(segments: List<PathSegment>, position: Int): BodyNode = when {
+        position == segments.lastIndex -> BodyMessages()
+        segments[position + 1] is PathSegment.Index -> BodyArray()
+        else -> BodyObject()
+    }
+
+    /** Renders an object node, which is always what a projection's root is. */
+    private fun renderObject(node: BodyObject): Map<String, Any?> {
+        val rendered = LinkedHashMap<String, Any?>(node.fields.size)
+        for ((name, child) in node.fields) {
+            rendered[name] = renderNode(child)
+        }
+        return rendered
+    }
+
+    /**
+     * Renders an array node, `null` in every position that reported nothing.
+     *
+     * The length is the highest FAILING index plus one, never the length of the submitted list, which
+     * is what the retained humanizer produces -- captured: three elements with only the second
+     * failing yields two positions.
+     */
+    private fun renderArray(node: BodyArray): List<Any?> {
+        val highest = node.slots.keys.maxOrNull() ?: return emptyList()
+        return (0..highest).map { position -> node.slots[position]?.let(::renderNode) }
+    }
+
+    /** Renders any node into the plain `Map` / `List` / `String` values Jackson serializes. */
+    private fun renderNode(node: BodyNode): Any? = when (node) {
+        is BodyObject -> renderObject(node)
+        is BodyArray -> renderArray(node)
+        is BodyText -> node.text
+        is BodyMessages -> node.messages.toList()
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Failure extraction
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * Converts one bean-validation field error into a failure.
+     *
+     * A `@NotNull` violation is the absent-key form; anything else is the path's own wrong-value
+     * message; and a path [PATH_CONTRACTS] does not know falls back to the constraint's message and
+     * then to `invalid type`, so a failure is never dropped for want of a table entry. See [translate]
+     * for why the table leads and the constraint follows.
+     *
+     * `getRejectedValue()` is the value the binder actually held, so a `@Positive` violation on
+     * `item_id` reports the number while a `@NotNull` violation reports `nil` -- which is exactly what
+     * the retained implementation reports for an absent key.
+     */
+    private fun failureOf(fieldError: FieldError): BookmarkValidationFailure {
+        val path: String = fieldError.field
+        val contract: PathContract? = parsePropertyPath(path)?.let(::contractFor)
+        val message: String = when {
+            fieldError.code == CODE_NOT_NULL -> MESSAGE_MISSING_REQUIRED_KEY
+            contract != null -> contract.invalidValueMessage
+            else -> fieldError.defaultMessage ?: MESSAGE_INVALID_TYPE
+        }
+        return BookmarkValidationFailure(
+            propertyPath = path,
+            message = message,
+            rejectedValue = fieldError.rejectedValue,
+        )
+    }
+
+    /**
+     * The failure reported for a body that carried no `orderings` member at all.
+     *
+     * Matches the retained answer for a missing or `null` request body: the parameter map is empty, so
+     * the schema reports an absent key with a `nil` value.
+     */
+    private fun missingOrderingsFailure(): BookmarkValidationFailure =
+        BookmarkValidationFailure(
+            propertyPath = FIELD_ORDERINGS,
+            message = MESSAGE_MISSING_REQUIRED_KEY,
+            rejectedValue = null,
+        )
+
+    /**
+     * The first Jackson failure in [exception]'s cause chain that names a path, or `null`.
+     *
+     * Bounded rather than unbounded: a cause chain is not guaranteed acyclic, and an error path is
+     * the last place that should be able to spin.
+     */
+    private fun jacksonCauseOf(exception: Throwable): JacksonException? {
+        var current: Throwable? = exception
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_DEPTH) {
+            if (current is JacksonException && current.path.isNotEmpty()) {
+                return current
+            }
+            current = current.cause
+            depth++
+        }
+        return null
+    }
+
+    /**
+     * The value [cause] rejected, where Jackson carries it.
+     *
+     * Only `InvalidFormatException` does, and it covers the scalar mismatch that actually reaches
+     * this module. `null` means either a genuinely null value or one that could not be recovered;
+     * both render as `nil`, so the two need not be distinguished. See limitation 5 in the file header.
+     */
+    private fun rejectedValueOf(cause: JacksonException): Any? =
+        if (cause is InvalidFormatException) cause.value else null
+
+    /**
+     * Renders [value] as a Clojure string literal.
+     *
+     * Clojure's `char-escape-string` names exactly seven characters -- backslash, double quote,
+     * newline, tab, carriage return, form feed and backspace -- and emits every other character
+     * unchanged, including control characters a JSON escaper would encode. Reproduced literally,
+     * because the result is compared byte for byte.
+     */
+    private fun renderString(value: String): String = buildString(value.length + 2) {
+        append('"')
+        for (character in value) {
+            when (character) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\t' -> append("\\t")
+                '\r' -> append("\\r")
+                '\u000C' -> append("\\f")
+                '\b' -> append("\\b")
+                else -> append(character)
+            }
+        }
+        append('"')
+    }
+}
+
+/**
+ * The two responses that carry no body at all.
+ *
+ * AAP §0.5.1 assigns "the 204 empty body (`src/metabase/api/common.clj:310-312`)" to this file, so
+ * `web/BookmarkController` returns [noContent] from both `DELETE /{model}/{id}` and
+ * `PUT /ordering` rather than building a 204 of its own. Keeping it here means one file owns the
+ * whole wire contract -- the five error bodies and the one empty one.
+ */
+internal object BookmarkResponses {
+
+    /**
+     * `204 No Content` with a genuinely empty body and no `Content-Type`.
+     *
+     * The retained value is `api/generic-204-no-content` = `{:status 204, :body nil}`
+     * (`src/metabase/api/common.clj:310-312`), and a nil body means
+     * `wrap-streamed-json-response*` writes nothing and `add-content-type*` labels nothing.
+     *
+     * "Empty" is load-bearing rather than tidy. `frontend/src/metabase/api/bookmark.ts:37-48` guards
+     * its cache invalidation with `...(bookmark ? [idTag("bookmark", bookmark.id)] : [])`, so a `{}`
+     * body would be truthy and would add a cache tag for a bookmark that does not exist; and
+     * `test/metabase/bookmarks/api_test.clj:149,158` assert that the 204 response parses as `nil`,
+     * which `{}` would not.
+     *
+     * A fresh entity is returned on each call rather than a shared constant. `ResponseEntity` is
+     * effectively immutable -- `HttpEntity` wraps its headers read-only -- so a constant would be
+     * safe, but a factory removes the question entirely and costs nothing on a path that runs once
+     * per request.
+     *
+     * @return the 204, typed `Void` so no converter is ever selected for it.
+     */
+    internal fun noContent(): ResponseEntity<Void> = ResponseEntity.noContent().build()
+}
+
+/**
+ * Maps every refusal the `/api/bookmark` endpoints can raise onto its frozen response.
+ *
+ * Discovered by the component scan rooted at `metabase.bookmarks.BookmarksApplication`, and reached
+ * through `ExceptionHandlerExceptionResolver`, which runs ahead of Spring's
+ * `DefaultHandlerExceptionResolver` -- so the bodies below replace Spring's defaults rather than
+ * competing with them. Every error path therefore travels the production dispatch route, which
+ * AAP §0.4.4 requires precisely because a silently unregistered exception resolver is the failure
+ * mode this design is most exposed to.
+ *
+ * No constructor dependencies, no state, no configuration property, no logging the retained
+ * endpoints do not perform -- which is none. No `@Order` and no `basePackages`: there is exactly one
+ * advice in this context, so both would state a precedence that nothing else competes for. The class
+ * is not marked `open`; the Kotlin `spring` plugin opens annotated types, and saying it by hand would
+ * say something different from what is meant.
+ *
+ * Refusals raised by the service layer are handled through their sealed base type with an exhaustive
+ * `when` and NO `else` arm. That is a deliberate choice over four separate handler methods: it makes
+ * a fifth refusal a COMPILE error in this file instead of an exception that silently escapes to
+ * Ring's `raise` and becomes a 500. `service/BookmarkService` documents the hierarchy as sealed for
+ * exactly this purpose.
+ *
+ * What is NOT handled here, and why, is set out in the file header -- the unmatched path and method,
+ * `HandlerMethodValidationException`, any catch-all, and the OAuth scope check.
+ */
+@RestControllerAdvice
+public class BookmarkExceptionHandler {
+
+    init {
+        verifyFrozenWireContract()
+    }
+
+    /**
+     * Every refusal the service layer raises -- **404**, **403** or **400**, always `text/plain`.
+     *
+     * The four bodies, in the order `src/metabase/bookmarks/api.clj:53-58` can produce them:
+     *
+     *  - [BookmarkTargetNotFoundException] -> 404 [TARGET_NOT_FOUND_BODY]. The `check-404` arm of
+     *    `api/read-check`, which runs before `check-403` (`src/metabase/api/common.clj:333-353`) --
+     *    a boolean permission result could not reproduce that split, which is why the boundary's is
+     *    three-valued.
+     *  - [BookmarkAccessDeniedException] -> 403 [PERMISSION_DENIED_BODY].
+     *  - [BookmarkAlreadyExistsException] -> 400 [BOOKMARK_ALREADY_EXISTS_BODY]. Taken from the
+     *    constant rather than from the exception's own message, so the wire text has exactly one
+     *    home; [verifyFrozenWireContract] pins the two together.
+     *  - [BookmarkContentRejectedException] -> 400 with the exception's message VERBATIM. The
+     *    enterprise `check-allowed-content` throws `(ex-info error-message {:status-code 400})`,
+     *    whose human-readable text is the exception message while its `ex-data` carries only the
+     *    status (`enterprise/backend/src/metabase_enterprise/library/validation.clj:32`). The
+     *    boundary extracted that text and the service transported it; re-wording it, wrapping it in
+     *    JSON or folding the condition into a 403 would each lose information the retained response
+     *    carries.
+     *
+     * @param exception the refusal.
+     * @return the frozen plain-text response for it.
+     */
+    @ExceptionHandler(BookmarkServiceException::class)
+    public fun handleServiceRefusal(exception: BookmarkServiceException): ResponseEntity<String> =
+        when (exception) {
+            is BookmarkTargetNotFoundException -> plainText(HttpStatus.NOT_FOUND, TARGET_NOT_FOUND_BODY)
+            is BookmarkAccessDeniedException -> plainText(HttpStatus.FORBIDDEN, PERMISSION_DENIED_BODY)
+            is BookmarkAlreadyExistsException -> plainText(HttpStatus.BAD_REQUEST, BOOKMARK_ALREADY_EXISTS_BODY)
+            is BookmarkContentRejectedException ->
+                plainText(HttpStatus.BAD_REQUEST, exception.message ?: EMPTY_BODY)
+        }
+
+    /**
+     * A request the controller rejected against the frozen schema -- **400**, JSON.
+     *
+     * Raised by `web/BookmarkController` for a `{model}` outside the five-member enum or a
+     * non-positive `{id}`, both of which the retained implementation rejects before the handler body
+     * runs (`src/metabase/bookmarks/api.clj:50-52`).
+     *
+     * @param exception the refusal, carrying both projections already built.
+     * @return the two-key validation body.
+     */
+    @ExceptionHandler(BookmarkRequestInvalidException::class)
+    public fun handleRequestInvalid(
+        exception: BookmarkRequestInvalidException,
+    ): ResponseEntity<Map<String, Any?>> = validationBody(exception)
+
+    /**
+     * A `PUT /ordering` body that bound but failed bean validation -- **400**, JSON.
+     *
+     * @param exception the failure Spring raised after validating the bound body.
+     * @return the two-key validation body, naming every field error at once.
+     */
+    @ExceptionHandler(MethodArgumentNotValidException::class)
+    public fun handleBeanValidation(
+        exception: MethodArgumentNotValidException,
+    ): ResponseEntity<Map<String, Any?>> = validationBody(BookmarkValidationErrors.translate(exception))
+
+    /**
+     * A `PUT /ordering` body Jackson could not bind at all -- **400**, JSON.
+     *
+     * A type mismatch reaches here; syntactically malformed JSON cannot, because the retained
+     * middleware parses the body before the module is dispatched. See
+     * [BookmarkValidationErrors.translate] for what is recoverable and what is not.
+     *
+     * @param exception the failure Spring raised while reading the body.
+     * @return the two-key validation body.
+     */
+    @ExceptionHandler(HttpMessageNotReadableException::class)
+    public fun handleUnreadableBody(
+        exception: HttpMessageNotReadableException,
+    ): ResponseEntity<Map<String, Any?>> = validationBody(BookmarkValidationErrors.translate(exception))
+
+    /**
+     * A plain-text response, labelled and encoded the way the retained stack labels and encodes one.
+     *
+     * The media type is set explicitly for two independent reasons: without it the JSON converter
+     * would serialize the `String` and emit it QUOTED under `application/json`, and with it content
+     * negotiation is bypassed so an `Accept: application/json` client still receives `text/plain`
+     * rather than a 406 -- which is what the retained endpoints do, since they set no `Accept`
+     * expectations at all.
+     */
+    private fun plainText(status: HttpStatus, body: String): ResponseEntity<String> =
+        ResponseEntity.status(status).contentType(TEXT_PLAIN_UTF8).body(body)
+
+    /**
+     * The validation response: **400** with EXACTLY the two top-level keys, in the retained order.
+     *
+     * A `LinkedHashMap` rather than a data class, because `specific-errors` carries a hyphen that no
+     * Kotlin property name produces, and because a map sidesteps every property-naming-strategy risk
+     * for a body whose key set is frozen. `specific-errors` is written first, matching the order the
+     * retained ex-data map preserves after `:status-code` is removed
+     * (`src/metabase/api/macros.clj:415-424`), so the serialized bytes match as well as the parsed
+     * structure.
+     *
+     * There is deliberately no third key. In particular no `message`: `api-exception-response`
+     * returns only the remaining ex-data for a response carrying `:errors`
+     * (`src/metabase/server/middleware/exceptions.clj:40-44`), so the retained body has none.
+     */
+    private fun validationBody(
+        exception: BookmarkRequestInvalidException,
+    ): ResponseEntity<Map<String, Any?>> {
+        val body: Map<String, Any?> = linkedMapOf(
+            BookmarkValidationErrors.KEY_SPECIFIC_ERRORS to exception.specificErrors,
+            BookmarkValidationErrors.KEY_ERRORS to exception.errors,
+        )
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(body)
+    }
+
+    /**
+     * Fails context refresh if the service layer's refusal contract has drifted from what this file
+     * answers with.
+     *
+     * The validation vocabulary needs no such check: every describe string and message prefix is
+     * declared in [BookmarkValidationErrors] and nowhere else, which is why
+     * [BookmarkValidationErrors.translate] derives them there instead of reading another file's
+     * constraint messages. What DOES cross a file boundary is the refusal contract itself, and none of
+     * it is checked by the compiler:
+     *
+     *  - the duplicate message, declared by `service/BookmarkAlreadyExistsException` and reproduced
+     *    as [BOOKMARK_ALREADY_EXISTS_BODY];
+     *  - the ABSENCE of a message on the 404 and the 403, which is what makes this file the only
+     *    source of those two bodies -- a message appearing there would mean the division of labour had
+     *    moved without this file being told;
+     *  - the pass-through of the content-rejection text, which must arrive unaltered;
+     *  - the four statuses those refusals declare, against the [HttpStatus] values answered here.
+     *
+     * A divergence in any of them would produce a response that looks right and fails a gate that
+     * compares bodies byte for byte. Checking at start-up rather than in a test is what AAP §0.4.4
+     * asks for -- a broken invariant surfaces at `init`, not mid-request -- and one bean is created,
+     * so the exception instances constructed below are built once for the life of the module.
+     */
+    private fun verifyFrozenWireContract() {
+        val duplicate = BookmarkAlreadyExistsException()
+        val notFound = BookmarkTargetNotFoundException()
+        val denied = BookmarkAccessDeniedException()
+        val rejected = BookmarkContentRejectedException(CONTENT_REJECTION_PROBE)
+
+        requireSameText("the duplicate-create body", duplicate.message, BOOKMARK_ALREADY_EXISTS_BODY)
+        requireSameText("the 404 body", notFound.message, null)
+        requireSameText("the 403 body", denied.message, null)
+        requireSameText("the content-rejection body", rejected.message, CONTENT_REJECTION_PROBE)
+
+        requireSameStatus("the duplicate-create status", duplicate.status, HttpStatus.BAD_REQUEST)
+        requireSameStatus("the 404 status", notFound.status, HttpStatus.NOT_FOUND)
+        requireSameStatus("the 403 status", denied.status, HttpStatus.FORBIDDEN)
+        requireSameStatus("the content-rejection status", rejected.status, HttpStatus.BAD_REQUEST)
+    }
+
+    /**
+     * Asserts that two declarations of the same wire text agree, `null` meaning "must carry none".
+     *
+     * A function rather than an inline comparison so the check is a real runtime comparison: two
+     * compile-time constants compared in place invite the compiler to fold the condition away and
+     * the reader to assume the guard is doing something it is not.
+     *
+     * A `null` [expected] is not a weaker check but a different one: the 404 and the 403 refusals
+     * must carry NO message, because that absence is what leaves this file the only source of those
+     * two bodies. A message appearing there would mean the division of labour had moved without this
+     * file being told.
+     */
+    private fun requireSameText(role: String, declared: String?, expected: String?) {
+        require(declared == expected) {
+            "Frozen /api/bookmark wire text has drifted for $role: the declaring file says " +
+                "${renderForDiagnostic(declared)} but web/BookmarkExceptionHandler expects " +
+                "${renderForDiagnostic(expected)}. These bodies are compared byte for byte against " +
+                "the retained implementation, so one of the two was edited without the other."
+        }
+    }
+
+    /** Asserts that a refusal's declared status is the one this file answers with. */
+    private fun requireSameStatus(role: String, declared: Int, expected: HttpStatus) {
+        require(declared == expected.value()) {
+            "Frozen /api/bookmark status has drifted for $role: the declaring file says $declared " +
+                "but web/BookmarkExceptionHandler answers ${expected.value()}."
+        }
+    }
+
+    /** Quotes a value for a diagnostic, so a trailing space or an empty string is visible in it. */
+    private fun renderForDiagnostic(value: String?): String =
+        if (value == null) "<none>" else "\"" + value + "\""
+
+    private companion object {
+
+        /**
+         * `text/plain`, encoded UTF-8.
+         *
+         * The charset never reaches the wire -- `servlet/HostServletResponse` renders any
+         * `text/plain` variant as the bare literal the retained stack emits -- but naming it fixes
+         * the encoding the string converter uses instead of inheriting a configured default, which
+         * makes the BYTES deterministic as well as the label.
+         */
+        private val TEXT_PLAIN_UTF8: MediaType = MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8)
+
+        /**
+         * The text [verifyFrozenWireContract] passes through the content-rejection transport.
+         *
+         * Deliberately not a real rejection message: the point of that check is that the transport
+         * returns whatever it was handed, unaltered, so any distinctive string proves it.
+         */
+        private const val CONTENT_REJECTION_PROBE: String = "content rejection transport probe"
+    }
+}
