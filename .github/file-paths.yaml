@@ -109,6 +109,9 @@ backend_ci: &backend_ci
 backend_sources: &backend_sources
   - *shared_sources
   - "**deps.edn"
+  # Kotlin/Gradle backend sub-tree — without it a Kotlin-only commit matches no
+  # backend filter and every job in backend.yml is skipped.
+  - "backend/**"
   - "enterprise/backend/src/**"
   - "src/**"
   - "modules/drivers/{*,*/{*,!(test)/**}}"
@@ -235,5 +238,7 @@ openapi:
   - "src/metabase/*/api/*.clj"
   - "enterprise/backend/src/metabase_enterprise/**/api.clj"
   - "enterprise/backend/src/metabase_enterprise/**/api/*.clj"
+  # Kotlin OpenAPI descriptors — the counterpart of the api.clj globs above.
+  - "backend/**"
   - "resources/openapi/**"
   - "package.json"
