@@ -17,6 +17,16 @@ package metabase.compat
  * those observations is made on what travels through here. A response that is *almost* right is a broken public
  * REST contract for `/api/bookmark`, which is the one thing this pilot must not do.
  *
+ * A `null` `HostResponse` is not one of these. [ModuleHandler.handle] is declared to return `HostResponse?`, and the
+ * absence of an instance means something no instance can express: the module declines the request and the host's own
+ * routing continues past it, which `RingTypes` performs as `(respond nil)` — the same fall-through the retained
+ * `defendpoint` router produces for a path or method it does not match (`src/metabase/api/macros.clj:767-775`). Do
+ * not confuse it with the `204` below. `HostResponse(status = 204, body = null)` is a response with no entity, and
+ * the client receives a `204`; a `null` return is no response at all, and the client receives whatever the next
+ * handler in the host's chain produces — for `/api/bookmark` that is the host's terminal
+ * `{:status 404, :body (deferred-tru "API endpoint does not exist.")}`
+ * (`src/metabase/api_routes/routes.clj:150-153`), localized by the host rather than composed here.
+ *
  * Ownership and mutability. An instance is treated as immutable from the moment it is returned. [headers] is a
  * read-only map and [body] is handed on to Ring by reference rather than copied, so a module that writes into the
  * array after returning it mutates a response that is already being serialized — an unsynchronized write observable

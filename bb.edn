@@ -45,8 +45,11 @@
    ;; `deps.edn` depends on metabase.backend/clojure-compat, so this has to run before any Clojure entry point
    ;; builds a basis on a clean checkout: `clojure -M:run`, `bin/test-agent`, `./bin/mage` and `bun run generate-openapi`.
    ;; Uses the committed wrapper (backend/gradlew), so no pre-installed Gradle is needed and nothing prompts; a failed
-   ;; publish exits non-zero. The published version hashes the backend/ sources, so when those change, commit the
-   ;; coordinate that `cd backend && ./gradlew -q printBackendVersion` prints into the deps.edn `:deps` entry.
+   ;; publish exits non-zero. No arguments are needed and none may be required: the published version is a SHA-256
+   ;; over the *contents* of the backend/ sources alone (`0.0.0-<sha256-12>` -- no tag, no branch, no property), so a
+   ;; bare `publishToMavenLocal` publishes exactly the coordinate deps.edn names, on every clone. When those sources
+   ;; change, commit what `cd backend && ./gradlew -q printBackendVersion` prints into the deps.edn `:deps` entry;
+   ;; CI fails the build while the two disagree.
    :requires [[mage.util :as u]]
    :arg-schema [:sequential [:string {:name "gradle-arg"
                                       :description "Extra arguments forwarded verbatim to Gradle (pass them after --)"}]]

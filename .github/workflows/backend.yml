@@ -385,11 +385,15 @@ jobs:
 
       # tools.deps does not interpolate, so the backend publication version appears *literally* in
       # deps.edn's top-level :deps map. A stale literal has to be a build failure rather than a
-      # silent version mismatch, so it is recomputed from the build itself: printBackendVersion and
-      # printBackendSourceHash exist in backend/build.gradle.kts for exactly this and each print
-      # one line under -q. Only the source-hash half is compared -- the <tag> half comes from
-      # `git describe --tags --abbrev=0`, and a shallow CI checkout can legitimately disagree with
-      # a full local clone about it, which is why the build reports the two halves separately.
+      # silent version mismatch, so it is recomputed from the build itself: printBackendVersion
+      # exists in backend/build.gradle.kts for exactly this and prints one line under -q.
+      #
+      # The WHOLE string is compared, not a component of it. The version is
+      # `0.0.0-<sha256-12>` over the contents of the backend/ sources and nothing else -- no tag,
+      # no branch, no `git describe`, no property override -- so what this checkout publishes is
+      # what every other checkout publishes, shallow or full, tagged or not. That is what makes an
+      # exact comparison correct here: any tolerance would be tolerance for a coordinate that
+      # `clojure -M:run` on a developer's machine would fail to resolve.
       - name: Verify the deps.edn backend coordinate is not stale
         working-directory: backend
         run: |
@@ -402,17 +406,12 @@ jobs:
           fi
 
           built_version=$(./gradlew --no-daemon -q printBackendVersion)
-          built_hash=$(./gradlew --no-daemon -q printBackendSourceHash)
-          # The sanitised <tag> component may itself contain "-"; the 12-hex source hash never does.
-          committed_hash=${committed##*-}
 
-          echo "deps.edn coordinate    : metabase.backend/clojure-compat $committed"
-          echo "this build publishes   : metabase.backend/clojure-compat $built_version"
-          echo "committed source hash  : $committed_hash"
-          echo "recomputed source hash : $built_hash"
+          echo "deps.edn coordinate  : metabase.backend/clojure-compat $committed"
+          echo "this build publishes : metabase.backend/clojure-compat $built_version"
 
-          if [ "$committed_hash" != "$built_hash" ]; then
-            echo "::error file=deps.edn::Stale backend coordinate: deps.edn pins source hash '$committed_hash' but the backend/ sources hash to '$built_hash'. Run './bin/mage backend-publish' and commit '$built_version' as the metabase.backend/clojure-compat :mvn/version."
+          if [ "$committed" != "$built_version" ]; then
+            echo "::error file=deps.edn::Stale backend coordinate: deps.edn pins \"$committed\" but this build publishes \"$built_version\". Run './bin/mage backend-publish' and commit this line verbatim into the top-level :deps map of deps.edn:  metabase.backend/clojure-compat {:mvn/version \"$built_version\"}"
             exit 1
           fi
 
@@ -495,26 +494,90 @@ jobs:
           fail-on-error: false
 
   # The differential leg: the retained Clojure bookmarks suite, unmodified, run twice -- once
-  # against each implementation of /api/bookmark. Both legs live in this one job on purpose, so no
-  # principal and no database state is handed between CI jobs and the baseline is live inside a
-  # single run. Re-running the Clojure suite is verification rather than porting: it answers "do
+  # against each implementation of /api/bookmark. Both legs live in one job per engine on purpose,
+  # so no principal and no database state is handed between CI jobs and the baseline is live inside
+  # a single run. Re-running the Clojure suite is verification rather than porting: it answers "do
   # the two implementations agree?", which nothing in the Kotlin suite can answer, because nothing
   # in the Kotlin suite runs the Clojure implementation. It doubles as the rollback verification,
   # so the `-Dmb.bookmarks.impl=clojure` switch is exercised on every build instead of assumed.
-  # Blocking through be-tests-result's `needs:` below.
+  #
+  # It runs on ALL THREE application databases, matching be-gradle-check's matrix rather than
+  # sitting one engine behind it. That is not coverage for its own sake: the engines differ where
+  # this comparison is sharpest -- `created_at` is `timestamp with time zone` on PostgreSQL and H2
+  # but a naive `timestamp(6)` on MySQL, and MySQL sorts NULLs FIRST under the plain ASC the
+  # ordering join emits there while PostgreSQL and H2 sort them last. A rendering or ordering
+  # divergence that only appears on one engine is exactly what an H2-only differential would miss,
+  # and exactly what a fidelity pilot must not ship.
+  #
+  # Blocking through be-tests-result's `needs:` below: a matrix job reports `failure` if any leg
+  # fails, so one red engine blocks the aggregate result.
   be-bookmarks-differential:
     if: ${{ !inputs.skip }}
     runs-on: ${{ vars.DEFAULT_RUNNER_KEY }}
-    # Two legs, each booting the Metabase test harness against the in-memory H2 the :test alias
-    # selects, so no service container is needed. Roughly 90s per leg once the caches are warm;
-    # 30 covers both legs plus a cold ~/.m2.
-    timeout-minutes: 30
-    name: Bookmarks Differential (Kotlin vs retained Clojure)
+    # Both legs boot the Metabase test harness, and on PostgreSQL and MySQL that means a full
+    # Liquibase migration chain per leg. Roughly 90s per leg on H2 and several minutes per leg on a
+    # server engine once the caches are warm; 45 covers two legs plus a cold ~/.m2 while still
+    # bounding a hung engine well short of the default six hours. Same figure as be-gradle-check,
+    # for the same reason.
+    timeout-minutes: 45
+    strategy:
+      # One leg per application database, and a failure on one engine must not cancel the others:
+      # which engine diverges is the diagnostic, so all three always report.
+      fail-fast: false
+      matrix:
+        engine:
+          # `db-uri` empty means "leave mb.db.connection.uri unset", which is what selects the
+          # in-memory H2 the :test alias configures (-Dmb.db.in.memory=true). The type is still
+          # passed explicitly so every leg states its engine rather than relying on a default.
+          - name: H2
+            db-type: h2
+            db-uri: ""
+          - name: PostgreSQL
+            db-type: postgres
+            db-uri: "jdbc:postgresql://localhost:5432/mb_test?user=mb_test"
+          # MariaDB needs no leg of its own: it is treated as MySQL throughout, exactly as
+          # app-db.yml drives its MariaDB jobs through the same `mysql:` service key.
+          - name: MySQL
+            db-type: mysql
+            db-uri: "jdbc:mysql://localhost:3306/mb_test?user=root&password="
+    name: Bookmarks Differential (${{ matrix.engine.name }})
+    # Both containers are declared on every matrix leg because `services:` cannot be made
+    # conditional on a matrix value. The H2 leg simply never contacts them; each server leg talks
+    # only to the one it names. Image pins, ports, tmpfs and trust/empty-password authentication are
+    # identical to be-gradle-check above -- deliberately, so a divergence between the Kotlin suite's
+    # engine legs and the differential engine legs can never be an artefact of two different server
+    # configurations. No secret and no credential is introduced here.
+    services:
+      postgres: # cf. app-db.yml:334-341
+        image: postgres:14-alpine
+        ports:
+          - "5432:5432"
+        env:
+          POSTGRES_USER: mb_test
+          POSTGRES_DB: mb_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+      mysql: # cf. app-db.yml:179-189
+        image: mysql:8.0
+        options: --tmpfs /var/lib/mysql:rw
+        ports:
+          - "3306:3306"
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: true
+          MYSQL_DATABASE: mb_test
     env:
       # Held in one place so both legs provably run the identical set -- that identity is the whole
       # basis of a differential comparison. Quoted on use so the whole vector reaches `clojure -X`
       # as a single argument, exactly as the granular-rerun block in be-tests does.
       BOOKMARKS_TEST_NAMESPACES: "[metabase.bookmarks.api-test metabase.bookmarks.models.bookmark-test]"
+      # Engine selection is by JVM PROPERTY, matching deps.edn's own :db/<engine> aliases
+      # (deps.edn:999-1031) rather than the MB_DB_* environment variables app-db.yml uses -- those
+      # exist there only because it routes through ./.github/actions/test-driver. Do not "fix" this
+      # into MB_DB_*: the leg would silently run on H2 and still report green. These two are the
+      # ONLY thing this workflow contributes to the test JVM; timezone, encoding, locale, logging
+      # and every other mb.* setting come from deps.edn's :dev and :test aliases, which stay the
+      # single authority the parity comparison is measured against.
+      BOOKMARKS_DB_TYPE: ${{ matrix.engine.db-type }}
+      BOOKMARKS_DB_URI: ${{ matrix.engine.db-uri }}
     steps:
       - uses: actions/checkout@v6
       # No `with:`, for the reasons given on be-gradle-check above.
@@ -544,8 +607,20 @@ jobs:
       # figure from the 42 mt/user-http-request round trips those assertions make, and the two are
       # deliberately not conflated. No tag exclusion and no narrowing beyond the two namespaces is
       # passed: an argument that filtered or skipped an assertion would defeat the point of the leg.
+      #
+      # The engine properties are built as an ARRAY rather than interpolated into one string: the
+      # MySQL URI contains `&`, and a `-D...=...` value that reached the shell as an unquoted word
+      # would be split there, leaving the JVM with a truncated URI and the leg silently on H2. The
+      # array is never empty (the type is always passed), so it needs no `set -u` gymnastics.
       - name: Bookmarks suite against the Kotlin implementation
-        run: clojure -X:dev:ci:test:ee:ee-dev :only "$BOOKMARKS_TEST_NAMESPACES"
+        run: |
+          set -euo pipefail
+          engine_properties=(-J-Dmb.db.type="$BOOKMARKS_DB_TYPE")
+          if [ -n "$BOOKMARKS_DB_URI" ]; then
+            engine_properties+=(-J-Dmb.db.connection.uri="$BOOKMARKS_DB_URI")
+          fi
+          echo "engine: $BOOKMARKS_DB_TYPE ${BOOKMARKS_DB_URI:-<in-memory>}"
+          clojure "${engine_properties[@]}" -X:dev:ci:test:ee:ee-dev :only "$BOOKMARKS_TEST_NAMESPACES"
 
       # `!cancelled()` rather than the default, so the rollback baseline is verified on EVERY build
       # -- including a build where the Kotlin leg above went red, which is exactly when knowing
@@ -575,9 +650,19 @@ jobs:
               (println "::error::the retained namespace does not expose the four expected operationIds.")
               (System/exit 1)))'
 
+      # Same engine as the leg above, so the two legs of a comparison are never run against two
+      # different databases -- that identity is as load-bearing as the identical namespace set.
       - name: Bookmarks suite against the retained Clojure implementation (rollback)
         if: ${{ !cancelled() }}
-        run: clojure -J-Dmb.bookmarks.impl=clojure -X:dev:ci:test:ee:ee-dev :only "$BOOKMARKS_TEST_NAMESPACES"
+        run: |
+          set -euo pipefail
+          engine_properties=(-J-Dmb.db.type="$BOOKMARKS_DB_TYPE")
+          if [ -n "$BOOKMARKS_DB_URI" ]; then
+            engine_properties+=(-J-Dmb.db.connection.uri="$BOOKMARKS_DB_URI")
+          fi
+          echo "engine: $BOOKMARKS_DB_TYPE ${BOOKMARKS_DB_URI:-<in-memory>}"
+          clojure -J-Dmb.bookmarks.impl=clojure "${engine_properties[@]}" \
+            -X:dev:ci:test:ee:ee-dev :only "$BOOKMARKS_TEST_NAMESPACES"
 
   be-tests-result:
     needs:

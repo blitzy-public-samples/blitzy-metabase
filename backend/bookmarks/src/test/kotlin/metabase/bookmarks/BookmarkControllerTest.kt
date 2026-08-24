@@ -96,11 +96,13 @@
  * keys, its `describe` leaves and its humanized `, received: ` clause. Nothing is invented, and no
  * assertion is weakened to accommodate a guess.
  *
- * One body is deliberately *not* asserted: the text Spring emits for an unmatched path or method under
- * the prefix. AAP section 0.5.2 requires that case to be *passed through* rather than converted, and the
- * retained stack's own answer for it can only be captured through the composed stack, which lives in the
- * differential suite. The status and the absence of any controller invocation are asserted here; the body
- * text is left to the leg that can compare it, rather than frozen from one side.
+ * One body has no assertion because it has no existence: there is none for an unmatched path or method
+ * under the prefix. The module DECLINES such a request -- `BookmarksModule.handle` returns null, which
+ * compat answers as `(respond nil)` -- so the framework is never asked and emits nothing, and the answer
+ * the client eventually receives is the host's own terminal 404
+ * (`src/metabase/api_routes/routes.clj:150-153`), localized by the host. What is asserted here is that
+ * the request is declined and that nothing downstream was reached; the answer the host then composes for
+ * it belongs to the differential suite, which is the only leg that can compare it.
  *
  * ---------------------------------------------------------------------------------------------------
  * What lives elsewhere
@@ -495,8 +497,9 @@ private class FakeApplicationDb {
  *
  * Route resolution is asserted by observing which collaborator a path reached (AAP section 0.4.4), and
  * several failure contracts are assertions that a collaborator was *not* reached -- the duplicate probe
- * after a 404, `checkAllowedContent` for a non-collection target, anything at all after an unmatched
- * path. Both directions need the same instrument, and an ordered log gives the ordering assertions
+ * after a 404, `checkAllowedContent` for a non-collection target, anything at all for a request the
+ * module declines. Both directions need the same instrument, and an ordered log gives the ordering
+ * assertions
  * (404 before 403, the content check after the duplicate probe) for free.
  */
 private class CallJournal {
@@ -891,13 +894,19 @@ class BookmarkControllerTest {
     /**
      * Issues one request the way the module does in production.
      *
-     * Four steps, the same four `BookmarksModule.handle` performs, on the calling thread: build the
-     * [HostRequest] with a prefix-relative `pathInfo`, adapt it with the production
+     * Four steps, the four `BookmarksModule.handle` performs for a request it owns, on the calling
+     * thread: build the [HostRequest] with a prefix-relative `pathInfo`, adapt it with the production
      * `HostServletRequest`, call `service` on the real `DispatcherServlet`, and convert the captured
      * response with the production `HostServletResponse`. No shortcut exists past any of the four.
      *
-     * @param method one of `GET`, `POST`, `PUT` or `DELETE` -- or anything else, for the unmatched-method
-     *   contract.
+     * It deliberately omits the ownership check `handle` applies FIRST, which is why every request issued
+     * through it is one of the four published operations. That check is a decision about whether to
+     * dispatch at all, so it is asserted against `BookmarksModule.handle` itself
+     * ([aRequestOutsideThePublishedOperationsIsDeclined]) rather than reproduced here, where it would
+     * only be able to confirm the framework's fallback.
+     *
+     * @param method one of `GET`, `POST`, `PUT` or `DELETE`; every caller below issues a published
+     *   operation, since anything else is declined before the dispatcher in production.
      * @param pathInfo already relative to `/api/bookmark`, as `handlers.clj:18-25` rewrites it.
      * @param jsonBody the request entity; when non-null a JSON content type is sent with it, because
      *   without one no message converter would be selected.
@@ -1127,17 +1136,6 @@ class BookmarkControllerTest {
     private fun describe(value: Any?): String =
         if (value == null) "null" else value.javaClass.simpleName + " (" + value + ")"
 
-    /** The methods an `Allow` header names, as a set, since the header's own order is not a contract. */
-    private fun allowedMethodsOf(response: HostResponse): Set<String> =
-        response.headers.entries
-            .firstOrNull { entry -> entry.key.equals(ALLOW_HEADER, ignoreCase = true) }
-            ?.value
-            ?.flatMap { value -> value.split(',') }
-            ?.map { method -> method.trim().uppercase(Locale.ROOT) }
-            ?.filter { method -> method.isNotEmpty() }
-            ?.toSet()
-            .orEmpty()
-
     // =====================================================================================
     // Route resolution -- asserted directly, for all four routes
     //
@@ -1227,11 +1225,14 @@ class BookmarkControllerTest {
 
         assertEquals("/bookmark", module.routePrefix, "The discovery key is the route prefix.")
         assertEquals(
-            setOf("GET /", "PUT /ordering", "POST /{model}/{id}", "DELETE /{model}/{id}"),
+            setOf("GET /", "PUT /ordering", "POST $PUBLISHED_ITEM_PATH", "DELETE $PUBLISHED_ITEM_PATH"),
             module.operations.toSet(),
             "The scope guard matches a request's method and relative path against these strings, so a " +
-                "typo " +
-                "silently changes scope granularity (AAP section 0.5.2).",
+                "typo silently changes scope granularity (AAP section 0.5.2). The two item entries must " +
+                "carry their parameters' patterns: the retained router compiles the inferred regex into " +
+                "the route (`src/metabase/api/macros.clj:179-205`), so a bare `{model}` or `{id}` here " +
+                "would have the guard scope-check requests this module declines -- the divergence " +
+                "`backend/bookmarks/PARITY.md` §10.9 records as closed by publishing them.",
         )
         assertEquals(
             module.operations.size,
@@ -1241,55 +1242,136 @@ class BookmarkControllerTest {
         assertEquals(4, module.operations.size, "Four operations across three paths, and no more.")
     }
 
+    /**
+     * Every request `aRequestOutsideThePublishedOperationsIsDeclined` requires the module to
+     * DECLINE, as `description to (method to relative path)`.
+     *
+     * A table rather than lines inside the test, because it is the readable statement of what the
+     * module does not own and it is read alongside `BookmarksModule.OPERATIONS` rather than
+     * alongside the assertions.
+     *
+     * Two rules produce these rows. **Method and path**: an unpublished path, an unpublished method
+     * on a published path, a literal treated as a prefix, a trailing slash, an extra segment, and
+     * `HEAD`/`OPTIONS`/`TRACE` -- none of which the retained dispatch answers, since it is keyed on
+     * the method and produces no 405 anywhere (`src/metabase/api/macros.clj:715-766`). **Route
+     * parameter**: `defendpoint` compiles the `{model}` enum and `ms/PositiveInt`'s `:api/regex`
+     * into the retained route itself (`src/metabase/api/macros.clj:179-205` via
+     * `src/metabase/api/common/internal.clj:34-64`), so a request failing either pattern matches no
+     * route there either. Both item operations declare that schema
+     * (`src/metabase/bookmarks/api.clj:50-52`, `:66-68`), which is why `DELETE` appears beside
+     * `POST` -- and `DELETE /card/007` is where the old, coarser matcher diverged furthest: it
+     * answered **204**, having deleted a row (`backend/bookmarks/PARITY.md` §10.8).
+     */
+    private val declinedRequests: List<Pair<String, Pair<String, String>>> = listOf(
+        "an unknown path under the prefix" to Pair(METHOD_GET, "/nope"),
+        "an unsupported method on the item path" to Pair(METHOD_GET, itemPathOf(TargetKind.CARD, CARD_ID)),
+        "an unsupported method on the ordering path" to Pair(METHOD_POST, ORDERING_PATH),
+        "PATCH, which no operation publishes" to Pair("PATCH", ORDERING_PATH),
+        "HEAD on the list endpoint, which GET does not serve" to Pair("HEAD", LIST_PATH),
+        "OPTIONS on the list endpoint" to Pair("OPTIONS", LIST_PATH),
+        "TRACE, whose echo would carry the session header back" to Pair("TRACE", LIST_PATH),
+        "a literal segment is not a prefix test" to Pair(METHOD_PUT, ORDERING_PATH + "X"),
+        "a trailing slash is an extra segment" to Pair(METHOD_PUT, "$ORDERING_PATH/"),
+        "an extra segment below the item path" to
+            Pair(METHOD_POST, itemPathOf(TargetKind.CARD, CARD_ID) + "/extra"),
+        "a model outside the five target kinds" to Pair(METHOD_POST, "/bogus/$CARD_ID"),
+        "a model outside the five target kinds, on DELETE" to Pair(METHOD_DELETE, "/bogus/$CARD_ID"),
+        "an upper-case model, since neither regex folds case" to Pair(METHOD_POST, "/CARD/$CARD_ID"),
+        "a zero id" to Pair(METHOD_POST, "/card/0"),
+        "a negative id" to Pair(METHOD_POST, "/card/-1"),
+        "a leading-zero id, which `[1-9]\\d*` refuses" to Pair(METHOD_POST, "/card/007"),
+        "a leading-zero id, on DELETE" to Pair(METHOD_DELETE, "/card/007"),
+        "a non-numeric id" to Pair(METHOD_POST, "/card/abc"),
+        "a percent-encoded id, matched before any decoding" to Pair(METHOD_POST, "/card/%31"),
+    )
+
+    /**
+     * A request outside the four published operations is DECLINED, and the dispatcher never sees it.
+     *
+     * "Outside" is method, path AND route parameter. `defendpoint` infers a Clout route regex from the
+     * route-params schema and compiles the route with it (`src/metabase/api/macros.clj:179-205` and
+     * `:736-737`, via `src/metabase/api/common/internal.clj:34-64`), so `Models` constrains `{model}`
+     * to the five kinds and `ms/PositiveInt`'s own `:api/regex` constrains `{id}` to `[1-9]\d*`
+     * (`src/metabase/util/malli/schema.clj:138-146`). A request failing either matches no retained
+     * route, so the module must decline it rather than answer the 400 its controller would produce --
+     * `backend/bookmarks/PARITY.md` §10.8 records that measurement on both legs and this is its
+     * module-level assertion.
+     *
+     * `ModuleHandler.handle` returns `HostResponse?`, and `null` is the module saying it does not serve
+     * this request, so the host's own routing continues past it -- compat answers `(respond nil)` and
+     * nothing is synthesized. That is the retained behaviour: a `defendpoint` namespace matching neither
+     * the method nor the path calls `(respond nil)` (`src/metabase/api/macros.clj:767-775`), which
+     * `compojure.core/routes` (`src/metabase/api/util/handlers.clj:65-71`) carries to the next handler
+     * and finally to the host's terminal `{:status 404, :body (deferred-tru "API endpoint does not
+     * exist.")}` (`src/metabase/api_routes/routes.clj:150-153`), after every handler mounted between the
+     * two -- `dev.api.routes` in a development build.
+     *
+     * This test therefore drives `BookmarksModule.handle`, not [dispatch]: the decision is the module's
+     * and is taken BEFORE the `DispatcherServlet`, so a test that called the servlet directly would be
+     * asserting the framework's fallback rather than the production answer. It is a real, INITIALIZED
+     * module, so the decline cannot be an artefact of having no context to dispatch into.
+     *
+     * The two side-effect assertions are what make "the dispatcher never sees it" observable rather than
+     * asserted:
+     *
+     *  - the facade journal stays empty, so no controller reached a collaborator;
+     *  - the host `DataSource` is never asked for a connection, and this is the load-bearing one. Spring
+     *    WebMVC maps `HEAD` onto a `GET` handler by default, so had `HEAD /` been dispatched the list
+     *    controller would have run and the production union query would have asked this `DataSource` for
+     *    a connection. A zero here is proof the request stopped at the ownership check.
+     *
+     * `TRACE` is in the list for the same reason at higher stakes: a dispatched `TRACE` is answered with
+     * a `message/http` echo of the request, headers included, which for the host's session cookie and
+     * API-key header is a disclosure the retained stack does not have. Declining before dispatch closes
+     * it for every method at once instead of one method at a time.
+     *
+     * The control at the end is not decoration. A matcher that declined EVERYTHING would satisfy every
+     * assertion above, so one request the module does own is issued to the same instance and must be
+     * answered.
+     */
     @Test
-    @DisplayName("route: an unmatched path under the prefix answers 404 and invokes no controller")
-    fun unmatchedPathUnderThePrefixIsNotAControllerInvocation() {
-        val response = dispatch(METHOD_GET, "/nope")
+    @DisplayName("route: a request outside the four operations -- method, path or parameter -- is declined")
+    fun aRequestOutsideThePublishedOperationsIsDeclined() {
+        val declineJournal = CallJournal()
+        val declineDataSource = RefusingDataSource()
+        val module = BookmarksModule()
 
-        assertEquals(
-            STATUS_NOT_FOUND,
-            response.status,
-            "An unmatched path under the prefix must answer the module's own 404, which the scope guard " +
-                "passes " +
-                "through rather than converting into a 403 (AAP section 0.5.2). The body text is the " +
-                "differential suite's comparison, since only the composed stack can capture the retained " +
-                "answer for it.",
-        )
-        assertEquals(
-            emptyList(),
-            journal.events(),
-            "No handler matched, so no collaborator may have been reached.",
-        )
-    }
-
-    @Test
-    @DisplayName("route: an unmatched method on the item path answers 405 and invokes no controller")
-    fun unmatchedMethodOnTheItemPathIsNotAControllerInvocation() {
-        seedCard()
-
-        val response = dispatch(METHOD_GET, itemPathOf(TargetKind.CARD, CARD_ID))
-
-        assertEquals(STATUS_METHOD_NOT_ALLOWED, response.status, "The item path serves POST and DELETE only.")
-        assertEquals(
-            setOf(METHOD_POST, METHOD_DELETE),
-            allowedMethodsOf(response),
-            "The item path's two operations are what the 405 must advertise.",
-        )
-        assertEquals(emptyList(), journal.events(), "No handler matched, so no collaborator was reached.")
-    }
-
-    @Test
-    @DisplayName("route: an unmatched method on the ordering path answers 405 and invokes no controller")
-    fun unmatchedMethodOnTheOrderingPathIsNotAControllerInvocation() {
-        val response = dispatch(METHOD_POST, ORDERING_PATH, "{}")
-
-        assertEquals(STATUS_METHOD_NOT_ALLOWED, response.status, "The ordering path serves PUT only.")
-        assertEquals(
-            setOf(METHOD_PUT),
-            allowedMethodsOf(response),
-            "PUT is the ordering path's only operation.",
-        )
-        assertEquals(emptyList(), journal.events(), "No handler matched, so no collaborator was reached.")
+        module.init(HostServices(RecordingFacade(declineJournal), declineDataSource))
+        try {
+            declinedRequests.forEach { (description, request) ->
+                val (method, pathInfo) = request
+                assertNull(
+                    module.handle(hostRequestFor(method, pathInfo)),
+                    "$description ($method $pathInfo) must be declined with null so the host's routing " +
+                        "continues to its own terminal 404. Any HostResponse here -- a framework 404, a 405, " +
+                        "an OPTIONS advertisement or a TRACE echo -- is a status the retained stack does not " +
+                        "produce for this request.",
+                )
+            }
+            assertEquals(
+                emptyList(),
+                declineJournal.events(),
+                "A declined request reaches no collaborator: the ownership check runs before the " +
+                    "DispatcherServlet, so no controller, service or facade call can have happened.",
+            )
+            assertEquals(
+                0,
+                declineDataSource.connectionAttempts,
+                "And no connection was opened. Spring maps HEAD onto a GET handler, so a dispatched " +
+                    "HEAD / would have run the list controller and its production union query against this " +
+                    "DataSource; zero attempts is what proves the request stopped at the ownership check.",
+            )
+            assertNotNull(
+                module.handle(hostRequestFor(METHOD_POST, "/card/$ID_WIDER_THAN_LONG")),
+                "The same instance must still ANSWER a request it owns. POST /{model}/{id} is published and " +
+                    "`[1-9]\\d*` admits this id -- only `Long` does not -- so it is dispatched and answered " +
+                    "with a validation failure, exactly as the retained route does. A matcher that declined " +
+                    "everything, or one narrowed past the retained regex, is caught here rather than looking " +
+                    "correct.",
+            )
+        } finally {
+            module.applicationContext?.close()
+        }
     }
 
     // =====================================================================================
@@ -1878,6 +1960,22 @@ class BookmarkControllerTest {
     // error shape. Every body below is a captured one: the three frozen plain-text bodies, and the
     // Malli-shaped validation body with its `describe` leaves, its humanized messages and its
     // `, received: ` clause. Nothing is invented and no assertion is weakened to fit a guess.
+    //
+    // ROUTE-PARAMETER VALIDATION IS ASSERTED THROUGH `dispatch`, AND THAT IS THE POINT.
+    // `dispatch` drives the production `DispatcherServlet` directly. `POST /bogus/1`, `/card/0` and
+    // `/card/abc` therefore reach the controller here, whereas the SAME requests arriving through
+    // `BookmarksModule.handle` are DECLINED before the dispatcher -- because `defendpoint` compiles
+    // the `{model}` enum and `ms/PositiveInt`'s `:api/regex` into the retained route itself
+    // (`src/metabase/api/macros.clj:179-205`, `src/metabase/api/common/internal.clj:34-64`), so the
+    // retained stack declines them too and the host answers its own 404
+    // (`backend/bookmarks/PARITY.md` §10.8, asserted cross-leg in `BookmarkDifferentialResponseTest`).
+    //
+    // The envelope below is still live production behaviour and is still the right thing to assert at
+    // this layer. It is what an `{id}` the route ADMITS but no `Long` can hold receives -- measured
+    // identical on both legs -- and it is the port of a Malli schema that is equally unreachable
+    // through the retained router. `aRequestOutsideThePublishedOperationsIsDeclined` above asserts the
+    // decline through the module. Neither assertion may be "reconciled" by deleting the other: they
+    // describe two different layers, exactly as the retained implementation does.
     // =====================================================================================
 
     @TestFactory
@@ -2303,6 +2401,103 @@ class BookmarkControllerTest {
         assertEquals(0, journal.countOf(EVENT_REPLACE_ORDERING))
     }
 
+    /**
+     * A fractional `item_id` is REJECTED, not truncated and written.
+     *
+     * The retained schema is `ms/PositiveInt`, which is `[:int {:min 1}]`
+     * (`src/metabase/util/malli/schema.clj:138-146`) applied to each element of `BookmarkOrderings`
+     * (`src/metabase/bookmarks/api.clj:19-23`), so `1.5` is the wrong TYPE and the retained endpoint
+     * answers 400. Jackson's `ACCEPT_FLOAT_AS_INT` is enabled by default and would truncate it to `1`
+     * during binding, at which point `@Positive` sees a positive `Long` and passes it: the request would
+     * answer 204 and write an ordering row for an item the caller never named, with no error anywhere.
+     * `config/JacksonConfig.kt` disables that feature, which is what this asserts -- through the
+     * production dispatch route, since the coercion happens inside the message converter and nothing
+     * above it can see that it happened.
+     *
+     * Both halves are asserted: the status and body the caller receives, and that no row was written.
+     * The second is the one that distinguishes a rejection from a silent success, and it is why the
+     * repository call count and the fake database are both checked.
+     */
+    @Test
+    @DisplayName("failure: a fractional item_id is 400 and writes nothing, rather than being truncated")
+    fun aFractionalItemIdIsRejectedRatherThanTruncated() {
+        val response = dispatch(
+            METHOD_PUT,
+            ORDERING_PATH,
+            "{\"orderings\":[{\"type\":\"card\",\"item_id\":1.5}]}",
+        )
+
+        assertEquals(STATUS_BAD_REQUEST, response.status, "A fractional id is not an integer, so this is a 400.")
+        val body = jsonObject(response)
+        assertEquals(
+            mapOf("orderings" to mapOf("item_id" to DESCRIBE_POSITIVE_INT)),
+            objectAt(body, WIRE_KEY_ERRORS),
+            "The failure is attributed to `item_id`, at the same path the constraint-driven case uses.",
+        )
+        assertEquals(
+            mapOf(
+                "orderings" to listOf(
+                    mapOf("item_id" to listOf(DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + "1.5")),
+                ),
+            ),
+            objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+            "The rejected value is reported, unquoted and as sent. The body travels the unreadable-body " +
+                "translation, and a refused int coercion arrives as an `InvalidFormatException` carrying " +
+                "the value -- the one case that translation can recover -- so the humanized clause reads " +
+                "the same `1.5` a Clojure `Double` would print in the retained body.",
+        )
+        assertEquals(
+            0,
+            journal.countOf(EVENT_REPLACE_ORDERING),
+            "The request must not reach the ordering repository at all: a truncated `1` would have been " +
+                "written as a legitimate-looking row.",
+        )
+        assertEquals(
+            emptyList(),
+            db.orderingOf(ACTING_USER_ID.toLong()),
+            "And nothing was persisted, which is the difference between a rejection and a silent success.",
+        )
+    }
+
+    /**
+     * The same rejection for a fractional value in a LATER element, and an integral list still succeeds.
+     *
+     * Two regressions in one test, deliberately: a rejection that only covered the first element would
+     * pass the test above while leaving the defect reachable, and a mapper setting that rejected
+     * fractional numbers by rejecting integral ones too would also pass it. The second dispatch is
+     * therefore the control, and it must reach the repository with both entries in order.
+     */
+    @Test
+    @DisplayName("failure: a fractional item_id in a later element is 400 too, and an integral list still succeeds")
+    fun aFractionalItemIdInALaterElementIsRejectedAndAnIntegralListStillSucceeds() {
+        val rejected = dispatch(
+            METHOD_PUT,
+            ORDERING_PATH,
+            "{\"orderings\":[{\"type\":\"card\",\"item_id\":$CARD_ID},{\"type\":\"card\",\"item_id\":12.5}]}",
+        )
+
+        assertEquals(STATUS_BAD_REQUEST, rejected.status, "The element's position does not change the answer.")
+        assertEquals(
+            0,
+            journal.countOf(EVENT_REPLACE_ORDERING),
+            "One unbindable element rejects the whole body, exactly as one invalid element does: the " +
+                "retained schema validates the sequence as a whole.",
+        )
+        assertEquals(emptyList(), db.orderingOf(ACTING_USER_ID.toLong()), "Nothing was written.")
+
+        val accepted = putOrdering("card" to CARD_ID, "dashboard" to DASHBOARD_ID)
+
+        assertEquals(STATUS_NO_CONTENT, accepted.status, "An integral list is unaffected by the setting.")
+        assertEquals(
+            ACTING_USER_ID.toLong() to listOf(
+                BookmarkOrderingEntry("card", CARD_ID),
+                BookmarkOrderingEntry("dashboard", DASHBOARD_ID),
+            ),
+            orderingRepository.calls.last(),
+            "Both entries reach the repository, in the order the caller sent them.",
+        )
+    }
+
     @Test
     @DisplayName("failure: every JSON response carries exactly the frozen JSON content type")
     fun jsonResponsesCarryExactlyTheFrozenJsonContentType() {
@@ -2573,12 +2768,6 @@ class BookmarkControllerTest {
                 },
                 STATUS_NOT_FOUND,
             ),
-            Triple("unmatched path 404", { dispatch(METHOD_GET, "/nope") }, STATUS_NOT_FOUND),
-            Triple(
-                "unmatched method 405",
-                { dispatch(METHOD_GET, itemPathOf(TargetKind.CARD, CARD_ID)) },
-                STATUS_METHOD_NOT_ALLOWED,
-            ),
         )
         return scenarios.map { (name, request, expected) ->
             DynamicTest.dynamicTest(name) {
@@ -2697,20 +2886,53 @@ class BookmarkControllerTest {
                 "init verifies the servlet was initialized and fails loudly otherwise, so a started " +
                     "module always has a usable servlet.",
             )
-            assertEquals(
-                STATUS_NOT_FOUND,
-                module.handle(hostRequestFor(METHOD_GET, "/nope")).status,
-                "The production handle path answers an unmatched path from the module's own context, on " +
-                    "the calling thread, with no collaborator involved.",
+            assertNull(
+                module.handle(hostRequestFor(METHOD_GET, "/nope")),
+                "The production handle path declines a request outside the published operations, on the " +
+                    "calling thread, with no collaborator involved -- so the host's routing continues to " +
+                    "its own terminal 404 (`src/metabase/api_routes/routes.clj:150-153`).",
             )
             assertEquals(
                 0,
                 refusingDataSource.connectionAttempts,
-                "And still no connection after a dispatch.",
+                "And still no connection after a request the module declines.",
             )
         } finally {
             module.applicationContext?.close()
         }
+    }
+
+    /**
+     * Ownership is answered before the runtime is consulted, and the before-init diagnostic survives.
+     *
+     * Two properties of one ordering, on a module that was never initialized -- which is why this test
+     * starts no context and costs nothing:
+     *
+     *  - a request the module does not own is declined without touching the runtime, so an uninitialized
+     *    module still answers the ownership question correctly rather than throwing for a request it was
+     *    never going to serve;
+     *  - a request it DOES own still throws the before-init diagnostic, so the ordering has not been
+     *    turned into a silent decline that would make a mis-mounted module look like a routing gap.
+     */
+    @Test
+    @DisplayName("adapter: ownership is decided before the runtime, and the before-init diagnostic survives")
+    fun ownershipIsDecidedBeforeTheRuntimeAndTheBeforeInitDiagnosticSurvives() {
+        val uninitialized = BookmarksModule()
+
+        assertNull(
+            uninitialized.handle(hostRequestFor(METHOD_GET, "/nope")),
+            "A request outside the published operations is declined without consulting the Spring " +
+                "context, so the ownership answer does not depend on having started.",
+        )
+        val failure = assertFailsWith<IllegalStateException> {
+            uninitialized.handle(hostRequestFor(METHOD_GET, LIST_PATH))
+        }
+        assertTrue(
+            failure.message.orEmpty().contains("ModuleHandler.init"),
+            "A request the module OWNS must still fail loudly before init, naming the contract it " +
+                "violates; the message was \"${failure.message}\". Declining it instead would present a " +
+                "mis-mounted module as a routing gap.",
+        )
     }
 
     @Test
@@ -2775,9 +2997,33 @@ class BookmarkControllerTest {
         const val LIST_PATH: String = "/"
         const val ORDERING_PATH: String = "/ordering"
 
+        /**
+         * The item path both parameterized operations publish, patterns included.
+         *
+         * Written out rather than read from `BookmarkTargets.WIRE_NAMES`, so this assertion states
+         * the contract the module must publish instead of recomputing it from the same source and
+         * agreeing with itself. `{model}` is `Models` as `->matching-regex` joins an `:enum`'s
+         * children (`src/metabase/bookmarks/api.clj:14-17`,
+         * `src/metabase/api/common/internal.clj:54-58`); `{id}` is `ms/PositiveInt`'s own
+         * `:api/regex` (`src/metabase/util/malli/schema.clj:138-146`).
+         */
+        const val PUBLISHED_ITEM_PATH: String =
+            "/{model:card|dashboard|collection|document|exploration}/{id:[1-9][0-9]*}"
+
         const val REQUEST_CONTENT_TYPE_HEADER: String = "Content-Type"
         const val REQUEST_JSON_CONTENT_TYPE: String = "application/json"
-        const val ALLOW_HEADER: String = "Allow"
+
+        /**
+         * An `{id}` segment the route pattern admits and no `Long` can hold.
+         *
+         * All digits with a non-zero first digit, so `[1-9]\d*` --
+         * `ms/PositiveInt`'s `:api/regex` (`src/metabase/util/malli/schema.clj:138-146`), which
+         * `metabase.bookmarks.BookmarksModule` matches `{id}` against -- accepts it and the module
+         * OWNS the request. It is the one route-parameter failure that still reaches the controller
+         * through the module's own dispatch, on both implementations, which is what makes it the right
+         * control for "the module still answers what it owns".
+         */
+        const val ID_WIDER_THAN_LONG: String = "99999999999999999999"
 
         /** Item ids, one per target, distinct so a mis-wired path variable cannot go unnoticed. */
         const val CARD_ID: Long = 11L
@@ -2830,7 +3076,6 @@ class BookmarkControllerTest {
         const val STATUS_BAD_REQUEST: Int = 400
         const val STATUS_FORBIDDEN: Int = 403
         const val STATUS_NOT_FOUND: Int = 404
-        const val STATUS_METHOD_NOT_ALLOWED: Int = 405
 
         /**
          * A refusal message for the content-validation contract.

@@ -63,8 +63,9 @@ import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
+import java.nio.file.LinkOption
 import java.nio.file.Paths
-import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.Collections
 import java.util.Enumeration
 import java.util.Properties
@@ -486,6 +487,23 @@ private object ModuleArtifactLocator {
      * extracts at most once however many classes it goes on to load. The copy is marked
      * `deleteOnExit`: it is an artefact of this JVM only, and no static registry keeps it alive
      * beyond the loader that asked for it.
+     *
+     * **The write opens the file this method just created, and refuses to create or follow
+     * anything else.** `Files.createTempFile` has already created the path atomically, with
+     * owner-only permissions and a name the caller cannot predict, so by the time the copy runs the
+     * only correct outcome is "write into exactly that descriptor". The three open options say so:
+     * [StandardOpenOption.WRITE] and [StandardOpenOption.TRUNCATE_EXISTING] without `CREATE`, so a
+     * path that has vanished raises instead of being recreated; and [LinkOption.NOFOLLOW_LINKS], so
+     * a path that has become a symbolic link raises instead of being followed to wherever it now
+     * points. Either failure is reported as a [ModuleArtifactNotFoundException] naming the path.
+     *
+     * A `Files.copy(..., REPLACE_EXISTING)` — which is what this was — is weaker on both counts:
+     * it would have recreated a deleted path and followed a substituted link, silently, so the
+     * loader would go on to load classes from a jar nobody here wrote. Nothing is known to make that
+     * reachable — the name is unpredictable and the file is created owner-only — which is why this is
+     * hardening rather than a vulnerability; but the strict form costs one line, needs no assumption
+     * about how the platform's temporary directory is protected, and turns a substitution that
+     * should be impossible into a loud failure rather than a followed one.
      */
     private fun extractEmbedded(resource: URL, coordinate: Coordinate): URL {
         val temporaryFile: Path = try {
@@ -499,13 +517,20 @@ private object ModuleArtifactLocator {
         }
         try {
             resource.openStream().use { input ->
-                Files.copy(input, temporaryFile, StandardCopyOption.REPLACE_EXISTING)
+                Files.newOutputStream(
+                    temporaryFile,
+                    StandardOpenOption.WRITE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    LinkOption.NOFOLLOW_LINKS
+                ).use { output -> input.copyTo(output) }
             }
         } catch (failure: IOException) {
             deleteQuietly(temporaryFile)
             throw ModuleArtifactNotFoundException(
                 "Cannot extract the embedded module jar $resource (coordinate ${coordinate.gav}) to " +
-                    "$temporaryFile.",
+                    "$temporaryFile. The temporary file is opened for writing without CREATE and " +
+                    "without following links, so this also reports the case where that path stopped " +
+                    "being the regular file this method created.",
                 failure
             )
         }

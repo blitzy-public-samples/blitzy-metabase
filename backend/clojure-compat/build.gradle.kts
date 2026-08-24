@@ -13,10 +13,19 @@
  *   2. It sits on the ordinary tools.deps classpath, reached through the
  *      `metabase.backend/clojure-compat` coordinate added to the top-level `:deps` of `deps.edn`.
  *      Hence the plain `maven-publish` publication below -- no shading, no relocation.
- *   3. Its published POM declares `org.jetbrains.kotlin:kotlin-stdlib` AND NOTHING ELSE. That POM
- *      is the *evidence* for the Kotlin 2.3.20 pin (AAP 0.6.2), because the `:bookmarks`
- *      publication is deliberately dependency-free and cannot serve as evidence. It is also what
- *      lets AAP 0.6.5 state that tools.deps gains exactly two jars -- this one and kotlin-stdlib.
+ *   3. Its published POM declares the Kotlin runtime -- `kotlin-stdlib` and `kotlin-reflect`, both
+ *      2.3.20 -- AND NOTHING ELSE. That POM is the *evidence* for the Kotlin 2.3.20 pin
+ *      (AAP 0.6.2), because the `:bookmarks` publication is deliberately dependency-free and
+ *      cannot serve as evidence. Together with kotlin-stdlib's own single transitive dependency
+ *      it fixes this publication's closure at FOUR jars: this one, kotlin-stdlib 2.3.20,
+ *      kotlin-reflect 2.3.20 and `org.jetbrains:annotations:13.0`. AAP 0.6.5 states two, written
+ *      before the parent-first Kotlin reflection requirement recorded at
+ *      `api(libs.kotlin.reflect)` below was known; four is the measured figure, and it is asserted
+ *      rather than described -- `:clojure-compat:verifyParentClasspathContribution`, wired into
+ *      `check`, fails the build on any addition or removal and names the coordinate. What the full
+ *      Metabase basis does with that closure is a separate, also-measured question, recorded at
+ *      that task in `backend/build.gradle.kts`: two jars are added, kotlin-stdlib moves 2.2.0 ->
+ *      2.3.20, and `annotations` stays at the 24.0.1 the basis already resolves.
  *
  * Conventions this file deliberately does NOT restate (they belong to `backend/build.gradle.kts`
  * and `backend/gradle/libs.versions.toml`, which own them once): the pinned dependency versions,
@@ -107,9 +116,22 @@ dependencies {
     // needs it, but under PARENT_FIRST delegation the parent is where it has to live. It conflicts
     // with nothing the host ships -- the same argument that makes `kotlin-stdlib` safe here -- and
     // it holds the seam invariants that actually matter unchanged: no Spring, no servlet API, no
-    // Jackson and no Exposed reach the parent classpath. The tools.deps classpath consequently
-    // gains three jars rather than two (this jar, kotlin-stdlib, kotlin-reflect), all at the
-    // pinned 2.3.20.
+    // Jackson and no Exposed reach the parent classpath.
+    //
+    // This publication's closure is consequently FOUR jars, not the two AAP 0.6.5 anticipated:
+    // this one, kotlin-stdlib 2.3.20, kotlin-reflect 2.3.20, and `org.jetbrains:annotations:13.0`
+    // -- kotlin-stdlib's own single transitive dependency, a `@NotNull`/`@Nullable` annotation jar
+    // with no code in it, which nothing declares and nothing can drop without dropping the stdlib.
+    // Measured, not assumed: `./gradlew :clojure-compat:dependencies --configuration
+    // runtimeClasspath` shows `kotlin-stdlib:2.3.20 -> org.jetbrains:annotations:13.0` plus
+    // `kotlin-reflect:2.3.20`, and `clojure -Sdeps '{:deps {metabase.backend/clojure-compat
+    // {:mvn/version "..."}}}' -Spath` in an empty directory resolves exactly those four. The count
+    // is a gate rather than a claim in a comment -- `:clojure-compat:verifyParentClasspathContribution`
+    // (defined in `backend/build.gradle.kts`, wired into `check`) asserts that exact three-artifact
+    // set and fails on any addition or removal, naming the coordinate. Inside the FULL Metabase
+    // basis the net effect is smaller still, and is recorded at that task: kotlin-reflect and this
+    // jar are added, kotlin-stdlib moves up from the 2.2.0 that arrives through okhttp/okio, and
+    // `annotations` stays at the 24.0.1 flexmark already resolves, so the 13.0 above never lands.
     api(libs.kotlin.reflect)
 
     // The only test dependency this module needs: kotlin-test-junit5 2.3.20 already brings
@@ -170,7 +192,7 @@ dependencies {
 //     as `\:`, which survives `Properties.load` but corrupts a naive `split('=')` reader and makes
 //     the artifact unreadable to a human inspecting the jar;
 //   * the version is INTERPOLATED from `project.version` -- the root build's content-derived
-//     `0.0.0-<git-describe>-<sha256-12>` string, which is also written literally into `deps.edn`
+//     `0.0.0-<sha256-12>` string, which is also written literally into `deps.edn`
 //     and re-checked in CI. A hard-coded version here would be a build-breaking bug, not a style
 //     problem.
 //
@@ -242,7 +264,7 @@ val backendGroup: String = project.group.toString().also { candidate ->
 val backendVersion: String = project.version.toString().also { candidate ->
     check(candidate.isNotBlank() && candidate != Project.DEFAULT_VERSION) {
         "Project version is \"$candidate\". backend/build.gradle.kts must set the content-derived " +
-            "version (0.0.0-<git-describe>-<sha256-12>) for all projects; modules.properties and " +
+            "version (0.0.0-<sha256-12>) for all projects; modules.properties and " +
             "the deps.edn coordinate both depend on it."
     }
 }
@@ -271,9 +293,12 @@ sourceSets.named("main") {
 // from the root build and the project name -- nothing is restated here). Two properties of this
 // publication are asserted by the AAP's gates, so they are not incidental:
 //
-//   * its POM declares exactly one dependency, `org.jetbrains.kotlin:kotlin-stdlib:2.3.20`
-//     (verified: `compileOnly` Clojure is absent, and the Kotlin plugin's own implicit stdlib does
-//     not produce a second, runtime-scoped entry) -- AAP 0.6.2 pin evidence;
+//   * its POM declares exactly two dependencies, `org.jetbrains.kotlin:kotlin-stdlib:2.3.20` and
+//     `org.jetbrains.kotlin:kotlin-reflect:2.3.20` -- the two `api` declarations above, and nothing
+//     else (verified on the published artifact: `compileOnly` Clojure is absent, and the Kotlin
+//     plugin's own implicit stdlib does not produce a second, runtime-scoped entry). That is the
+//     AAP 0.6.2 pin evidence. The `<dependencyManagement>` block the root build's `strictly`
+//     constraints add alongside it manages versions without contributing an artifact;
 //   * it carries a licence block. `bin/build/src/build.clj`'s `build-licenses!` creates its basis
 //     from the BARE `deps.edn` with no aliases, runs `license/generate`, and reports every artifact
 //     that lands in `without-license` as an error; AAP 0.10.3 requires that neither internal GAV

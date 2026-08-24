@@ -7,8 +7,8 @@
 // (`clojure-compat`, `bookmarks`, `module-verification`):
 //
 //   1. the publication identity that `deps.edn` consumes literally (see "Publication
-//      identity" below), including the two `-q`-clean reporting tasks a CI hash check
-//      calls;
+//      identity" below), including `printBackendVersion` — the one `-q`-clean task the CI
+//      staleness check calls — and `printBackendVersionInputs`, which lists what feeds it;
 //   2. the shared Kotlin/JVM conventions — toolchain, the Kotlin version pin that stops
 //      Spring Boot's managed 2.3.21 from winning, and the JUnit Platform wiring;
 //   3. Detekt, configured from a *generated* YAML so no committed configuration file is
@@ -18,9 +18,11 @@
 //   5. the test-host wiring that lets a Gradle JUnit task run against a live Metabase
 //      runtime, with the classpath and the JVM options read out of `deps.edn` rather
 //      than restated here;
-//   6. the third-party licence inventory for what the shaded module jar hides, and the
-//      resolved-classpath ("Scope A") conflict audit that verifies the pinned versions
-//      in resolution rather than in declaration.
+//   6. the third-party licence inventory for what the shaded module jar hides, and both
+//      resolved-classpath conflict audits of AAP §0.6.2 — "Scope A", which verifies the
+//      module's pinned versions in resolution rather than in declaration, and "Scope B",
+//      which asserts the exact dependency closure the compat publication contributes to
+//      the tools.deps parent classpath.
 //
 // -------------------------------------------------------------------------------------
 // User-specified rules
@@ -86,9 +88,10 @@
 // -------------------------------------------------------------------------------------
 // The build does not require `--configuration-cache`, and works with it. The version
 // identity, both Clojure extraction tasks, all three seam checks and the Scope A audit are
-// cache-clean: the git lookup goes through `providers.exec` and the source hash through
-// tracked file reads, so a source edit correctly invalidates the entry and reverting it
-// restores the previous version. The single exception is the per-module licence inventory,
+// cache-clean: the version is nothing but tracked file reads — no `git` invocation and no
+// environment lookup feeds it — so a source edit correctly invalidates the entry and
+// reverting it restores the previous version. The single exception is the per-module
+// licence inventory,
 // which declares itself incompatible for the reason recorded at its definition; with
 // `--configuration-cache` the build still succeeds and simply discards the entry.
 //
@@ -264,41 +267,31 @@ val detektMaxDaemonJvm: JavaVersion = JavaVersion.VERSION_21
 // 1. Publication identity
 // =====================================================================================
 //
-// One version string, shared by both publications: `0.0.0-<tag>-<sha256-12>`.
+// One version string, shared by both publications: `0.0.0-<sha256-12>`.
 //
-// The hash half is computed here, at configuration time, from the *contents* of the
-// module's source inputs — never from a finished jar, which would be circular. Identical
-// sources therefore produce an identical coordinate on any machine, and a changed source
-// produces a coordinate the local Maven cache has never seen. That is what removes the
-// stale-jar problem without a `-SNAPSHOT`.
+// The hash is computed here, at configuration time, from the *contents* of the module's
+// source inputs — never from a finished jar, which would be circular. Identical sources
+// therefore produce an identical coordinate on any machine, and a changed source produces
+// a coordinate the local Maven cache has never seen. That is what removes the stale-jar
+// problem without a `-SNAPSHOT`, and it is exactly what AAP §0.6.3 asks for: "identical
+// sources produce an identical version on any machine".
 //
-// The `<tag>` half resolves a conflict in AAP §0.6.3 that has to be settled deliberately.
-// The plan requires the coordinate committed in `deps.edn` to be a no-op unless a
-// `backend/` source actually changed, and a CI check to fail when the two disagree. A
-// plain `git describe` embeds the commit count and abbreviated SHA and so changes on
-// *every* commit, which would force a `deps.edn` rewrite per commit and leave that check
-// failing permanently. Resolution, recorded here and in `backend/README.md`:
-//
-//   * the component is derived from the nearest reachable tag only
-//     (`git describe --tags --abbrev=0`), so it moves only when a release tag moves;
-//   * it is sanitised to `[A-Za-z0-9._]`, every other character becoming `-`;
-//   * it falls back to the literal `notag` when git is unavailable, the clone is shallow,
-//     or no tag is reachable. CI checkouts are frequently shallow, so this path is
-//     routine rather than exceptional — it is the live path in a fresh worktree of this
-//     repository, which carries no tags at all;
-//   * `-PbackendVersionGitDescribe=<value>` pins it explicitly;
-//   * and because a shallow CI clone can legitimately disagree with a full local clone
-//     about the tag, the two halves are reported separately by `printBackendVersion` and
-//     `printBackendSourceHash` so a check can compare precisely rather than by string
-//     equality on the whole coordinate.
-
-/** Sanitise a version component to `[A-Za-z0-9._]`, mapping anything else to `-`. */
-fun sanitiseVersionComponent(raw: String): String {
-    val cleaned = raw.trim().map { ch ->
-        if (ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '.' || ch == '_') ch else '-'
-    }.joinToString("")
-    return cleaned.trim('-').ifBlank { "notag" }
-}
+// Nothing about the clone contributes to the version — no `git describe`, no tag, no
+// branch, no property override. That is a deliberate correction, not an omission. An
+// earlier revision prefixed the hash with the nearest reachable tag (`git describe
+// --tags --abbrev=0`, falling back to the literal `notag`), and the combination is
+// unsound for one concrete reason: tools.deps does not interpolate, so `deps.edn` has to
+// carry the coordinate LITERALLY, and no publish hook can supply the tag component —
+// `bb.edn`'s `backend-publish`, the publish step in
+// `.github/actions/prepare-backend/action.yml` and `bin/build.sh` all invoke
+// `publishToMavenLocal` bare. A clone with a reachable tag therefore published
+// `0.0.0-<tag>-<hash>` while `deps.edn` pinned `0.0.0-notag-<hash>`, and every documented
+// entry point failed to resolve the facade — while a tag-less CI checkout stayed green,
+// because the staleness gate could only compare the hash half against a coordinate whose
+// other half it had to tolerate. Content-only removes both halves of that problem: the
+// coordinate the gate recomputes *is* the coordinate that gets published, on every clone,
+// so `.github/workflows/backend.yml` compares the whole string and one publish command
+// serves every entry point.
 
 /**
  * Every file whose content contributes to the publication version.
@@ -346,39 +339,19 @@ fun computeSourceHash(relativePaths: List<String>): String {
     return digest.digest().joinToString(separator = "") { "%02x".format(it) }.substring(0, 12)
 }
 
-/** Nearest reachable tag, or `notag`. Uses `providers.exec`, which is configuration-cache safe. */
-fun resolveNearestTag(): String {
-    providers.gradleProperty("backendVersionGitDescribe").orNull?.let { return sanitiseVersionComponent(it) }
-    val describe = providers.exec {
-        // `-C` rather than `workingDir` so the command is independent of the daemon's cwd.
-        commandLine("git", "-C", repositoryRootDir.absolutePath, "describe", "--tags", "--abbrev=0")
-        // A tag-less or shallow clone exits non-zero; that is an expected outcome, not a
-        // build failure. `providers.exec` captures stderr, so nothing is printed either.
-        isIgnoreExitValue = true
-    }
-    val exitValue = runCatching { describe.result.get().exitValue }.getOrElse { -1 }
-    if (exitValue != 0) return "notag"
-    val output = runCatching { describe.standardOutput.asText.get().trim() }.getOrDefault("")
-    return if (output.isEmpty()) "notag" else sanitiseVersionComponent(output)
-}
-
 val backendSourceHash: String = computeSourceHash(collectVersionInputPaths())
-val backendVersion: String = "0.0.0-${resolveNearestTag()}-$backendSourceHash"
+val backendVersion: String = "0.0.0-$backendSourceHash"
 
-// Both reporting tasks print exactly one line to stdout and nothing else, so they are
-// usable verbatim under `-q` by the CI check that compares the coordinate committed in
-// `deps.edn` against what this build would publish.
+// `printBackendVersion` prints exactly one line to stdout and nothing else, so it is
+// usable verbatim under `-q` by the CI check in `.github/workflows/backend.yml` that
+// compares the coordinate committed in `deps.edn` against what this build would publish.
+// That comparison is now a whole-string equality, because the version is content-derived
+// end to end — there is no clone-dependent component left for a check to tolerate, and
+// therefore no second reporting task that prints a "half" of it.
 tasks.register("printBackendVersion") {
     group = "help"
     description = "Prints the shared publication version of the backend/ tree (one line, -q clean)."
     val value = backendVersion
-    doLast { println(value) }
-}
-
-tasks.register("printBackendSourceHash") {
-    group = "help"
-    description = "Prints only the 12-hex source-content component of the version (one line, -q clean)."
-    val value = backendSourceHash
     doLast { println(value) }
 }
 
@@ -776,6 +749,19 @@ abstract class VerifyResolvedClasspath : DefaultTask() {
     @get:Input
     abstract val requiredModules: ListProperty<String>
 
+    /**
+     * Optional EXHAUSTIVE assertion: the exact `group:module:version` set the audited
+     * configuration must resolve to — nothing added, nothing removed. Empty (the default)
+     * leaves it switched off, so the two audits that only need presence/absence rules are
+     * unaffected.
+     *
+     * Only meaningful when a single configuration is audited, because `componentIds` is a
+     * union across configurations and this compares the union. `verifyParentClasspathContribution`
+     * is the one user, and it audits exactly one.
+     */
+    @get:Input
+    abstract val exactComponents: SetProperty<String>
+
     @get:OutputFile
     abstract val report: RegularFileProperty
 
@@ -817,6 +803,27 @@ abstract class VerifyResolvedClasspath : DefaultTask() {
                 if (found.version != expected) {
                     failures += "expected $gm at $expected but ${found.configuration} resolved ${found.version}"
                 }
+            }
+        }
+
+        // The exhaustive check, when switched on. Both directions are failures and both are
+        // named individually: an ADDITION means the parent classpath silently gained a jar,
+        // and a REMOVAL means a documented jar is no longer there — either way the counts
+        // stated in the build scripts and in backend/README.md have gone out of date.
+        val expectedExact = exactComponents.get()
+        if (expectedExact.isNotEmpty()) {
+            val resolvedGavs = components.map { it.gav }.toSortedSet()
+            (resolvedGavs - expectedExact).sorted().forEach { unexpected ->
+                failures += "unexpected artifact '$unexpected' resolved; the audited set is exactly " +
+                    "[${expectedExact.sorted().joinToString(", ")}]. If the addition is intended, update the " +
+                    "jar count and the artifact list in backend/build.gradle.kts (verifyParentClasspathContribution), " +
+                    "backend/clojure-compat/build.gradle.kts and backend/README.md, then add it here"
+            }
+            (expectedExact - resolvedGavs).sorted().forEach { missing ->
+                failures += "expected artifact '$missing' no longer resolves; the audited set is exactly " +
+                    "[${expectedExact.sorted().joinToString(", ")}]. If the removal is intended, update the " +
+                    "jar count and the artifact list in backend/build.gradle.kts (verifyParentClasspathContribution), " +
+                    "backend/clojure-compat/build.gradle.kts and backend/README.md, then drop it here"
             }
         }
 
@@ -1387,11 +1394,15 @@ subprojects {
     //
     // Consequence a reviewer should expect: Gradle writes constraints from a publishable
     // bucket into the published POM as a <dependencyManagement> block, so the compat POM
-    // carries these ten managed versions in addition to its single real dependency. That
+    // carries these ten managed versions in addition to its two real dependencies. That
     // does not contradict AAP §0.10.3 — the POM's <dependencies> element still declares
-    // kotlin-stdlib 2.3.20 and nothing else — and it cannot affect Scope B either, because
-    // dependency management constrains versions without contributing an artifact. The
-    // tools.deps classpath still gains exactly two jars.
+    // only kotlin-stdlib and kotlin-reflect, both 2.3.20 (verified on the published
+    // artifact) — and it cannot affect Scope B either, because dependency management
+    // constrains versions without contributing an artifact. The compat publication's own
+    // closure is four jars, not two — itself, those two Kotlin artifacts and
+    // `org.jetbrains:annotations:13.0`, which kotlin-stdlib brings transitively — and that
+    // set is asserted rather than asserted-in-prose. See `verifyParentClasspathContribution`
+    // below, which also records what the *full Metabase basis* does with it.
     val constraintBuckets = listOf(
         "implementation",
         "compileOnly",
@@ -1708,6 +1719,94 @@ subprojects {
 
         tasks.named("check") {
             dependsOn(dependencyScopeCheck, bytecodeCheck, stringLiteralCheck, resolvedPinAudit, licenceInventory)
+        }
+    }
+
+    // ---- Scope B: what the tools.deps parent classpath actually gains --------------------
+    //
+    // The Scope A audit above covers the *module's* classpath. Scope B is the other half of
+    // AAP §0.6.2 — the retained-Clojure classpath the compat publication is added to — and it
+    // is asserted here rather than described in a comment, because a prose count is exactly
+    // what went stale: three separate comments in this change set claimed two, three and two
+    // jars respectively, and none of the three matched resolution.
+    //
+    // TWO figures, both measured, because they answer different questions. Do not conflate
+    // them, and do not restate either from memory — the commands are given so each can be
+    // reproduced.
+    //
+    // (a) What the publication CONTRIBUTES — its own dependency closure. That is what this
+    //     task asserts, and what the published POM commits to: FOUR jars, namely
+    //     `clojure-compat` itself plus the three external artifacts named below.
+    //       * `kotlin-stdlib` 2.3.20 — a real runtime dependency, declared `api` so it reaches
+    //         the published POM (AAP §0.6.1/§0.6.2).
+    //       * `kotlin-reflect` 2.3.20 — also `api`, and NOT optional: `ModuleClassLoader`
+    //         delegates `kotlin.` parent-first, so the Kotlin runtime the parent supplies has
+    //         to be complete or Spring's `KotlinDetector` takes the Kotlin path against a
+    //         stdlib that cannot answer reflection queries. Full argument at the
+    //         `api(libs.kotlin.reflect)` declaration in
+    //         `backend/clojure-compat/build.gradle.kts`.
+    //       * `org.jetbrains:annotations` 13.0 — kotlin-stdlib's own single transitive
+    //         dependency (`@NotNull`/`@Nullable` for Java consumers, no code). Nothing
+    //         declares it and nothing can drop it without dropping the stdlib; it is named
+    //         because an undisclosed artifact in this closure is what the audit exists to
+    //         prevent. Reproduce in an EMPTY directory, so nothing else can contribute:
+    //           clojure -Sdeps '{:deps {metabase.backend/clojure-compat {:mvn/version "…"}}}' -Spath
+    //
+    // (b) What the METABASE basis actually CHANGES when the coordinate is added — not the same
+    //     thing, because tools.deps resolves a version conflict in favour of the newer artifact
+    //     (`clojure -Stree` marks the loser `:older-version`):
+    //       * two jars are ADDED: `clojure-compat` and `kotlin-reflect` 2.3.20;
+    //       * one moves UP: `kotlin-stdlib` 2.2.0 -> 2.3.20. The 2.2.0 arrives transitively
+    //         through `opentelemetry-exporter-sender-okhttp` -> `okhttp-jvm` -> `okio-jvm`, and
+    //         AAP §0.6.2 requires ONE Kotlin runtime at the pinned 2.3.20, so this bump is the
+    //         intended outcome rather than a side effect;
+    //       * `org.jetbrains:annotations` does NOT change: the basis already resolves 24.0.1
+    //         through `com.vladsch.flexmark`, so compat's transitive 13.0 is superseded and
+    //         never lands on the classpath.
+    //
+    // Nothing else may appear in (a): no Spring, no Jakarta Servlet API, no Exposed, no Jackson,
+    // no second Clojure. Those live in the shaded jar behind the child-first loader, which is
+    // the whole reason the parent contribution is this small — so the assertion is an EXACT set,
+    // and an addition or a removal fails the build with the coordinate named.
+    if (moduleProject.name == "clojure-compat") {
+        val parentClasspathAudit = tasks.register<VerifyResolvedClasspath>("verifyParentClasspathContribution") {
+            group = "verification"
+            description = "Scope B audit: asserts the exact dependency closure the ${moduleProject.path} " +
+                "publication contributes to the tools.deps parent classpath (this jar plus 3 external = 4)."
+            scopeDescription.set(
+                "Scope B contribution of ${moduleProject.path} to the tools.deps parent classpath " +
+                    "(this publication plus the artifacts below: 4 jars; inside the full Metabase basis " +
+                    "kotlin-reflect is added, kotlin-stdlib moves 2.2.0 -> 2.3.20 and annotations stays at " +
+                    "the 24.0.1 the basis already resolves)"
+            )
+            componentIds.addAll(resolvedComponentIds(moduleProject, runtimeClasspathName))
+            // Stated literally, exactly as the Scope A audit states its versions literally:
+            // reading them from the version catalog would make the audit circular.
+            exactComponents.set(
+                setOf(
+                    "org.jetbrains.kotlin:kotlin-stdlib:2.3.20",
+                    "org.jetbrains.kotlin:kotlin-reflect:2.3.20",
+                    "org.jetbrains:annotations:13.0",
+                )
+            )
+            // Belt and braces on the two categories a regression would most plausibly add,
+            // so the failure says *what kind* of mistake was made rather than only naming a
+            // coordinate. Neither can fire without the exact-set check firing too.
+            forbiddenModules.set(
+                listOf(
+                    "org.clojure:*",
+                    "org.springframework*:*",
+                    "jakarta.*:*",
+                    "org.jetbrains.exposed:*",
+                    "com.fasterxml.jackson*:*",
+                    "tools.jackson*:*",
+                )
+            )
+            report.set(moduleProject.layout.buildDirectory.file("reports/seam/parent-classpath-contribution.txt"))
+        }
+
+        tasks.named("check") {
+            dependsOn(parentClasspathAudit)
         }
     }
 }

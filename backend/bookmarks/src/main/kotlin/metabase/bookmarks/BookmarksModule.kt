@@ -57,7 +57,9 @@
 package metabase.bookmarks
 
 import jakarta.servlet.ServletContext
+import java.util.regex.PatternSyntaxException
 import metabase.bookmarks.config.OpenApiDescriptors
+import metabase.bookmarks.service.BookmarkTargets
 import metabase.bookmarks.servlet.HostServletRequest
 import metabase.bookmarks.servlet.HostServletResponse
 import metabase.compat.HostRequest
@@ -155,6 +157,349 @@ class BookmarksModule : ModuleHandler {
         val servletContext: ServletContext,
     )
 
+    /**
+     * One published operation, parsed once: an HTTP method and a segment-wise path pattern.
+     *
+     * Immutable, thread-safe, and produced only from an entry of [OPERATIONS] at class
+     * initialization -- so a malformed entry fails when this class loads, naming the string, rather
+     * than silently making an endpoint unreachable at run time.
+     *
+     * ### Why this exists here rather than being borrowed
+     *
+     * Compat parses the same list for the scope guard and has a type for it, but that type is a
+     * compat *internal*: the eight SPI names this module may reference are `ModuleHandler`,
+     * `HostServices`, `HostRequest`, `HostResponse`, `BoundaryFacade`, `TargetKind`, `AccessResult`
+     * and `ContentCheck`, and the root build's bytecode constant-pool check fails this module's
+     * build on any other `metabase.compat` reference (AAP §0.2.4). Reusing it is therefore not
+     * available, and the rules are reproduced instead -- from the same published strings, so the two
+     * cannot disagree about which requests the module owns.
+     *
+     * ### The rules, which are the retained router's
+     *
+     * The method comparison is exact once case is normalized: `GET` does not serve `HEAD`, and an
+     * unsupported method on a known path is unmatched rather than "matched but wrong", because the
+     * retained dispatch is keyed on the method (`src/metabase/api/macros.clj:715-766`) and produces
+     * no `405` anywhere. Paths are compared SEGMENT-WISE, never as a prefix or a regular expression
+     * over the whole path, and a parameter segment is compared against the pattern the published
+     * operation carries for it -- [ITEM_PATH] is the one that carries any. `{model:…}` below stands
+     * for that published alternation, elided only so the table stays readable:
+     *
+     * | Pattern                       | Path             | Result   | Why                              |
+     * |-------------------------------|------------------|----------|----------------------------------|
+     * | `/`                           | `/`              | match    | zero segments on both sides      |
+     * | `/ordering`                   | `/ordering`      | match    | literal segment                  |
+     * | `/{model:…}/{id:[1-9][0-9]*}` | `/card/42`       | match    | both parameters satisfy theirs   |
+     * | `/{model:…}/{id:[1-9][0-9]*}` | `/card/42/extra` | NO match | three segments against two       |
+     * | `/{model:…}/{id:[1-9][0-9]*}` | `/bogus/42`      | NO match | `bogus` is not a target kind     |
+     * | `/{model:…}/{id:[1-9][0-9]*}` | `/CARD/42`       | NO match | the retained regex is case-exact |
+     * | `/{model:…}/{id:[1-9][0-9]*}` | `/card/0`        | NO match | `{id}` admits no `0` first digit |
+     * | `/{model:…}/{id:[1-9][0-9]*}` | `/card/-1`       | NO match | `{id}` admits no sign            |
+     * | `/{model:…}/{id:[1-9][0-9]*}` | `/card/007`      | NO match | `{id}` admits no leading zero    |
+     * | `/{model:…}/{id:[1-9][0-9]*}` | `/card/abc`      | NO match | `{id}` admits digits only        |
+     * | `/ordering`                   | `/orderingX`     | NO match | a literal is not a prefix test   |
+     * | `/ordering`                   | `/ordering/`     | NO match | a trailing slash adds a segment  |
+     *
+     * The root operation is the case worth stating: the host's `split-path` yields `"/"` when the
+     * path has no second slash (`src/metabase/api/util/handlers.clj:12-16`), so `GET /api/bookmark`
+     * arrives with a relative path of exactly `"/"` -- zero segments, which matches `GET /`. The
+     * trailing-slash rejection is the faithful answer for the same reason the guard gives: the
+     * retained routes are Clout patterns, which would not have matched `/ordering/` either.
+     *
+     * A parameter published without a pattern matches any ONE non-empty segment, so `//42` does not
+     * satisfy `/{model}/{id}` with an empty model -- a request the retained router would never have
+     * routed either. Both parameters of this module's item path do publish one; the fallback is what
+     * keeps the grammar total rather than a case anything published today relies on.
+     *
+     * @property method the upper-cased HTTP method this operation serves.
+     * @property pattern the pattern exactly as published, kept for diagnostics.
+     * @property segments the published pattern's segments, parsed into matchers, in path order.
+     */
+    private class OwnedOperation private constructor(
+        private val method: String,
+        private val pattern: String,
+        private val segments: List<PathSegmentMatcher>,
+    ) {
+
+        /**
+         * True when [requestMethod] and [requestPath] identify this operation.
+         *
+         * @param requestMethod the request's method, in any case; [HostRequest.method] is already
+         *   upper-cased, and normalizing anyway costs nothing and removes an assumption.
+         * @param requestPath the request's path, RELATIVE to the module's route prefix.
+         */
+        fun matches(requestMethod: String, requestPath: String): Boolean =
+            method.equals(requestMethod.trim(), ignoreCase = true) && matchesPath(requestPath)
+
+        /** `"<METHOD> <pattern>"`, so a diagnostic round-trips to the published form. */
+        override fun toString(): String = "$method $pattern"
+
+        /** Split, compare counts, then compare pairwise; a path with no leading `/` cannot match. */
+        private fun matchesPath(requestPath: String): Boolean {
+            val requestSegments = splitSegments(requestPath) ?: return false
+            return requestSegments.size == segments.size &&
+                segments.indices.all { index -> segments[index].matches(requestSegments[index]) }
+        }
+
+        companion object {
+
+            /**
+             * Parses one published operation string, for example
+             * `"POST /{model:card|dashboard}/{id:[1-9][0-9]*}"`.
+             *
+             * An ASCII-letter method, one space, then a pattern beginning with `/`, carrying no
+             * whitespace, with no empty segment (which rules out both `//` and a trailing slash)
+             * and whose segments are each a brace-free literal, a `{name}` form, or a
+             * `{name:pattern}` form whose pattern compiles. That is the grammar
+             * `ModuleHandler.operations` publishes, and it is reproduced here rather than borrowed
+             * because the guard's own parser is a compat internal and not one of the eight SPI
+             * types this module may name (AAP §0.2.4) -- but it reads the SAME strings, so the two
+             * cannot disagree about which requests the module owns.
+             *
+             * A malformed entry throws rather than being skipped: skipping would leave a real
+             * endpoint unowned, and the module would then decline requests it is supposed to serve
+             * -- a 404 on a working endpoint, reported by nothing.
+             *
+             * Each validated segment is turned into a [PathSegmentMatcher], which is where a
+             * `{name:pattern}` segment's pattern is compiled, once, at class initialization.
+             *
+             * @param specification the published operation string.
+             * @return the parsed operation.
+             * @throws IllegalArgumentException if the string does not satisfy that grammar; the
+             *   message quotes it and gives the reason.
+             */
+            fun parse(specification: String): OwnedOperation {
+                val trimmed = specification.trim()
+                val separatorIndex = trimmed.indexOf(' ')
+                require(separatorIndex > 0) {
+                    malformed(specification, "expected \"<METHOD> <relative-path>\", such as \"GET /\"")
+                }
+                val method = trimmed.substring(0, separatorIndex).uppercase()
+                require(method.all { character -> character in 'A'..'Z' }) {
+                    malformed(specification, "\"$method\" is not an HTTP method (ASCII letters only)")
+                }
+                val pattern = trimmed.substring(separatorIndex + 1).trim()
+                require(pattern.none { character -> character.isWhitespace() }) {
+                    malformed(specification, "the path pattern \"$pattern\" contains whitespace")
+                }
+                val segments = requireNotNull(splitSegments(pattern)) {
+                    malformed(specification, "the pattern \"$pattern\" must begin with '/'")
+                }
+                require(segments.none(String::isEmpty)) {
+                    malformed(
+                        specification,
+                        "the path pattern \"$pattern\" has an empty segment: neither a doubled nor a " +
+                            "trailing '/' is a routable pattern",
+                    )
+                }
+                return OwnedOperation(
+                    method,
+                    pattern,
+                    segments.map { segment -> matcherFor(specification, segment) },
+                )
+            }
+
+            /**
+             * Splits a path into segments, or `null` when it does not begin with `/`.
+             *
+             * `"/"` yields the empty list, which is what makes the root operation comparable by
+             * segment count instead of by a special case; the nullability keeps "no segments" and
+             * "not a path" from being conflated.
+             */
+            private fun splitSegments(path: String): List<String>? =
+                if (path.startsWith('/')) {
+                    val remainder = path.substring(1)
+                    if (remainder.isEmpty()) emptyList() else remainder.split('/')
+                } else {
+                    null
+                }
+
+            /**
+             * Validates one already-non-empty segment and compiles it into a matcher.
+             *
+             * A segment that OPENS with `{` is a variable segment and is held to that form;
+             * anything else is a literal, which is what makes `mo{del}` a rejected literal rather
+             * than a variable segment with a strange name.
+             */
+            private fun matcherFor(specification: String, segment: String): PathSegmentMatcher =
+                if (segment.startsWith('{')) {
+                    variableMatcher(specification, segment)
+                } else {
+                    literalMatcher(specification, segment)
+                }
+
+            /** A literal segment: it must carry no brace, and it matches only itself. */
+            private fun literalMatcher(specification: String, segment: String): PathSegmentMatcher {
+                require(hasNoBrace(segment)) {
+                    malformed(
+                        specification,
+                        "the literal segment \"$segment\" carries a brace: a variable segment is written " +
+                            "\"{name}\" or \"{name:pattern}\" and must open the segment",
+                    )
+                }
+                return PathSegmentMatcher(segment, parameter = false, parameterPattern = null)
+            }
+
+            /**
+             * A variable segment: `{name}`, or `{name:pattern}` with the pattern compiled.
+             *
+             * The name is everything up to the FIRST colon, so a name cannot contain one and a
+             * pattern may contain as many as a regular expression needs. Neither part may carry a
+             * brace, because the outer pair delimits the segment -- so a repetition count is
+             * written out as `[0-9][0-9]?` rather than as `[0-9]{1,2}`.
+             */
+            private fun variableMatcher(specification: String, segment: String): PathSegmentMatcher {
+                require(segment.length >= MINIMUM_VARIABLE_LENGTH && segment.endsWith('}')) {
+                    malformed(specification, "the variable segment \"$segment\" is not closed with '}'")
+                }
+                val declaration = segment.substring(1, segment.length - 1)
+                require(hasNoBrace(declaration)) {
+                    malformed(
+                        specification,
+                        "the variable segment \"$segment\" contains a nested brace: neither a parameter " +
+                            "name nor its pattern may carry one, so a repetition count is written out " +
+                            "(\"[0-9][0-9]?\" rather than \"[0-9]{1,2}\")",
+                    )
+                }
+                val separatorIndex = declaration.indexOf(':')
+                val name = if (separatorIndex < 0) declaration else declaration.substring(0, separatorIndex)
+                require(name.isNotEmpty()) {
+                    malformed(
+                        specification,
+                        "the variable segment \"$segment\" names no parameter: write \"{name}\" for any " +
+                            "one non-empty segment",
+                    )
+                }
+                val expression = if (separatorIndex < 0) null else declaration.substring(separatorIndex + 1)
+                val compiled = expression?.let { pattern -> compiled(specification, segment, name, pattern) }
+                return PathSegmentMatcher(segment, parameter = true, parameterPattern = compiled)
+            }
+
+            /**
+             * Compiles a `{name:pattern}` segment's pattern, once.
+             *
+             * An empty pattern is malformed rather than silently unconstrained: `{id:}` reads as a
+             * constraint and would behave as none. An expression the regex engine rejects is
+             * malformed for the same reason -- the alternative is a segment that matches nothing,
+             * which takes an endpoint out of service and reports it as a 404.
+             *
+             * `PatternSyntaxException` is itself an `IllegalArgumentException`, so it would already
+             * have surfaced as one; it is wrapped so the message names the published specification,
+             * which the engine's own message cannot, and kept as the cause so the engine's
+             * description of the syntax error is not lost.
+             */
+            private fun compiled(
+                specification: String,
+                segment: String,
+                name: String,
+                expression: String,
+            ): Regex {
+                require(expression.isNotEmpty()) {
+                    malformed(
+                        specification,
+                        "the variable segment \"$segment\" declares an empty pattern for \"$name\": write " +
+                            "\"{$name}\" for any one non-empty segment, or give a pattern",
+                    )
+                }
+                return try {
+                    Regex(expression)
+                } catch (invalid: PatternSyntaxException) {
+                    throw IllegalArgumentException(
+                        malformed(
+                            specification,
+                            "the pattern \"$expression\" of \"$segment\" is not a regular expression: " +
+                                "${invalid.description} at index ${invalid.index}",
+                        ),
+                        invalid,
+                    )
+                }
+            }
+
+            /** True when [text] contains neither placeholder delimiter. */
+            private fun hasNoBrace(text: String): Boolean =
+                text.none { character -> character == '{' || character == '}' }
+
+            /** One message shape for every rejected operation string. */
+            private fun malformed(specification: String, reason: String): String =
+                "Malformed bookmarks operation \"$specification\": $reason. The published operations are " +
+                    "both the scope-check surface and the ownership boundary, so an entry that cannot be " +
+                    "parsed would take an endpoint out of service silently."
+        }
+    }
+
+    /**
+     * One segment of a published pattern, as the ownership test compares it: a literal to be equalled,
+     * or a parameter to be matched against the pattern the published segment carries.
+     *
+     * ### Why a parameter is not simply "any non-empty segment"
+     *
+     * Because the retained router's parameters are not. `api.macros/defendpoint` does not hand the
+     * path parameters to Malli and leave the routing alone: it **infers a Clout route regex from the
+     * same route-params schema** (`inferred-route-regexes`, `src/metabase/api/macros.clj:179-205`, via
+     * `->matching-regex`, `src/metabase/api/common/internal.clj:34-64`) and compiles the route with
+     * it (`clout/route-compile`, `src/metabase/api/macros.clj:736-737`). A request whose segment does
+     * not satisfy that regex therefore matches no route at all: `find-matching-handler` returns
+     * nothing and the namespace handler answers `(respond nil)`
+     * (`src/metabase/api/macros.clj:773-775`), so the host's terminal 404 answers and the Malli
+     * refusal at `src/metabase/bookmarks/api.clj:50-52` is never reached.
+     *
+     * A coarser ownership test here would make the module *answer* -- with a 400 validation envelope
+     * -- requests the retained stack *declines*. That was measured on both legs and it was a REST
+     * parity break, not a nicety: for `DELETE /api/bookmark/card/007` the two answers were 404 and
+     * 204. `backend/bookmarks/PARITY.md` §10.8 records the measurement and this is the fix it names.
+     *
+     * ### Matching is whole-segment, case-exact, and applied to the RAW segment
+     *
+     * Three properties, each taken from how Clout applies the inferred regex rather than assumed.
+     * Clout (2.2.1, reached transitively through compojure) wraps the supplied pattern in a group,
+     * builds ONE pattern for the whole path, and matches it with `Matcher.matches` -- so a parameter
+     * regex constrains its entire segment. [Regex.matches] has exactly that semantics, which is why
+     * it is used here and `containsMatchIn` is not. No flag is set on either side, so `CARD` is not
+     * `card`. And Clout matches before `decode-route-params` percent-decodes
+     * (`src/metabase/api/macros.clj:742`), so both sides test the segment as it arrived on the wire:
+     * `/card/%31` is declined rather than read as card 1.
+     *
+     * ### The pattern comes from the PUBLISHED segment, and that is the point
+     *
+     * There is no table of parameter patterns here. A `{model:…}` or `{id:…}` segment of
+     * [OPERATIONS] carries its own pattern, [OwnedOperation.parse] compiles it, and this class holds
+     * the result -- so the pattern this ownership test applies and the pattern compat's `ScopeGuard`
+     * applies are the same published characters, and neither can be narrowed without the other.
+     * That is what closed the residual `PARITY.md` §10.9 recorded: while the pattern lived in a
+     * module-private map, the guard could only see `{model}` and `{id}`, so it scope-checked requests
+     * this test then declined and answered 403 to a restricted-scope token where the retained router
+     * answers its own 404.
+     *
+     * @property published the segment exactly as the operation string published it, for diagnostics
+     *   and as the comparand for a literal.
+     * @property parameter true for a `{name}` or `{name:pattern}` segment.
+     * @property parameterPattern the compiled pattern of a `{name:pattern}` segment; `null` for a
+     *   literal and for a bare `{name}`, which the grammar leaves total.
+     */
+    private class PathSegmentMatcher(
+        private val published: String,
+        private val parameter: Boolean,
+        private val parameterPattern: Regex?,
+    ) {
+
+        /**
+         * True when [requestSegment] -- one segment of a request's prefix-relative path, raw -- is
+         * what this segment of the pattern accepts.
+         *
+         * A literal must be equal. A parameter with a pattern must satisfy the whole of it. A
+         * parameter without one accepts any single non-empty segment, which is the [OwnedOperation]
+         * grammar's total fallback rather than a case this module's four operations reach -- both of
+         * this module's parameters publish a pattern.
+         */
+        fun matches(requestSegment: String): Boolean = when {
+            !parameter -> published == requestSegment
+            parameterPattern != null -> parameterPattern.matches(requestSegment)
+            else -> requestSegment.isNotEmpty()
+        }
+
+        /** The published form, so an operation's diagnostics round-trip to what was published. */
+        override fun toString(): String = published
+    }
+
     /** Guards [init] so that at most one context is ever built. Never held during dispatch. */
     private val lifecycleLock = Any()
 
@@ -207,9 +552,25 @@ class BookmarksModule : ModuleHandler {
      * why an entry omitted here is not merely undocumented: its endpoint quietly stops being
      * scope-checked, and an entry that is misspelled turns a legitimate 404 into a 403.
      *
-     * Because unmatched requests arrive here rather than being answered by the guard, answering
-     * them is this module's job -- and it is done by the ordinary dispatch route in [handle], not
-     * by a special case. See that member.
+     * Because unmatched requests arrive here rather than being answered by the guard, deciding
+     * what happens to them is this module's job. [handle] matches against this same list and
+     * *declines* anything it does not own, so the host's routing continues past the module exactly
+     * as it continues past a `defendpoint` namespace that matched nothing. That makes this list
+     * doubly load-bearing: it is both the scope-check surface and the ownership boundary, and the
+     * two cannot drift apart because they are read from one value.
+     *
+     * ### The parameter patterns are published, not private
+     *
+     * Both consumers read the list to the SAME depth, and that is the reason the two item entries
+     * carry `{model:…}` and `{id:…}` rather than bare `{model}` and `{id}`. The retained router
+     * compiles those patterns into the route itself (`inferred-route-regexes`,
+     * `src/metabase/api/macros.clj:179-205`), so a request they refuse matches nothing and reaches
+     * no per-endpoint middleware. While the patterns lived in a module-private table the guard could
+     * only see the parameter names: it scope-checked requests this module then declined, and answered
+     * 403 to a restricted-scope token where the retained router answers its own 404 -- measured on
+     * both legs and recorded as `PARITY.md` §10.9, which publishing them closed. The
+     * `{name:pattern}` form is part of the grammar `ModuleHandler.operations` defines, so this is a
+     * module using its own side of that contract rather than reaching across the seam.
      */
     override val operations: List<String> = OPERATIONS
 
@@ -339,13 +700,59 @@ class BookmarksModule : ModuleHandler {
      *    all, because the frontend client treats a returned entity as a bookmark and would build a
      *    cache tag from it. An empty JSON array, by contrast, is a real two-byte body.
      *
-     * ### An unmatched path or method is answered by the dispatch route
+     * ### An unmatched path, method or ROUTE PARAMETER is DECLINED, before the dispatcher is reached
      *
-     * Compat's scope guard passes anything that matches no published operation straight through to
-     * this method, so this module answers it -- and does so through the ordinary dispatch route,
-     * from the framework's own no-handler and unsupported-method resolution. There is deliberately
-     * no special case here: a hand-written status would be a second, untested answer for the paths
-     * the retained router already has an answer for.
+     * Compat's scope guard passes anything matching no published operation straight through to this
+     * method, so this module is the one that decides. It decides by matching the request's method
+     * and prefix-relative path against [operations] *first* and returning `null` -- compat's
+     * "no response, continue routing" -- for anything it does not own. The framework is never
+     * asked, which is the point.
+     *
+     * "Does not own" includes a request whose `{model}` or `{id}` segment the retained route regex
+     * would have refused: `POST /bogus/1`, `POST /card/0`, `/card/-1`, `/card/007`, `/card/abc`,
+     * `/CARD/1` and `/card/%31` are all declined here, because `defendpoint` compiles those two
+     * parameters into the route pattern itself and a non-conforming request matches no route at all.
+     * [PathSegmentMatcher] carries the derivation and the two retained sources; the measurement that
+     * required it, on both legs, is `backend/bookmarks/PARITY.md` §10.8.
+     *
+     * Two reasons, and the second is a security one.
+     *
+     * *Fidelity.* The retained answer is not a status this module could write. A `defendpoint`
+     * namespace that matches nothing calls `(respond nil)`
+     * (`src/metabase/api/macros.clj:767-775`), and because the host composes handlers with
+     * `compojure.core/routes` (`src/metabase/api/util/handlers.clj:65-71`) that `nil` falls through
+     * to the next handler and ultimately to the host's own terminal
+     * `{:status 404, :body (deferred-tru "API endpoint does not exist.")}`
+     * (`src/metabase/api_routes/routes.clj:150-153`) -- after every handler mounted between the
+     * two, which in a development build includes `dev.api.routes`. Answering here instead would
+     * skip those handlers, hardcode a body the host localizes, and -- for a known path with an
+     * unsupported method -- produce a `405` that the retained stack produces nowhere at all, since
+     * its dispatch is keyed on the method and a method miss is simply a miss
+     * (`src/metabase/api/macros.clj:715-766`).
+     *
+     * *The methods nobody asked for.* Left to resolve an unmatched request itself, Spring WebMVC
+     * also volunteers an answer for `HEAD`, `OPTIONS` and `TRACE`, and `TRACE` echoes the request
+     * back to the caller as a `message/http` entity -- request headers included, which here means
+     * the host's session cookie and its API-key header. The retained stack answers all three with
+     * the same 404 as any other unmatched method. Declining first closes that at the root, for
+     * every method at once, rather than by disabling one method and waiting for the next.
+     *
+     * The matching follows the scope guard's rules -- segment count, a case-normalized method, a
+     * trailing slash treated as an extra segment, and each parameter held to the pattern its
+     * published segment carries -- and is implemented here rather than borrowed, because the guard's
+     * operation type is a compat internal and not one of the eight SPI types this module may name
+     * (AAP §0.2.4). Both sides read the same [OPERATIONS] list, patterns included, so they cannot
+     * disagree about which requests the module owns.
+     *
+     * That agreement is what closed `backend/bookmarks/PARITY.md` §10.9, and it is worth knowing what
+     * the disagreement cost while it lasted. The patterns used to live in a module-private table, so
+     * the guard saw only `{model}` and `{id}`: its match was the wider of the two, it scope-checked
+     * requests this method then declined, and a token with restricted `:token-scopes` asking for
+     * `POST /bogus/1` was refused for scope (403) where the retained router, having matched no route,
+     * never runs `ensure-scopes-checked` at all and answers the host's 404. Publishing the patterns
+     * in [OPERATIONS] -- the `{name:pattern}` form `ModuleHandler.operations` defines -- removed the
+     * second table rather than adding a second check, so there is no longer a depth at which the two
+     * could differ.
      *
      * ### An escaping exception is left to escape
      *
@@ -356,12 +763,19 @@ class BookmarksModule : ModuleHandler {
      * stack trace that explains it.
      *
      * @param request the inbound request; single-use, and its body is readable once.
-     * @return the response exactly as the module produced it.
-     * @throws IllegalStateException if called before [init]. Deliberately not a lazy
-     *   initialization: building the context on a request thread would start the module at an
-     *   unpredictable moment, under whichever bindings that request happened to carry.
+     * @return the response exactly as the module produced it, or `null` when the request matches
+     *   none of this module's [operations] and the host's routing must continue past it.
+     * @throws IllegalStateException if called before [init] for a request this module DOES own.
+     *   Deliberately not a lazy initialization: building the context on a request thread would
+     *   start the module at an unpredictable moment, under whichever bindings that request happened
+     *   to carry. A request the module does not own is declined without consulting the runtime at
+     *   all, so an uninitialized module still declines rather than throwing for it -- the ownership
+     *   answer does not depend on having started.
      */
-    override fun handle(request: HostRequest): HostResponse {
+    override fun handle(request: HostRequest): HostResponse? {
+        if (!owns(request)) {
+            return null
+        }
         val active = runtime ?: throw IllegalStateException(
             "The bookmarks module received a request for '${request.method} ${request.pathInfo}' before " +
                 "ModuleHandler.init was called, so it has no Spring context to dispatch into. The contract is " +
@@ -373,6 +787,24 @@ class BookmarksModule : ModuleHandler {
         active.dispatcherServlet.service(servletRequest, servletResponse)
         return servletResponse.toHostResponse()
     }
+
+    /**
+     * True when one of this module's published operations serves [request].
+     *
+     * The ownership test [handle] applies before it dispatches, and the property it must have is
+     * equality with the retained route's: this module answers exactly what
+     * `(api.macros/ns-handler 'metabase.bookmarks.api)` answers and declines exactly what that
+     * handler declines. It reads [OWNED_OPERATIONS], which is [OPERATIONS] parsed once at class
+     * initialization -- each parameter's pattern compiled from the published segment that carries it
+     * -- so the answer costs four comparisons of pre-split segments plus, for a request that reaches
+     * the item path, one pre-compiled regex match per parameter.
+     *
+     * A linear scan over four entries, deliberately: a map keyed by method would still need the
+     * segment-wise comparison for the two `{model}/{id}` patterns, and a routing table for four
+     * operations is machinery whose only effect would be to hide the rules.
+     */
+    private fun owns(request: HostRequest): Boolean =
+        OWNED_OPERATIONS.any { operation -> operation.matches(request.method, request.pathInfo) }
 
     /**
      * Describes this module's three paths and four operations as an OpenAPI fragment.
@@ -550,18 +982,104 @@ class BookmarksModule : ModuleHandler {
         const val ROUTE_PREFIX: String = "/bookmark"
 
         /**
+         * The shortest a variable segment can be: the two delimiters, as in `{}`.
+         *
+         * A shorter one is unclosed, which is a different fault with its own message; `{}` itself is
+         * closed and is rejected one step later, for naming no parameter.
+         */
+        const val MINIMUM_VARIABLE_LENGTH: Int = 2
+
+        /**
+         * The `{id}` parameter's published pattern: a positive decimal integer, no sign and no
+         * leading zero.
+         *
+         * `ms/PositiveInt` -- the schema both item routes declare for `:id`
+         * (`src/metabase/bookmarks/api.clj:50-52`, `:66-68`) -- carries an explicit
+         * `:api/regex #"[1-9]\d*"` (`src/metabase/util/malli/schema.clj:138-146`), and an explicit
+         * `:api/regex` is what `->matching-regex` returns in preference to anything it would derive
+         * (`src/metabase/api/common/internal.clj:42-46`). This is that regex, with `\d` written as
+         * `[0-9]` so it cannot depend on a Unicode-digit interpretation the JVM regex engine applies
+         * and the retained one does not.
+         *
+         * What it admits is as much part of the contract as what it declines: a digit string longer
+         * than `Long` can hold matches the route on BOTH sides, and both then refuse it with the same
+         * 400 validation envelope -- the retained decoder leaves an unparseable value for
+         * `[:int {:min 1}]` to reject, and `web/BookmarkController.validatedTargetOf` reproduces that.
+         * That case is measured on both legs in `BookmarkDifferentialResponseTest` and recorded in
+         * `backend/bookmarks/PARITY.md` §9; it is the reason the controller's own `{id}` validation is
+         * live code rather than a defence against something that cannot arrive.
+         */
+        const val ROUTE_ID_PATTERN: String = "[1-9][0-9]*"
+
+        /**
+         * The `{model}` parameter's published pattern: exactly the five bookmark target kinds.
+         *
+         * `Models` is `[:enum "card" "dashboard" "collection" "document" "exploration"]`
+         * (`src/metabase/bookmarks/api.clj:14-17`), and `->matching-regex` turns an `:enum` into its
+         * children joined by `|` (`src/metabase/api/common/internal.clj:54-58`) --
+         * `card|dashboard|collection|document|exploration`.
+         *
+         * Built from [BookmarkTargets.WIRE_NAMES], which is itself derived from `TargetKind`'s
+         * members, so the five strings are not restated here: a sixth target kind extends this
+         * pattern by extending that enum, and cannot be half-added by editing one place. The names
+         * are joined UNESCAPED, exactly as the retained inference joins them, and [require] pins the
+         * assumption that makes that safe -- a wire name carrying a regex metacharacter, a brace or
+         * whitespace would either mean two different patterns or not survive the published operation
+         * grammar at all, so it fails loudly at class initialization rather than diverging silently.
+         */
+        val ROUTE_MODEL_PATTERN: String = run {
+            val wireNames = BookmarkTargets.WIRE_NAMES
+            require(wireNames.isNotEmpty() && wireNames.all { name -> name.all { it in 'a'..'z' } }) {
+                "The bookmark wire vocabulary is $wireNames, and a name outside [a-z]+ cannot be turned " +
+                    "into a route pattern here without diverging from the retained route regex: " +
+                    "`->matching-regex` joins an :enum's children UNESCAPED " +
+                    "(src/metabase/api/common/internal.clj:54-58), so a regex metacharacter in a wire " +
+                    "name would mean one pattern there and another here. Add the escaping rule to both " +
+                    "sides, or keep the vocabulary alphabetic."
+            }
+            wireNames.joinToString(separator = "|")
+        }
+
+        /**
+         * The relative path of both item operations, parameters and patterns included.
+         *
+         * Written once because `POST` and `DELETE` serve the same path
+         * (`src/metabase/bookmarks/api.clj:48`, `:64`): two copies could be edited apart, and the two
+         * operations would then own different sets of requests while claiming to share a path.
+         */
+        val ITEM_PATH: String = "/{model:$ROUTE_MODEL_PATTERN}/{id:$ROUTE_ID_PATTERN}"
+
+        /**
          * The published operation set, in the order the retained namespace declares its endpoints.
          *
          * A companion `val` so one immutable list is shared by every instance and is fully
          * constructed before any instance exists -- which is what makes [operations] readable on a
          * freshly constructed, uninitialized provider.
+         *
+         * The two item entries publish their parameters' patterns in the `{name:pattern}` form
+         * `ModuleHandler.operations` defines, because the retained router compiles those patterns
+         * INTO the route and both consumers of this list have to hold requests to them: compat's
+         * scope guard, so it scope-checks no more than the retained route matched, and this module's
+         * own ownership test, so it declines exactly what that route declines. Neither reads a
+         * pattern from anywhere else, which is what keeps them from disagreeing.
          */
         val OPERATIONS: List<String> = listOf(
             "GET /",
-            "POST /{model}/{id}",
-            "DELETE /{model}/{id}",
+            "POST $ITEM_PATH",
+            "DELETE $ITEM_PATH",
             "PUT /ordering",
         )
+
+        /**
+         * [OPERATIONS], parsed for matching, once.
+         *
+         * Derived from the published list rather than written a second time, so the set of requests
+         * the module *owns* is the set it *declares* by construction -- there is no second literal
+         * to keep in step. Parsed at class initialization: a malformed entry fails when this class
+         * loads, with the offending string in the message, instead of turning into a 404 on a real
+         * endpoint at run time.
+         */
+        val OWNED_OPERATIONS: List<OwnedOperation> = OPERATIONS.map(OwnedOperation::parse)
 
         /**
          * The module's logger.

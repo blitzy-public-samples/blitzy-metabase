@@ -158,6 +158,18 @@ data class BookmarkOrderingDto(
      *
      * [Positive] enforces `ms/PositiveInt`'s `:min 1`, so `0` and negative values are rejected;
      * [NotNull] is separate because [Positive], like every Jakarta value constraint, passes `null`.
+     *
+     * ### A fractional number is rejected before validation, by the mapper
+     *
+     * `ms/PositiveInt` is `[:int ...]`, so `1.5` is not merely out of range for the retained
+     * schema -- it is the wrong type, and the retained endpoint answers 400. No constraint on this
+     * property can reproduce that, because Jackson's `ACCEPT_FLOAT_AS_INT` is enabled by default
+     * and truncates `1.5` to `1` during binding: [Positive] would then be handed a `1` and pass it,
+     * and the request would succeed while writing an ordering row for an item the caller never
+     * named. `config/JacksonConfig.kt` therefore DISABLES that feature on the module's mapper, and
+     * the failure arrives as an unreadable body that `web/BookmarkExceptionHandler.kt` maps to the
+     * same 400 validation shape. The constraints here are the range check; the type check is the
+     * mapper's, and it has to be.
      */
     @param:JsonProperty(WIRE_NAME_ITEM_ID)
     @get:JsonProperty(WIRE_NAME_ITEM_ID)

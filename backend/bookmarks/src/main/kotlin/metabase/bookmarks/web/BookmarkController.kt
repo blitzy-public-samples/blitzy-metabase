@@ -92,6 +92,13 @@
  *
  *  - **No class-level `@RequestMapping`.** The prefix is already stripped; adding `/api/bookmark`
  *    or `/bookmark` would 404 everything.
+ *  - **No regex inside a path variable.** `PathPattern` would accept `{id:[1-9][0-9]*}`, and the
+ *    retained route does constrain both parameters that way -- but the party that must decline a
+ *    non-conforming request is `metabase.bookmarks.BookmarksModule`, whose ownership test is what
+ *    lets the host answer its own 404 (`backend/bookmarks/PARITY.md` §10.8). Repeating the
+ *    constraint here would move the decision into the framework, whose answer for an unmatched
+ *    pattern is a 404 of its own making, and would take away the only way to exercise the retained
+ *    validation envelope this file ports -- see [BookmarkController.validatedTargetOf].
  *  - **No `try`/`catch` around a service call and no `@ExceptionHandler` method.** Every refusal
  *    travels to `BookmarkExceptionHandler`, the one `@RestControllerAdvice` in this context, so the
  *    error wire format has exactly one home and every error path travels the production dispatch
@@ -294,6 +301,9 @@ public class BookmarkController(
      * The retained handler body never runs for a bad `{model}` or `{id}`: the Malli argument schema
      * at `:50-52` rejects them beforehand. So [validatedTargetOf] runs before anything else, and no
      * permission check, no duplicate probe and no database access can precede it (AAP §0.9.1.1).
+     * What reaches it through the module's own dispatch is narrower than the schema, for the same
+     * reason it is narrower on the retained side -- see [validatedTargetOf], "What reaches this
+     * method".
      *
      * ## The response is the RAW inserted row
      *
@@ -426,6 +436,34 @@ public class BookmarkController(
      * Ports the argument schema `[:map [:model Models] [:id ms/PositiveInt]]` shared by the create
      * and delete routes (`src/metabase/bookmarks/api.clj:50-52`, `:66-68`).
      *
+     * ## What reaches this method -- and why the parts that do not are still ported here
+     *
+     * `api.macros/defendpoint` infers a Clout route regex from that same schema
+     * (`src/metabase/api/macros.clj:179-205` via `src/metabase/api/common/internal.clj:34-64`), so on
+     * the retained side a `{model}` outside the five kinds, or an `{id}` that is not `[1-9]\d*`,
+     * matches **no route**: the namespace handler answers `(respond nil)`
+     * (`src/metabase/api/macros.clj:773-775`) and the host's terminal 404 answers. The Malli refusal
+     * at `:50-52` is real and **unreachable through the router**.
+     * `metabase.bookmarks.BookmarksModule` reproduces that ownership test exactly, so those requests
+     * are declined before the `DispatcherServlet` and never arrive here either. This method therefore
+     * mirrors a retained schema that is equally unreachable from the wire -- which is the faithful
+     * shape, not dead code, and is why it must not be deleted as unused. Nor may the module's
+     * patterns be loosened to "reach" it: that was the measured divergence
+     * `backend/bookmarks/PARITY.md` §10.8 closed, where `DELETE /api/bookmark/card/007` answered 204
+     * against the retained 404.
+     *
+     * Two live paths remain, and both are exercised:
+     *
+     *  - **An `{id}` that satisfies the route pattern but no `Long`.** `[1-9]\d*` admits
+     *    `99999999999999999999`, so both stacks route it and both refuse it in the handler layer:
+     *    the retained decoder leaves a value it cannot parse for `[:int {:min 1}]` to reject, and
+     *    [positiveItemIdOf] does the same. Measured on both legs, the 400 bodies are identical
+     *    (`BookmarkDifferentialResponseTest`, `PARITY.md` §9). This is the case that makes the
+     *    method live production code.
+     *  - **A direct dispatch into the `DispatcherServlet`**, which is what `BookmarkControllerTest`
+     *    does to assert the whole envelope -- including the `{model}` failure and the aggregation of
+     *    both failures into one body, neither of which the module's dispatch can produce.
+     *
      * ## Why the segments are bound as raw strings and checked by hand
      *
      * Two independent reasons, both decisive.
@@ -459,13 +497,20 @@ public class BookmarkController(
      * `String.toLongOrNull` matches exactly -- same accepted sign characters, same rejection of
      * surrounding whitespace, same rejection of overflow. So:
      *
-     * | Segment                  | Outcome                                            |
-     * |--------------------------|----------------------------------------------------|
-     * | `42`                     | accepted as `42`                                   |
-     * | `007`                    | **accepted** as `7` -- `parseLong` ignores leading zeros |
-     * | `0`, `-1`                | 400; reported as the NUMBER `0` / `-1`             |
-     * | `abc`, `1.5`, `1e3`      | 400; reported as the quoted STRING                 |
-     * | beyond `Long` range      | 400; reported as the quoted string, having overflowed |
+     * | Segment                  | Outcome                                              |
+     * |--------------------------|------------------------------------------------------|
+     * | `42`                     | accepted as `42`                                     |
+     * | beyond `Long` range      | 400; the quoted string, having overflowed            |
+     * | `0`, `-1`                | 400; reported as the NUMBER                          |
+     * | `abc`, `1.5`, `1e3`      | 400; reported as the quoted STRING                   |
+     * | `007`                    | `parseLong` would read `7` -- see below              |
+     *
+     * The last three rows are reachable only by a **direct dispatch into the `DispatcherServlet`**,
+     * which is what `BookmarkControllerTest` does: through the module's own dispatch all five of those
+     * segments are declined before this method, because `[1-9]\d*` refuses them and so does the
+     * retained route. `007` is the one worth naming, since `parseLong` would silently accept it as
+     * `7`: the ownership test is what stops it, and removing that pattern would resurrect the
+     * divergence `backend/bookmarks/PARITY.md` §10.8 closed.
      *
      * `Long` and not `Int`, matching `BookmarkService.createBookmark`: Malli's `:int` admits a value
      * beyond 32-bit range, so narrowing here would either wrap -- silently addressing a DIFFERENT

@@ -74,16 +74,24 @@
  *  - **No `ResponseEntityExceptionHandler` base class.** In Spring 6/7 it emits RFC 9457
  *    `ProblemDetail` bodies under `application/problem+json` and pre-registers handlers for a long
  *    list of Spring exceptions -- a guaranteed parity failure on both body shape and media type.
- *  - **No `NoHandlerFoundException` / `HttpRequestMethodNotSupportedException` handler.**
- *    `metabase.bookmarks.BookmarksModule` owns unmatched-path and unmatched-method normalization.
- *    Recorded here so the two files cannot drift: the retained behaviour is NOT a 405 and NOT
- *    `Not found.`. An unmatched path or method under the prefix makes the namespace handler
- *    `(respond nil)`, which falls through to `not-found-handler`
- *    (`src/metabase/api_routes/routes.clj:146-152`) = `{:status 404, :body (deferred-tru "API
- *    endpoint does not exist.")}`; because that value is a RECORD it is `coll?`, so it is
- *    JSON-encoded -- the wire result is 404 with the JSON-QUOTED string
- *    `"API endpoint does not exist."` under `application/json; charset=utf-8`. Intercepting either
- *    exception here would replace that with a body the retained stack never produces.
+ *  - **No `NoHandlerFoundException` / `HttpRequestMethodNotSupportedException` handler.** Neither
+ *    exception can be raised, because an unmatched path or method never reaches the
+ *    `DispatcherServlet` at all: `metabase.bookmarks.BookmarksModule.handle` matches the request
+ *    against its four published operations first and **declines** anything else by returning no
+ *    response. The declined request then falls through the host's own routing to
+ *    `not-found-handler` (`src/metabase/api_routes/routes.clj:150-156`) =
+ *    `{:status 404, :body (deferred-tru "API endpoint does not exist.")}` (`:153`), which is
+ *    exactly what the retained namespace handler's `(respond nil)` falls through to. So the
+ *    retained answer is not merely imitated, it is *reused* -- including its localization, since
+ *    the host renders the `deferred-tru` value itself. That value is a `UserLocalizedString` record
+ *    (`src/metabase/util/i18n.clj:122`), and a record is `coll?`, so
+ *    `wrap-streamed-json-response` encodes it and sets the content type
+ *    (`src/metabase/server/middleware/json.clj:63-67`) while its registered encoder writes it as a
+ *    JSON string (`src/metabase/util/i18n.clj:132-139`): the wire result is 404 with the
+ *    JSON-QUOTED string `"API endpoint does not exist."` under
+ *    `application/json; charset=utf-8`. There is **no 405 anywhere**, and no `Not found.`. Handling
+ *    either exception here -- or in any other file -- would substitute a body the retained stack
+ *    never produces for one it produces itself.
  *  - **No `HandlerMethodValidationException` handler.** `web/BookmarkController` must validate its
  *    `{model}` and `{id}` path segments explicitly and throw [BookmarkRequestInvalidException] --
  *    see [BookmarkValidationErrors.invalidModelFailure] and
@@ -107,24 +115,70 @@
  *    synchronous throughout (AAP §0.2.4, §0.7.3): no executor, no `CompletableFuture`, no coroutine
  *    and no `suspend` function appears below.
  *
- * ## Known limitations, for `backend/bookmarks/PARITY.md`
+ * ## Accepted deviations, recorded in full in `backend/bookmarks/PARITY.md` section 10
  *
- *  1. **No localization.** The retained bodies pass through `tru` / `deferred-tru`; the constants
- *     here are plain English. That is accepted for this pilot because the parity gate runs under
- *     `-Duser.language=en -Duser.country=US` (the `:dev` alias, `deps.edn:302-315`), but a
- *     non-English locale would diverge on all four plain-text bodies.
- *  2. **Explicit `null` versus an absent key** in the `PUT /ordering` body. The retained schema
- *     distinguishes them (`value must be an integer greater than zero., received: nil` for an
- *     explicit null against `missing required key, received: nil` for an absent key); `@NotNull`
- *     cannot, so both are reported as the absent-key form. Owned by the DTO's constraint set.
- *  3. **`item_id: 1.5` is accepted**, because Jackson coerces it to `1` before validation runs,
- *     where the retained `[:int]` schema rejects it. Owned by the DTO's property type.
- *  4. **`type: 7` is reported as `received: "7"`**, because Jackson coerces the number to a string
- *     before validation sees it, where the retained schema reports `received: 7`.
- *  5. **A body Jackson cannot bind and cannot attribute a value to** -- `{"orderings":"nope"}`, an
- *     out-of-range `item_id` -- is reported as `received: nil`, because only
- *     `InvalidFormatException` carries the offending value and the request body has already been
- *     consumed by the time this advice runs. See [BookmarkValidationErrors.translate].
+ * Four. Each was measured on **both** sides -- the ported body by driving the case through the
+ * production dispatch route, the retained body by putting the same input through
+ * `metabase.api.macros/decode-and-validate-params` against the schemas
+ * `src/metabase/bookmarks/api.clj:14-23` and `:84-85` declare -- so every value quoted below is an
+ * observation rather than a reading of what either implementation ought to produce. PARITY.md
+ * section 10 carries the full side-by-side, including the nine cases the same measurement found
+ * identical. A fifth entry that appeared here previously is now **closed** and is listed at the end
+ * so it cannot be reintroduced as a limitation.
+ *
+ *  1. **No localization, on four strings.** The retained values pass through `tru` /
+ *     `deferred-tru`; the constants here are plain English, and the module cannot reach an i18n
+ *     operation -- its whole permitted surface is the eight allow-listed `metabase.compat` SPI
+ *     types, whose facade is frozen by AAP §0.9.1.1 and §0.9.2 at `currentUserId`, `checkRead`,
+ *     `checkWrite` and `checkAllowedContent`, and the bytecode seam gate refuses any other route
+ *     out. The four are [TARGET_NOT_FOUND_BODY] (retained `deferred-tru` at
+ *     `src/metabase/api/common.clj:264-265`), [PERMISSION_DENIED_BODY] (`tru` at
+ *     `src/metabase/api/common.clj:282-283`), the word *received* inside [BookmarkValidationErrors.RECEIVED_CLAUSE]
+ *     (`(i18n/tru "received")` at `src/metabase/util/malli.cljc:27`) and
+ *     [BookmarkValidationErrors.DESCRIBE_POSITIVE_INT] (`deferred-tru` at
+ *     `src/metabase/util/malli/schema.clj:140`). The gates cannot see it: both `deps.edn:318-319`
+ *     and `backend/gradle.properties:58` pin `-Duser.language=en -Duser.country=US`. Note what is
+ *     **not** on this list -- [BOOKMARK_ALREADY_EXISTS_BODY] is a bare string in the retained
+ *     source (`src/metabase/bookmarks/api.clj:57`), so plain English there is correct parity and
+ *     must not be "fixed"; and the Malli humanizer and describer texts
+ *     ([BookmarkValidationErrors.MESSAGE_MISSING_REQUIRED_KEY],
+ *     [BookmarkValidationErrors.MESSAGE_INVALID_TYPE], [BookmarkValidationErrors.MESSAGE_MODELS_ENUM]
+ *     and the `errors` describe strings) come from Malli itself, which Metabase does not translate.
+ *  2. **Explicit `null` is reported as an absent key** in the `PUT /ordering` body. Observed for
+ *     `{"orderings":[{"type":"card","item_id":null}]}`, a `specific-errors` value of
+ *     `{"orderings":[{"item_id":["missing required key, received: nil"]}]}` where the retained
+ *     implementation answers `value must be an integer greater than zero., received: nil`.
+ *     `@NotNull` cannot make the distinction, because a Kotlin non-null constructor parameter is
+ *     absent and null alike by the time validation runs. The same collapse was measured at the two
+ *     other levels, each against a different retained message: an explicit null `type` earns the
+ *     enum message with `received: nil`, and `{"orderings":null}` earns `invalid type, received:
+ *     nil`. The corresponding *absent*-key inputs are byte-identical on both sides. Owned by the
+ *     DTOs' constraint sets, which are not this file's.
+ *  3. **`type: 7` is reported as `received: "7"`.** Observed:
+ *     `should be either "card", "dashboard", "collection", "document" or "exploration", received:
+ *     "7"`. Jackson coerces the number to a string before validation sees it, where the retained
+ *     schema reports `received: 7` unquoted. `true` behaves the same way, arriving as `"true"`.
+ *  4. **A value Jackson cannot attribute is reported as `received: nil`,** where the retained
+ *     implementation prints the value it holds. Observed for `{"orderings":"nope"}` ->
+ *     `invalid type, received: nil` against a retained `invalid type, received: "nope"`, and for
+ *     an out-of-range `item_id` -> `value must be an integer greater than zero., received: nil`
+ *     against a retained `received: 99999999999999999999N` -- the retained value parses to a Clojure
+ *     `BigInt`, which satisfies `int?`, and is printed with `pr-str`'s `N` suffix. Only
+ *     `InvalidFormatException` carries the offending value, and the request body has already been
+ *     consumed by the time this advice runs. See [BookmarkValidationErrors.translate]. A body that
+ *     is not parseable JSON is **not** in this row: `wrap-json-body` parses before dispatch and
+ *     answers a `JsonParseException` itself (`src/metabase/server/middleware/json.clj:101-112`), so
+ *     no such request reaches this advice on either implementation.
+ *
+ * **Closed, not a limitation.** `item_id: 1.5` is now *rejected* rather than truncated to `1`:
+ * `config/JacksonConfig.kt` disables `ACCEPT_FLOAT_AS_INT`, and both implementations answer 400 with
+ * the `specific-errors` value
+ * `{"orderings":[{"item_id":["value must be an integer greater than zero., received: 1.5"]}]}`
+ * and write no row. Two neighbouring cases were measured
+ * at the same time and are *not* deviations either: `item_id: "12"` is coerced and accepted, which
+ * matches the retained `string-transformer` (`src/metabase/api/macros.clj:305-307`), and an unknown
+ * extra key in an ordering element is ignored, which matches the retained
+ * `strip-extra-keys-transformer` (`src/metabase/api/macros.clj:319`).
  *
  * No user-specified rules were provided for this project: `review_rules` reports exactly that, and
  * AAP §0.8 and §0.11.2 record it independently. No rule governs this file and none is invented here.

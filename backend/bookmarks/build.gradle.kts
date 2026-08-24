@@ -23,7 +23,7 @@
  *
  *  What the ROOT build (`backend/build.gradle.kts`) owns, and this file
  *  therefore does not restate: `group`, the content-derived `version`
- *  (`0.0.0-<git-describe>-<sha256-12>`, which `deps.edn` names literally),
+ *  (`0.0.0-<sha256-12>`, which `deps.edn` names literally),
  *  `jvmToolchain(25)`, the Kotlin `strictly("2.3.20")` constraints that beat
  *  Spring Boot 4.1.0's managed Kotlin 2.3.21, Detekt, the `Test` conventions
  *  (`useJUnitPlatform()`, `failOnNoDiscoveredTests`, the `-Dmb.db.type` /

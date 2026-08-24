@@ -26,8 +26,10 @@
 package metabase.bookmarks.db
 
 import org.jetbrains.exposed.v1.core.Column
+import org.jetbrains.exposed.v1.core.ExpressionWithColumnType
 import org.jetbrains.exposed.v1.core.Table
 import java.time.Instant
+import java.time.OffsetDateTime
 
 /*
  * =====================================================================================
@@ -257,6 +259,41 @@ public sealed class BookmarkTable(
      * second.
      */
     public val createdAt: Column<Instant> = bookmarkCreatedAt()
+
+    /**
+     * The same physical [createdAt] column, read with the offset the driver reported.
+     *
+     * ## Why two readings of one column
+     *
+     * The two readers of `created_at` need different things from it, and neither need is negotiable.
+     *
+     * The list query projects it only so that `ORDER BY … created_at DESC`
+     * (`src/metabase/bookmarks/models/bookmark.clj:172-177`) has a column to sort on, and the engine
+     * does the sorting; the value itself is dropped before the response, because
+     * `normalize-bookmark-result` keeps only the keys of the closed `BookmarkResult` map
+     * (`src/metabase/bookmarks/models/bookmark.clj:31-44`, `:68-70`). A canonical instant is exactly
+     * right there, and [createdAt] is that.
+     *
+     * The create endpoint returns the raw inserted row (`src/metabase/bookmarks/api.clj:58`), whose
+     * `created_at` the retained JSON encoder renders from the driver's own `java.time` value
+     * (`src/metabase/server/middleware/json.clj:26`). On H2 that value carries the offset in force
+     * when the column's `LOCALTIMESTAMP` default fired, and the retained response renders that
+     * offset verbatim — so an instant, which has no offset, cannot reproduce it. This expression is
+     * the mapping that can.
+     *
+     * ## Not a second column
+     *
+     * This is an expression over [createdAt], not a second registered column: two columns of the
+     * same name on one `Table` would both appear in `selectAll()` and in every generated `INSERT`.
+     * It renders exactly what [createdAt] renders, so it is the same column to the engine.
+     *
+     * Because Exposed compares expressions by their rendered SQL, this expression and [createdAt]
+     * are indistinguishable as result-row keys — a select list must contain one or the other, never
+     * both. `BookmarkRepository.create` projects this one explicitly for that reason; see
+     * [metabase.bookmarks.db.BookmarkCreatedAtWithOffset].
+     */
+    public val createdAtWithOffset: ExpressionWithColumnType<OffsetDateTime> =
+        createdAt.preservingDriverOffset()
 }
 
 /**
@@ -623,16 +660,39 @@ public object CollectionProjection : Table("collection") {
 
     /**
      * Collection name, mapped **nullable** — the one place in this file where the three engines
-     * genuinely disagree about nullability rather than about a type name.
+     * genuinely disagree about nullability rather than about a type name, and therefore the one
+     * place where this projection differs from its two younger siblings on purpose.
      *
-     * PostgreSQL declares `name text NOT NULL`
-     * (`resources/migrations/initialization/metabase_postgres.sql:151`) and H2 declares
-     * `"NAME" CHARACTER LARGE OBJECT ... NOT NULL` (`metabase_h2.sql:309`), but MySQL declares
-     * `` `name` longtext `` with no `NOT NULL` at all (`metabase_mysql.sql:101`). A mirror has to
-     * be readable against every engine it mirrors, and the widest of the three declarations is the
-     * only one that is: mapping it non-nullable would raise on a MySQL row that PostgreSQL could
-     * never have produced. The nullable mapping costs nothing on the other two, where the schema
-     * guarantees a value.
+     * All three declarations, because the reconciliation is only checkable if all three are named:
+     *
+     *  - PostgreSQL: `name text NOT NULL`
+     *    (`resources/migrations/initialization/metabase_postgres.sql:151`).
+     *  - H2: `"NAME" CHARACTER LARGE OBJECT ... NOT NULL`
+     *    (`resources/migrations/initialization/metabase_h2.sql:309`).
+     *  - MySQL / MariaDB: `` `name` longtext COLLATE utf8mb4_unicode_ci `` — **no `NOT NULL`**
+     *    (`resources/migrations/initialization/metabase_mysql.sql:101`).
+     *
+     * A mirror has to be readable against every engine it mirrors, and the widest of the three
+     * declarations is the only mapping that is: non-nullable would raise on a MySQL row that
+     * PostgreSQL could never have produced, turning a legitimate read into a deserialization
+     * failure on one engine of the three the test matrix runs. The nullable mapping costs nothing
+     * on the other two, where the schema guarantees a value, and nothing on the wire either — this
+     * column is not projected by the POST read-back, and on the list path the retained
+     * normalization drops the collection-owned fields for any row that is not itself a collection
+     * bookmark (`src/metabase/bookmarks/models/bookmark.clj:50-62`), so a `null` reaches the
+     * response only where the retained implementation would have carried one too.
+     *
+     * **Why the two siblings are non-nullable and this is not an inconsistency.**
+     * [DocumentProjection.name] and [ExplorationProjection.name] are `Column<String>`, and that is
+     * correct for them for a reason that does not apply here: both tables were created by
+     * Liquibase rather than by the three hand-maintained initialization scripts, so a single
+     * `nullable: false` in one changeset governs every engine at once —
+     * `resources/migrations/057_update_migrations.yaml:145-150` for `document.name` and
+     * `resources/migrations/064/20260428_explorations.yaml:21-26` for `exploration.name`. There is
+     * no engine on which either can be null, so nothing is widened. `collection` predates that
+     * mechanism, its three scripts diverged, and the divergence is what this mapping records. Read
+     * as a triple — nullable here, non-nullable there — the three mappings are consistent with
+     * each other precisely because each is the widest declaration of its own table.
      */
     public val name: Column<String?> = text("name", eagerLoading = true).nullable()
 

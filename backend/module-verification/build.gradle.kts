@@ -22,14 +22,23 @@
  * not a convenience. Every other file in the pilot can be judged on what it does; this one is judged
  * on what it EXCLUDES. The exclusions below are enforced by an executable gate
  * (`verifyTestRuntimeClasspath`) wired into both `check` and `test`, because a green run over a
- * permissive classpath is worse than a red one: it retires three AAP §0.10 gates -- SQL semantic
- * identity (§0.7.1), packaging completeness (§0.4.4) and cross-endpoint parity (§0.9.1.2) --
- * without measuring any of them.
+ * permissive classpath is worse than a red one: it retires four AAP §0.10 gates -- SQL semantic
+ * identity (§0.7.1), packaging completeness (§0.4.4), cross-endpoint parity (§0.9.1.2) and the
+ * differential full-response comparison (§0.10.2) -- without measuring any of them.
  *
- * The three test classes this module hosts (package `metabase.verification`, AAP §0.5.1):
- *   - BookmarkCrossEndpointTest   the 3 API assertions that drive another module's endpoint
+ * The four test classes this module hosts (package `metabase.verification`):
+ *   - BookmarkCrossEndpointTest   the 3 API assertions that drive another module's endpoint (§0.5.1)
  *   - BookmarksUnionQueryTest     the golden-dataset SQL comparison of AAP §0.7.1, on all 3 engines
  *   - ModulePackagingTest         keyed discovery + child-loader isolation over shaded provider jars
+ *   - BookmarkDifferentialResponseTest  the differential full-response harness of AAP §0.10.2
+ *
+ * The fourth is a path AAP §0.5.1 does not enumerate -- §0.10.2 and §0.10.3 mandate the harness and
+ * name no file for it -- and it is hosted HERE for the same reason as the other three: it runs the
+ * retained Clojure implementation and the SHADED module artifact side by side in one JVM, which is
+ * only possible on a classpath that carries the retained-Clojure tree AND the shaded jar AND NOT the
+ * bookmarks main output. A copy of it under `:bookmarks:test` would compile against the module's own
+ * classes and resolve Spring from Gradle's parent-loaded configurations, so it would compare the
+ * retained implementation against something the pilot does not ship.
  *
  * STANDARDS THIS FILE IS HELD TO
  * ----------------------------------------------------------------------------------------------
@@ -965,7 +974,7 @@ tasks.named<Test>("test") {
 
 // ==================================================================================================
 // 10. The harness contract this module ENABLES. Nothing here is work for this file -- it is recorded
-//     so the authors of the three test classes are not misled, since every fact below was verified
+//     so the authors of the four test classes are not misled, since every fact below was verified
 //     against the repository and two of them contradict the obvious guess.
 //
 //     FIXTURE INITIALIZATION (AAP §0.9.1.2: tests initialize "through the same entry point the

@@ -71,9 +71,15 @@ runs:
     # creates for the licence report. It must also follow "Prepare JDK" above, because
     # backend/gradle.properties sets org.gradle.java.installations.auto-download=false
     # and Gradle will therefore use that JDK rather than fetching one of its own.
-    # Publishing is idempotent: the version is a hash of the backend/ sources, so a
-    # re-publish over a warm ~/.m2 -- or the second publish bin/build.sh performs in
-    # the same job -- rewrites identical artifacts. The committed wrapper is used, so
+    # No arguments are passed, and none are needed: the publication version is a
+    # SHA-256 over the *contents* of the backend/ sources alone (0.0.0-<sha256-12>, with
+    # no tag, branch or property component), so a bare `publishToMavenLocal` publishes
+    # exactly the coordinate deps.edn names -- on a shallow CI checkout as on a full
+    # local clone. Publishing is therefore idempotent as well: a re-publish over a warm
+    # ~/.m2 -- or the second publish bin/build.sh performs in the same job -- rewrites
+    # identical artifacts. That the committed coordinate matches what this step
+    # publishes is itself gated, by the "Verify the deps.edn backend coordinate is not
+    # stale" step in .github/workflows/backend.yml. The committed wrapper is used, so
     # no Gradle installation is needed; `--no-daemon` matches bin/build.sh, since a
     # CI runner is single-use and a lingering daemon only reserves heap that the
     # Clojure test JVMs want. Keep this to `publishToMavenLocal`: `check` and the

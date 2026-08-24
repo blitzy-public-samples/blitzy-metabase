@@ -87,9 +87,11 @@ package metabase.compat
 
 import clojure.lang.AFn
 import clojure.lang.IFn
+import clojure.lang.IPersistentMap
 import clojure.lang.Keyword
 import clojure.lang.PersistentHashSet
 import clojure.lang.RT
+import clojure.lang.Var
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
@@ -105,12 +107,17 @@ import java.lang.reflect.Modifier
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.sql.Connection
+import java.sql.DriverManager
+import java.sql.SQLException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -167,7 +174,7 @@ class RingEntryPointTest {
         override val routePrefix: String get() = BOOKMARK_PREFIX
         override val operations: List<String> get() = BOOKMARK_OPERATIONS
         override fun init(host: HostServices) = noteInit(javaClass, host)
-        override fun handle(request: HostRequest): HostResponse = noteHandle(javaClass, request)
+        override fun handle(request: HostRequest): HostResponse? = noteHandle(javaClass, request)
         override fun openApiSpec(prefix: String): Map<String, Any?> = noteOpenApiSpec(javaClass, prefix)
     }
 
@@ -187,7 +194,7 @@ class RingEntryPointTest {
         override val routePrefix: String get() = BOOKMARK_PREFIX
         override val operations: List<String> get() = BOOKMARK_OPERATIONS
         override fun init(host: HostServices) = noteInit(javaClass, host)
-        override fun handle(request: HostRequest): HostResponse = noteHandle(javaClass, request)
+        override fun handle(request: HostRequest): HostResponse? = noteHandle(javaClass, request)
         override fun openApiSpec(prefix: String): Map<String, Any?> = noteOpenApiSpec(javaClass, prefix)
     }
 
@@ -207,7 +214,7 @@ class RingEntryPointTest {
         override val routePrefix: String get() = SECOND_PREFIX
         override val operations: List<String> get() = SECOND_OPERATIONS
         override fun init(host: HostServices) = noteInit(javaClass, host)
-        override fun handle(request: HostRequest): HostResponse = noteHandle(javaClass, request)
+        override fun handle(request: HostRequest): HostResponse? = noteHandle(javaClass, request)
         override fun openApiSpec(prefix: String): Map<String, Any?> = noteOpenApiSpec(javaClass, prefix)
     }
 
@@ -228,7 +235,7 @@ class RingEntryPointTest {
         override val routePrefix: String get() = BOOKMARK_MANIFEST_KEY
         override val operations: List<String> get() = BOOKMARK_OPERATIONS
         override fun init(host: HostServices) = noteInit(javaClass, host)
-        override fun handle(request: HostRequest): HostResponse = noteHandle(javaClass, request)
+        override fun handle(request: HostRequest): HostResponse? = noteHandle(javaClass, request)
         override fun openApiSpec(prefix: String): Map<String, Any?> = noteOpenApiSpec(javaClass, prefix)
     }
 
@@ -840,6 +847,63 @@ class RingEntryPointTest {
     }
 
     @Test
+    @DisplayName("Conversion: the body the host's JSON middleware actually installs -- decoded Clojure data")
+    fun anAlreadyDecodedBodyIsReEncodedForTheModule() {
+        // THE PRODUCTION SHAPE, and the one the InputStream cases above never exercise.
+        // `#'mw.json/wrap-json-body` sits above the route map (src/metabase/server/handler.clj:90)
+        // and REPLACES :body with `(json/decode+kw rdr)` on a JSON request
+        // (src/metabase/server/middleware/json.clj:93-103), so a mounted handler is never handed a
+        // stream for `PUT /api/bookmark/ordering`: it is handed a PersistentArrayMap with keyword
+        // keys, and the stream is gone. The value is built here with the host's OWN decoder rather
+        // than assembled by hand, so what crosses the seam is what the middleware produces.
+        val decoded = ClojureRuntime.fn(JSON_NS, JSON_DECODE_KW).invoke(ORDERING_REQUEST_BODY)
+        assertTrue(
+            decoded is IPersistentMap,
+            "The host's decoder must produce a Clojure map for this body; it produced " +
+                "${decoded?.javaClass?.name ?: "nil"}, and the rest of this test would not be testing the " +
+                "production shape"
+        )
+
+        installModuleArtifact(BookmarkModuleProvider::class.java)
+        val recorder = recorderFor(BookmarkModuleProvider::class.java)
+
+        val outcome = dispatch(
+            mountedBehindTheRouteMap(),
+            ringRequest(
+                method = "put",
+                pathBelowApi = "$BOOKMARK_PREFIX/ordering",
+                extras = mapOf(
+                    RING_HEADERS to clojureHeaders(mapOf(CONTENT_TYPE_HEADER to JSON_CONTENT_TYPE)),
+                    RING_BODY to decoded,
+                )
+            )
+        )
+
+        outcome.assertRespondedOnce()
+        val received = assertNotNull(recorder.lastRequest, "The module was never called")
+        // The round trip is the contract: whatever text the encoder chose, decoding it must give the
+        // value the middleware handed in. Asserted through the host's decoder for the same reason the
+        // input was built with it -- the module parses these bytes with its own mapper, so the only
+        // thing that matters is that they carry the same data.
+        assertEquals(
+            decoded,
+            ClojureRuntime.fn(JSON_NS, JSON_DECODE_KW).invoke(received.body),
+            "The module received \"${received.body}\", which does not decode back to the body the host's " +
+                "middleware installed. A Ring :body that has already been decoded must be re-encoded at the " +
+                "seam, not rejected: rejecting it reaches `raise` and answers 500 where the retained " +
+                "implementation answers 204."
+        )
+        // And for this input the text is exact: the source JSON has canonical spacing, both maps are
+        // small enough to be array maps, and `encode` writes a keyword key as its name -- so the
+        // round trip is byte-identical rather than merely equivalent.
+        assertEquals(
+            ORDERING_REQUEST_BODY,
+            received.body,
+            "The re-encoded entity must be the same JSON text for a body that decoded from canonical JSON"
+        )
+    }
+
+    @Test
     @DisplayName("Conversion: a response becomes a Ring :status/:headers/:body map, and the module owns all three")
     fun aResponseBecomesARingMap() {
         installModuleArtifact(BookmarkModuleProvider::class.java)
@@ -1067,36 +1131,40 @@ class RingEntryPointTest {
 
     /**
      * The granularity cases: a request that matches no published operation is handed to the module
-     * untouched, so the module answers as the retained implementation does.
+     * untouched, and a module that DECLINES it is answered with `(respond nil)` -- no status is
+     * synthesized anywhere in the port.
      *
-     * These two are the only tests that can catch a guard applied per PREFIX rather than per
-     * OPERATION, which is why both are here and why each carries a narrowly-scoped token -- with an
+     * Two properties are under test at once, and both are needed here.
+     *
+     * *The guard's granularity.* These are the only tests that can catch a guard applied per PREFIX
+     * rather than per OPERATION, which is why each request carries a narrowly-scoped token: with an
      * unrestricted one, a prefix-wide guard would pass them through and look correct.
+     *
+     * *The fall-through.* The retained router answers an unmatched path or method with
+     * `(respond nil)` (`src/metabase/api/macros.clj:767-775`), which `compojure.core/routes`
+     * (`src/metabase/api/util/handlers.clj:65-71`) carries to the next handler and finally to the
+     * host's own terminal 404 (`src/metabase/api_routes/routes.clj:150-153`). So the correct answer
+     * from this layer is a `respond` of `nil`, exactly once -- not a 404 built in Kotlin, and not a
+     * 405, which the retained stack produces nowhere. Driving it through
+     * [mountedBehindTheRouteMap] means the assertion is made on what the host's own dispatcher
+     * received.
+     *
+     * `HEAD`, `OPTIONS` and `TRACE` are included as their own cases rather than folded into "an
+     * unsupported method", because a web framework left to answer them volunteers behaviour of its
+     * own -- and `TRACE` in particular echoes the request headers, which here would include the
+     * host's session cookie. They must reach the module and be declined like any other miss.
      */
     @TestFactory
-    @DisplayName("Scope: an unmatched path or method is passed through, so the module answers as it does today")
+    @DisplayName("Scope: an unmatched request is passed through, and a declining module is answered respond(nil)")
     fun anUnmatchedRequestIsPassedThroughToTheModule(): List<DynamicNode> =
-        listOf(
-            UnmatchedCase(
-                description = "an unknown path under the prefix answers the module's 404, not a 403",
-                method = "get",
-                pathBelowApi = "$BOOKMARK_PREFIX/unknown/deep/path",
-                expectedRelativePath = "/unknown/deep/path",
-                moduleStatus = 404
-            ),
-            UnmatchedCase(
-                description = "an unsupported method on a known path answers the module's 405, not a 403",
-                method = "patch",
-                pathBelowApi = "$BOOKMARK_PREFIX/ordering",
-                expectedRelativePath = RELATIVE_ORDERING,
-                moduleStatus = 405
-            ),
-        ).map { case ->
+        unmatchedFallThroughCases.map { case ->
             DynamicTest.dynamicTest(case.description) {
                 recorders.clear()
                 installModuleArtifact(BookmarkModuleProvider::class.java)
                 val recorder = recorderFor(BookmarkModuleProvider::class.java)
-                recorder.response = HostResponse(case.moduleStatus, emptyMap(), null)
+                // The module declines: this is what the real module does for anything outside its
+                // published operations, and what this layer must translate into `(respond nil)`.
+                recorder.response = null
 
                 val outcome = dispatch(
                     mountedBehindTheRouteMap(),
@@ -1107,7 +1175,6 @@ class RingEntryPointTest {
                     )
                 )
 
-                outcome.assertRespondedOnce()
                 assertEquals(
                     1,
                     recorder.handles.get(),
@@ -1117,14 +1184,146 @@ class RingEntryPointTest {
                         "into a 403 for exactly the callers the control constrains."
                 )
                 assertEquals(
-                    case.moduleStatus.toLong(),
-                    outcome.status(),
-                    "The answer must be the module's own, not the scope control's"
-                )
-                assertEquals(
                     case.expectedRelativePath,
                     assertNotNull(recorder.lastRequest, "The module was never called").pathInfo,
                     "The unmatched request must reach the module with its path unchanged"
+                )
+                assertNull(
+                    outcome.assertRespondedOnce(),
+                    "A declining module must reach the host as respond(nil): a status invented here would " +
+                        "skip every handler the retained chain still has to offer -- `dev.api.routes` and the " +
+                        "terminal 404 of src/metabase/api_routes/routes.clj:150-153 -- and would hardcode a " +
+                        "body the host localizes."
+                )
+                assertEquals(
+                    RESPOND_RETURN,
+                    outcome.returnedValue(),
+                    "The continuation's return value must still be propagated on the fall-through path; " +
+                        "Metabase's test client reads it AS the response (test/metabase/test/http_client.clj:407)"
+                )
+            }
+        }
+
+    /**
+     * The seven requests that match no published operation, as data.
+     *
+     * Held apart from [anUnmatchedRequestIsPassedThroughToTheModule] so the factory body is the
+     * assertion and this is the case list: the two change for different reasons, and a reader
+     * checking coverage reads only this.
+     */
+    private val unmatchedFallThroughCases: List<UnmatchedCase> =
+        listOf(
+            UnmatchedCase(
+                description = "an unknown path under the prefix falls through, rather than being refused for scope",
+                method = "get",
+                pathBelowApi = "$BOOKMARK_PREFIX/unknown/deep/path",
+                expectedRelativePath = "/unknown/deep/path"
+            ),
+            UnmatchedCase(
+                description = "an unsupported method on a known path falls through, and is never a 405",
+                method = "patch",
+                pathBelowApi = "$BOOKMARK_PREFIX/ordering",
+                expectedRelativePath = RELATIVE_ORDERING
+            ),
+            UnmatchedCase(
+                description = "HEAD on the list endpoint falls through: GET does not serve HEAD",
+                method = "head",
+                pathBelowApi = BOOKMARK_PREFIX,
+                expectedRelativePath = RELATIVE_ROOT
+            ),
+            UnmatchedCase(
+                description = "OPTIONS on the list endpoint falls through, and advertises nothing",
+                method = "options",
+                pathBelowApi = BOOKMARK_PREFIX,
+                expectedRelativePath = RELATIVE_ROOT
+            ),
+            UnmatchedCase(
+                description = "TRACE falls through, so no request echo can carry a session header back",
+                method = "trace",
+                pathBelowApi = BOOKMARK_PREFIX,
+                expectedRelativePath = RELATIVE_ROOT
+            ),
+            UnmatchedCase(
+                description = "a literal is not a prefix test: PUT /orderingX falls through",
+                method = "put",
+                pathBelowApi = "$BOOKMARK_PREFIX/orderingX",
+                expectedRelativePath = "/orderingX"
+            ),
+            UnmatchedCase(
+                description = "a trailing slash is an extra segment: PUT /ordering/ falls through",
+                method = "put",
+                pathBelowApi = "$BOOKMARK_PREFIX$RELATIVE_ORDERING/",
+                expectedRelativePath = "$RELATIVE_ORDERING/"
+            ),
+            // The two parameter rows. Shape alone matches `POST /{model}/{id}`, so a guard that read
+            // the published `{name:pattern}` segments as bare names would scope-check these and
+            // answer 403 -- where the retained router, whose route carries the same regexes, matches
+            // nothing and lets the host answer 404. That was PARITY.md 10.9 and these are its
+            // regression cases.
+            UnmatchedCase(
+                description = "a {model} outside the enum falls through: POST /bogus/1 is not scope-refused",
+                method = "post",
+                pathBelowApi = "$BOOKMARK_PREFIX$RELATIVE_UNKNOWN_MODEL_ITEM",
+                expectedRelativePath = RELATIVE_UNKNOWN_MODEL_ITEM
+            ),
+            UnmatchedCase(
+                description = "an {id} the regex refuses falls through: DELETE /card/0 is not scope-refused",
+                method = "delete",
+                pathBelowApi = "$BOOKMARK_PREFIX$RELATIVE_ZERO_ID_ITEM",
+                expectedRelativePath = RELATIVE_ZERO_ID_ITEM
+            ),
+        )
+
+    /**
+     * A PATTERN-CONSTRAINED operation still carries the scope check when its parameters are
+     * satisfied -- the other half of the pass-through cases above.
+     *
+     * Both halves are needed and neither implies the other. Narrowing the guard until nothing
+     * matched would pass every pass-through case and lose the control entirely; leaving it wide
+     * would pass this one and refuse requests the retained router never routed. So this asserts the
+     * refusal on `/card/42`, which both parameter patterns admit, on each of the two methods that
+     * publish them.
+     *
+     * The module must not be reached: `ensure-scopes-checked` answers `respond` itself
+     * (`src/metabase/api/macros/scope.clj:79-82`), and a scoped token that reaches `handle` has
+     * reached the endpoint.
+     */
+    @TestFactory
+    @DisplayName("Scope: a pattern-constrained operation whose parameters match IS refused for a narrow token")
+    fun aMatchedItemOperationWithANarrowTokenIsRefused(): List<DynamicNode> =
+        listOf("post", "delete").map { method ->
+            DynamicTest.dynamicTest("${method.uppercase()} $RELATIVE_CARD_ITEM is scope-refused") {
+                recorders.clear()
+                installModuleArtifact(BookmarkModuleProvider::class.java)
+                val recorder = recorderFor(BookmarkModuleProvider::class.java)
+
+                val outcome = dispatch(
+                    mountedBehindTheRouteMap(),
+                    ringRequest(
+                        method,
+                        "$BOOKMARK_PREFIX$RELATIVE_CARD_ITEM",
+                        mapOf(RING_TOKEN_SCOPES to clojureSet(NARROW_SCOPE))
+                    )
+                )
+
+                val response = outcome.assertRespondedOnce()
+                assertEquals(
+                    403L,
+                    outcome.status(),
+                    "A narrowly-scoped token on ${method.uppercase()} $RELATIVE_CARD_ITEM must be refused: both " +
+                        "published parameter patterns admit it, so it is a matched operation and the retained " +
+                        "endpoint would have been scope-checked."
+                )
+                assertEquals(
+                    SCOPE_NOT_PERMITTED_ERROR,
+                    RT.get(assertNotNull(ringValue(response, "body"), "The refusal carried no body"), keyword("error")),
+                    "The refusal must be `ensure-scopes-checked`'s own, not a permission 403 or this test's idea " +
+                        "of one (src/metabase/api/macros/scope.clj:79-82)."
+                )
+                assertEquals(
+                    0,
+                    recorder.handles.get(),
+                    "The module was called for a request the scope control refused."
                 )
             }
         }
@@ -1142,8 +1341,8 @@ class RingEntryPointTest {
             operations.any { operation -> operation.matches(method, path) }
 
         assertTrue(matches("GET", RELATIVE_ROOT), "GET / is the list endpoint and must match")
-        assertTrue(matches("POST", RELATIVE_CARD_ITEM), "POST /{model}/{id} must match a two-segment path")
-        assertTrue(matches("DELETE", RELATIVE_CARD_ITEM), "DELETE /{model}/{id} must match a two-segment path")
+        assertTrue(matches("POST", RELATIVE_CARD_ITEM), "POST $ITEM_PATH must match a two-segment path")
+        assertTrue(matches("DELETE", RELATIVE_CARD_ITEM), "DELETE $ITEM_PATH must match a two-segment path")
         assertTrue(matches("PUT", RELATIVE_ORDERING), "PUT /ordering must match")
 
         assertTrue(!matches("PATCH", RELATIVE_ORDERING), "PATCH is not a published method for /ordering")
@@ -1151,6 +1350,116 @@ class RingEntryPointTest {
         assertTrue(!matches("PUT", "/orderingX"), "Matching is segment-wise, not by prefix")
         assertTrue(!matches("PUT", "$RELATIVE_ORDERING/"), "A trailing slash did not match the retained routes either")
         assertTrue(!matches("POST", "//42"), "A placeholder must not match an empty segment")
+    }
+
+    /**
+     * The parameter patterns of a published operation, asserted segment by segment.
+     *
+     * Every row is a path the retained route regex either admits or refuses, so the pair of
+     * expectations below IS the retained contract rather than a restatement of this file's grammar:
+     * `Models` becomes `card|dashboard|collection|document|exploration` and `ms/PositiveInt`
+     * contributes `[1-9]\d*` (`src/metabase/api/macros.clj:179-205`,
+     * `src/metabase/api/common/internal.clj:34-64`, `src/metabase/util/malli/schema.clj:138-146`).
+     *
+     * The percent-encoded row is the one that would pass if the pattern were applied to a decoded
+     * segment: Clout matches BEFORE `decode-route-params` runs (`src/metabase/api/macros.clj:742`),
+     * so `%31` is tested as three characters and refused rather than read as `1`.
+     */
+    @TestFactory
+    @DisplayName("Scope: a published pattern constrains its whole segment, case-exactly, on the raw path")
+    fun aPublishedPatternConstrainsItsSegment(): List<DynamicNode> {
+        val operations = BOOKMARK_OPERATIONS.map { specification -> ScopeGuard.Operation.parse(specification) }
+
+        fun matches(method: String, path: String): Boolean =
+            operations.any { operation -> operation.matches(method, path) }
+
+        return listOf(
+            Triple("every target kind is admitted", "/dashboard/1", true),
+            Triple("a multi-digit id is admitted", "/exploration/2147483648", true),
+            Triple("a model outside the enum is refused", RELATIVE_UNKNOWN_MODEL_ITEM, false),
+            Triple("a model that merely starts with one is refused", "/cardboard/1", false),
+            Triple("an upper-case model is refused: no pattern folds case", "/CARD/1", false),
+            Triple("a zero id is refused", RELATIVE_ZERO_ID_ITEM, false),
+            Triple("a negative id is refused", "/card/-1", false),
+            Triple("a leading-zero id is refused", "/card/007", false),
+            Triple("a non-numeric id is refused", "/card/abc", false),
+            Triple("a percent-encoded id is refused: the raw segment is what is matched", "/card/%31", false),
+        ).map { (description, path, expected) ->
+            DynamicTest.dynamicTest("POST $path -- $description") {
+                assertEquals(
+                    expected,
+                    matches("POST", path),
+                    "POST $path must ${if (expected) "match" else "NOT match"} $ITEM_PATH: the retained route " +
+                        "carries the same two regexes, and a guard that disagreed would either refuse a request " +
+                        "for scope that the router declines (PARITY.md 10.9) or lose the check on one it routes."
+                )
+            }
+        }
+    }
+
+    /**
+     * Every way a published operation string can be malformed, each rejected with its own reason.
+     *
+     * Rejection has to be loud, because the alternative is silent: an entry that cannot be parsed
+     * would either take an endpoint out of service (the module owning nothing at that path) or leave
+     * it unguarded (the guard matching nothing there), and neither reports itself. The reason
+     * fragment is asserted as well as the throw, so a single catch-all message could not satisfy all
+     * of these -- the author of a typo has to be told which typo it was.
+     *
+     * The last four rows are the extended grammar's own failure modes, added with it.
+     */
+    @TestFactory
+    @DisplayName("Scope: a malformed operation specification is rejected, naming the string and the reason")
+    fun aMalformedOperationSpecificationIsRejected(): List<DynamicNode> =
+        listOf(
+            "" to "expected \"<METHOD> <relative-path>\"",
+            "GET" to "expected \"<METHOD> <relative-path>\"",
+            "G3T /" to "is not an HTTP method",
+            "GET card/1" to "must begin with '/'",
+            "GET /card//1" to "has an empty segment",
+            "GET /ordering/" to "has an empty segment",
+            "GET /mo{del}" to "carries a brace",
+            "GET /{model" to "is not closed with '}'",
+            "GET /{}" to "names no parameter",
+            "GET /{id:}" to "declares an empty pattern",
+            "GET /{id:[}" to "is not a regular expression",
+            "GET /{id:[0-9]{1,2}}" to "contains a nested brace",
+        ).map { (specification, expectedReason) ->
+            DynamicTest.dynamicTest("\"$specification\" is rejected: $expectedReason") {
+                val failure = assertFailsWith<IllegalArgumentException> {
+                    ScopeGuard.Operation.parse(specification)
+                }
+                val message = assertNotNull(failure.message, "The rejection of \"$specification\" carried no message")
+                assertTrue(
+                    message.contains(expectedReason),
+                    "The rejection of \"$specification\" must say why -- expected it to mention " +
+                        "\"$expectedReason\", got: $message"
+                )
+                assertTrue(
+                    message.contains(specification) || specification.isEmpty(),
+                    "The rejection must quote the offending specification, so a stack trace names the typo. " +
+                        "Got: $message"
+                )
+            }
+        }
+
+    /**
+     * A well-formed operation round-trips to what was published, patterns and all.
+     *
+     * `toString` is what a diagnostic prints -- `GuardedHandler.toString` is the list of these -- so
+     * an operation that rendered its parsed form rather than its published form would make a mount
+     * failure or a log line unmatchable against the module's own source.
+     */
+    @Test
+    @DisplayName("Scope: a parsed operation renders back to the string that was published")
+    fun aParsedOperationRoundTripsToItsPublishedForm() {
+        BOOKMARK_OPERATIONS.forEach { specification ->
+            assertEquals(
+                specification,
+                ScopeGuard.Operation.parse(specification).toString(),
+                "A parsed operation must render as the string that was published"
+            )
+        }
     }
 
     // =============================================================================================
@@ -1450,6 +1759,156 @@ class RingEntryPointTest {
     }
 
     // =============================================================================================
+    // The other half of the request seam: the connection a module's statements run on
+    //
+    // `AppDbDataSource` is the second thing `RingEntryPoint` hands a module at mount time
+    // (`RingEntryPoint.kt`, where `HostServices(BoundaryFacadeImpl(), AppDbDataSource())` is built), so
+    // its acquisition contract belongs to the same seam these tests cover. The two assertions below are
+    // the ones that need only Clojure and a JDBC driver; the late-resolution and application-database
+    // read-lock behaviour, which needs a real Metabase application database, is asserted against one in
+    // `backend/module-verification`.
+    // =============================================================================================
+
+    /**
+     * A connection the host is already working on is JOINED, and the borrower cannot end it.
+     *
+     * This is the fidelity property, not a testing convenience. The retained implementation issues its
+     * statements on whatever `*current-connectable*` in `toucan2.connection` holds; toucan2 binds it
+     * around the body of every `with-connection` and `with-transaction`
+     * (`toucan2/connection.clj:133-143`, installed at `:146` and `:285`) -- so a module that always
+     * opened its own connection would be a different program that happens to agree whenever no host
+     * scope is open. Where it is open, the difference is not subtle: the host's uncommitted rows are
+     * invisible to a second connection, which surfaces as foreign-key violations on insert and empty
+     * result sets on read.
+     *
+     * A real H2 connection is used rather than a stub because the four inert members are only meaningful
+     * against an engine that would otherwise honour them: a stub asserting "commit was not forwarded"
+     * would pass equally against a wrapper that forwarded it to something that did nothing. Here the
+     * owner's own transaction is the instrument -- the row is still rollback-able at the end, which it
+     * would not be had the borrower's `commit()` reached the engine.
+     *
+     * The Var binding is pushed on this thread, which is where a request's binding lives too: the
+     * retained test harness conveys it onto the request thread through `future`
+     * (`test/metabase/test/http_client.clj:480`), and `AppDbDataSource` reads it on the calling thread.
+     */
+    @Test
+    @DisplayName("AppDbDataSource: the host's ambient connection is joined, and the borrower cannot end it")
+    fun theHostsAmbientConnectionIsJoinedAndTheBorrowerCannotEndIt() {
+        ClojureRuntime.require(TOUCAN_CONNECTION_NS)
+        val connectable = RT.`var`(TOUCAN_CONNECTION_NS, CURRENT_CONNECTABLE_VAR)
+
+        DriverManager.getConnection(ambientProbeUrl()).use { owner ->
+            owner.createStatement().use { statement -> statement.execute(PROBE_TABLE_DDL) }
+            owner.autoCommit = false
+            owner.createStatement().use { statement -> statement.executeUpdate(PROBE_INSERT) }
+
+            Var.pushThreadBindings(RT.map(connectable, owner))
+            try {
+                val borrowed = AppDbDataSource().connection
+
+                assertEquals(
+                    1,
+                    probeRowCountOn(borrowed),
+                    "The borrowed connection must be the host's own, which is observable as the host's " +
+                        "UNCOMMITTED row being visible: a second connection from a pool could not see it, " +
+                        "and that invisibility is exactly what breaks a module running inside a host " +
+                        "fixture's rollback-only transaction."
+                )
+                borrowed.close()
+                assertFalse(
+                    owner.isClosed,
+                    "close() must be inert. Exposed closes the connection at the end of every " +
+                        "transaction block, and on a borrowed connection that would return the host's " +
+                        "connection to the pool underneath it -- failing the host's NEXT statement, not " +
+                        "the module's."
+                )
+                assertFalse(
+                    borrowed.isClosed,
+                    "isClosed still delegates, so the borrowed handle reports the owner's real state " +
+                        "rather than pretending to be closed."
+                )
+                borrowed.rollback()
+                assertEquals(
+                    1,
+                    probeRowCountOn(owner),
+                    "rollback() must be inert: a real one would discard the owner's own uncommitted " +
+                        "work, and JDBC gives the owner no way to notice."
+                )
+                borrowed.autoCommit = true
+                assertFalse(
+                    owner.autoCommit,
+                    "setAutoCommit(true) must be inert; honouring it would commit the transaction in " +
+                        "progress as a side effect and end it outright."
+                )
+                borrowed.commit()
+                owner.rollback()
+                assertEquals(
+                    0,
+                    probeRowCountOn(owner),
+                    "commit() must have been inert, which is what makes the owner's own rollback still " +
+                        "discard the row. Had it reached the engine, a rollback-only fixture's rows would " +
+                        "persist into the next test."
+                )
+            } finally {
+                Var.popThreadBindings()
+            }
+        }
+    }
+
+    /**
+     * An ambient value that is not a connection is not joined.
+     *
+     * `*current-connectable*` legitimately holds many things that are recipes for obtaining a connection
+     * rather than a connection -- a keyword naming a connectable, a `DataSource`, a JDBC spec map -- and
+     * `nil` when toucan2 has marked the current connection unshared (`toucan2/connection.clj:76-90`).
+     * None of them is a connection to join, so the acquisition must fall through to the host's
+     * application database, and this asserts that it does WITHOUT starting one: the application-database
+     * Var is bound to a value that is not a `DataSource`, so the fallback announces itself by name in
+     * the failure it raises. A diagnostic is the only observable the fallback offers here, and using it
+     * keeps this test as cheap as the branch it covers.
+     */
+    @Test
+    @DisplayName("AppDbDataSource: an ambient value that is not a connection falls through to the app db")
+    fun anAmbientValueThatIsNotAConnectionFallsThroughToTheApplicationDatabase() {
+        ClojureRuntime.require(TOUCAN_CONNECTION_NS)
+        ClojureRuntime.require(APP_DB_CONNECTION_NS)
+        val connectable = RT.`var`(TOUCAN_CONNECTION_NS, CURRENT_CONNECTABLE_VAR)
+        val applicationDb = RT.`var`(APP_DB_CONNECTION_NS, APPLICATION_DB_VAR)
+
+        Var.pushThreadBindings(
+            RT.map(
+                connectable, ClojureRuntime.keyword(null, "default"),
+                applicationDb, NOT_A_DATA_SOURCE,
+            )
+        )
+        try {
+            val failure = assertFailsWith<SQLException> { AppDbDataSource().connection }
+
+            assertTrue(
+                failure.message.orEmpty().contains("$APP_DB_CONNECTION_NS/$APPLICATION_DB_VAR"),
+                "A keyword connectable is not a connection, so the acquisition must go to the host's " +
+                    "application database -- and say so when that is unusable. The message was " +
+                    "\"${failure.message}\"."
+            )
+        } finally {
+            Var.popThreadBindings()
+        }
+    }
+
+    /** A fresh in-memory database per run, so nothing this test writes can reach another. */
+    private fun ambientProbeUrl(): String =
+        "jdbc:h2:mem:compat_ambient_probe_${ambientProbeCounter.incrementAndGet()}"
+
+    /** The probe table's row count on [connection], read through an ordinary statement. */
+    private fun probeRowCountOn(connection: Connection): Int =
+        connection.createStatement().use { statement ->
+            statement.executeQuery(PROBE_COUNT).use { rows ->
+                assertTrue(rows.next(), "A count query returns a row")
+                rows.getInt(1)
+            }
+        }
+
+    // =============================================================================================
     // Case descriptions for the dynamic tests
     // =============================================================================================
 
@@ -1469,13 +1928,17 @@ class RingEntryPointTest {
      */
     private class ScopeCase(val description: String, val extras: Map<String, Any?>)
 
-    /** One unmatched-operation case, with the status the module answers so it can be told from a 403. */
+    /**
+     * One unmatched-operation case.
+     *
+     * No expected status: the module declines every one of these, and what the assertion checks is
+     * that the host received `respond(nil)` rather than any status at all.
+     */
     private class UnmatchedCase(
         val description: String,
         val method: String,
         val pathBelowApi: String,
         val expectedRelativePath: String,
-        val moduleStatus: Int,
     )
 
     // =============================================================================================
@@ -1788,13 +2251,39 @@ class RingEntryPointTest {
         const val RELATIVE_CARD_ITEM = "/card/42"
 
         /**
+         * Two relative item paths whose PARAMETERS the retained route regex refuses.
+         *
+         * `bogus` is outside `Models` and `0` is outside `ms/PositiveInt`'s `:api/regex`, so neither
+         * matches a retained route and neither may match a published operation here. They are the
+         * cases that separate a parameter-aware guard from a merely operation-aware one.
+         */
+        const val RELATIVE_UNKNOWN_MODEL_ITEM = "/bogus/1"
+        const val RELATIVE_ZERO_ID_ITEM = "/card/0"
+
+        /**
+         * The item path both parameterized operations serve, patterns included.
+         *
+         * `{model}` is `Models` (`src/metabase/bookmarks/api.clj:14-17`) as `->matching-regex` joins
+         * an `:enum`'s children (`src/metabase/api/common/internal.clj:54-58`); `{id}` is
+         * `ms/PositiveInt`'s own `:api/regex` (`src/metabase/util/malli/schema.clj:138-146`). Written
+         * out here rather than derived, so this test states the contract the real module must publish
+         * instead of recomputing it from the same source and agreeing with itself.
+         */
+        const val ITEM_PATH = "/{model:card|dashboard|collection|document|exploration}/{id:[1-9][0-9]*}"
+
+        /**
          * The four retained endpoints, in the SPI's published form.
          *
          * `:get "/"`, `:post "/:model/:id"`, `:delete "/:model/:id"` and `:put "/ordering"` at lines
          * 37, 48, 64 and 80 of `src/metabase/bookmarks/api.clj`. This list is what `ScopeGuard`
-         * matches against, so it decides which requests are scope-checked.
+         * matches against, so it decides which requests are scope-checked -- parameter patterns
+         * included, which is why the two item entries carry theirs: the retained router compiles the
+         * inferred regex into the route (`src/metabase/api/macros.clj:179-205,736-737`), so a request
+         * it refuses matches no route, runs no per-endpoint middleware, and must not be scope-checked
+         * here either.
          */
-        val BOOKMARK_OPERATIONS = listOf("GET /", "POST /{model}/{id}", "DELETE /{model}/{id}", "PUT /ordering")
+        val BOOKMARK_OPERATIONS =
+            listOf("GET /", "POST $ITEM_PATH", "DELETE $ITEM_PATH", "PUT /ordering")
 
         /** The second module publishes one operation; its content is immaterial to these tests. */
         val SECOND_OPERATIONS = listOf("GET /")
@@ -1812,6 +2301,38 @@ class RingEntryPointTest {
         const val HANDLERS_NS = "metabase.api.util.handlers"
         const val MALLI_REGISTRY_NS = "metabase.util.malli.registry"
         const val SCOPE_NS = "metabase.api.macros.scope"
+        const val JSON_NS = "metabase.util.json"
+
+        /**
+         * The host decoder its own JSON middleware uses (`src/metabase/util/json.clj:95-98`, called
+         * from `src/metabase/server/middleware/json.clj:93-103`) -- so a request body built with it
+         * is the value a mounted handler really receives.
+         */
+        const val JSON_DECODE_KW = "decode+kw"
+
+        /** toucan2's ambient-connection Var, which `AppDbDataSource` joins when it holds a connection. */
+        const val TOUCAN_CONNECTION_NS = "toucan2.connection"
+        const val CURRENT_CONNECTABLE_VAR = "*current-connectable*"
+
+        /** The host's application-database Var, the fallback when nothing ambient is bound. */
+        const val APP_DB_CONNECTION_NS = "metabase.app-db.connection"
+        const val APPLICATION_DB_VAR = "*application-db*"
+
+        /**
+         * A value that is emphatically not a `javax.sql.DataSource`.
+         *
+         * Bound over the application-database Var so the fallback branch announces itself in a
+         * diagnostic instead of opening a real application database, which no assertion here needs.
+         */
+        const val NOT_A_DATA_SOURCE = "not a data source"
+
+        /** The one-column probe table the ambient-connection assertions read and write. */
+        const val PROBE_TABLE_DDL = "create table ambient_probe (id int)"
+        const val PROBE_INSERT = "insert into ambient_probe values (1)"
+        const val PROBE_COUNT = "select count(*) from ambient_probe"
+
+        /** Names one in-memory database per run, so no probe can observe another's rows. */
+        val ambientProbeCounter: AtomicInteger = AtomicInteger()
 
         /** The `deftype+` the host's `handler-with-open-api-spec` returns (`open_api.clj:39-61`). */
         const val HANDLER_WITH_OPEN_API_SPEC_CLASS = "metabase.api.open_api.HandlerWithOpenAPISpec"
@@ -1918,8 +2439,11 @@ class RingEntryPointTest {
         /**
          * `handle` -- the request is captured EAGERLY, because a [HostRequest] is single-use: its
          * body is readable once and it must not be retained past this call.
+         *
+         * Returns `HostResponse?`: a configured `null` is the module declining the request, which
+         * compat must carry to `respond` as `nil`.
          */
-        fun noteHandle(type: Class<*>, request: HostRequest): HostResponse {
+        fun noteHandle(type: Class<*>, request: HostRequest): HostResponse? {
             val recorder = recorderFor(type)
             recorder.lastRequest = CapturedRequest(
                 method = request.method,
@@ -2098,9 +2622,15 @@ class RingEntryPointTest {
             @Volatile
             var contextClassLoaderDuringHandle: ClassLoader? = null
 
-            /** What `handle` returns unless a test says otherwise. */
+            /**
+             * What `handle` returns unless a test says otherwise.
+             *
+             * Nullable because `null` is a legal SPI answer with its own meaning -- the module
+             * declines the request, and compat must answer `(respond nil)` rather than synthesize a
+             * status. A test sets this to `null` to drive that path.
+             */
             @Volatile
-            var response: HostResponse = HostResponse(200, emptyMap(), null)
+            var response: HostResponse? = HostResponse(200, emptyMap(), null)
 
             /** When set, `handle` throws it -- the escaping-exception case. */
             @Volatile

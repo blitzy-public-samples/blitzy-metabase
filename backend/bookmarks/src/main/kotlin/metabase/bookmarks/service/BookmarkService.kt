@@ -74,8 +74,6 @@ import metabase.compat.BoundaryFacade
 import metabase.compat.ContentCheck
 import metabase.compat.TargetKind
 import org.springframework.stereotype.Service
-import java.time.LocalDateTime
-import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
@@ -616,32 +614,47 @@ public class BookmarkService(
      * The retained response is the raw row, and its timestamp is serialized by the JSON middleware:
      * `(json/add-encoder Temporal (fn [t g] (write-string g (u.date/format t))))`
      * (`src/metabase/server/middleware/json.clj:26`), where `format` chooses the formatter by the
-     * value's own type -- `OffsetDateTime` renders as `:iso-offset-date-time` and `LocalDateTime` as
-     * `:iso-local-date-time` (`src/metabase/util/date_2.clj:59-67`). Which of the two the retained
-     * code holds is decided by the column, and that is what [TimestampStorage] records:
+     * value's own type -- `OffsetDateTime`, `ZonedDateTime` and `Instant` all render as
+     * `:iso-offset-date-time`, and only a `LocalDateTime` renders as `:iso-local-date-time`
+     * (`src/metabase/util/date_2.clj:59-67`). Which of those the retained code holds is decided by
+     * `src/metabase/app_db/jdbc_protocols.clj:108-140`, and on **every** engine it is an
+     * `OffsetDateTime`. So this rendering always carries a zone, and the only question is which
+     * offset:
      *
-     *  - [TimestampStorage.ZONED] -- PostgreSQL and H2 store `timestamp with time zone`, the driver
-     *    yields an offset-carrying value, and the rendering carries a zone. At UTC the ISO formatter
-     *    writes the offset as `Z`, which is exactly the observed baseline form
-     *    (`2026-08-22T23:55:00.594648Z`).
-     *  - [TimestampStorage.NAIVE] -- MySQL and MariaDB store a bare `timestamp(6)` with nowhere to
-     *    keep an offset, so the retained value is a local date-time and its rendering carries no zone.
+     *  - [TimestampStorage.NAIVE] -- MySQL and MariaDB store a bare `timestamp(6)`, and the retained
+     *    reader converts it with
+     *    `(t/with-offset-same-instant (t/offset-date-time t (t/zone-id)) (t/zone-offset 0))`
+     *    (`src/metabase/app_db/jdbc_protocols.clj:128-136`): the wall clock is interpreted in the
+     *    JVM default zone -- the repository has already done that -- and the result is rendered at
+     *    offset **0**. The offset is fixed by that conversion and is therefore stated here rather
+     *    than taken from the row.
+     *  - [TimestampStorage.ZONED] -- PostgreSQL and H2 store `timestamp with time zone` and the
+     *    retained reader asks the driver for an `OffsetDateTime`
+     *    (`src/metabase/app_db/jdbc_protocols.clj:122-126`, `:138-140`), whose offset is rendered
+     *    verbatim. PgJDBC always reports UTC, so PostgreSQL is `Z`; H2 reports whatever offset was
+     *    in force when the column's `LOCALTIMESTAMP` default fired, which on a host that is not at
+     *    UTC is not `Z`. [BookmarkRow.createdAtOffset] carries what the driver actually reported,
+     *    and UTC is the fallback for a row that was not read from a driver at all.
      *
-     * Both formatters emit a variable-width fraction and omit it entirely at whole seconds, matching
-     * the ISO formatters the retained stack uses rather than imposing a fixed six digits. The `when`
-     * is exhaustive, so a fourth storage classification would fail compilation here.
+     * At offset 0 the ISO formatter writes `Z`, which is the observed baseline form
+     * (`2026-08-22T23:55:00.594648Z`), and it emits a variable-width fraction -- omitted entirely at
+     * whole seconds -- matching the retained formatter rather than imposing a fixed six digits.
+     * `Instant.toString` is deliberately not used for the same reason: it groups the fraction in
+     * threes and would write `.500` where the retained encoder writes `.5`.
      *
-     * This is a rendering decision and not an engine branch of the kind `db/Dialect` owns: the value
-     * is the classification the repository hands over for this exact purpose. AAP §0.10.2 governs the
+     * The `when` is exhaustive, so a fourth storage classification would fail compilation here.
+     *
+     * This is a rendering decision and not an engine branch of the kind `db/Dialect` owns: both
+     * values are what the repository hands over for this exact purpose. AAP §0.10.2 governs the
      * per-engine lexical form -- JSON type, fractional-second precision and zone representation are
      * compared against the captured baseline, which is what the differential suite asserts.
      */
-    private fun renderCreatedAt(row: BookmarkRow): String = when (row.timestampStorage) {
-        TimestampStorage.ZONED ->
-            DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(OffsetDateTime.ofInstant(row.createdAt, ZoneOffset.UTC))
-
-        TimestampStorage.NAIVE ->
-            DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(LocalDateTime.ofInstant(row.createdAt, ZoneOffset.UTC))
+    private fun renderCreatedAt(row: BookmarkRow): String {
+        val offset = when (row.timestampStorage) {
+            TimestampStorage.NAIVE -> ZoneOffset.UTC
+            TimestampStorage.ZONED -> row.createdAtOffset ?: ZoneOffset.UTC
+        }
+        return DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(row.createdAt.atOffset(offset))
     }
 
     /**

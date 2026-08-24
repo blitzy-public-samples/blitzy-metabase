@@ -23,11 +23,26 @@
  *   metabase.models.interface                  can-read?                invoke
  *   metabase.models.interface                  can-write?               invoke
  *   toucan2.core                               select-one               invoke
+ *   metabase.events.core                       publish-event!           invoke, on deny
  *   metabase.app-db.connection                 *application-db*         deref, per use
+ *   toucan2.connection                         *current-connectable*    deref, per use
+ *   metabase.util.json                         encode                   invoke, per body
  *   metabase.api.open-api                      handler-with-open-api-spec  invoke, once
  *   metabase.api.macros.scope                  ensure-scopes-checked    invoke, per op
  *   metabase.collections.models.collection     check-allowed-content    invoke
  *   clojure.core                               require                  invoke, here
+ *
+ * Three of those entries are additions this checkpoint made to AAP 0.5.2's original list,
+ * and each exists because the seam could not be closed without it. `publish-event!`
+ * reproduces the audit side effect `read-check` performs on the deny path
+ * (`src/metabase/api/common.clj:337-346`), which the facade had been dropping.
+ * `*current-connectable*` is read on every connection acquisition so the module joins the
+ * host's ambient transaction when one is bound, exactly as the retained module's own SQL
+ * does -- see `AppDbDataSource`. `encode` re-encodes a request body the host's JSON
+ * middleware has already decoded (`src/metabase/server/middleware/json.clj:93-103`), using
+ * the host's own encoder so the bytes the module parses are the bytes the host would have
+ * produced. All three are compat-INTERNAL: none widens the module-facing SPI, which stays
+ * the eight allow-listed types the bytecode gate enforces.
  *
  * A separate TEST-ONLY list (`do-with-current-user` in `metabase.request.session`, the
  * `test_bridge.clj` wrappers, the `metabase.test-runner` fixtures) is reached only from

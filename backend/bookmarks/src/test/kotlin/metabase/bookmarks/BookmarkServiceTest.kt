@@ -54,6 +54,16 @@
  * (`BoundaryFacadeParityTest` — the recorder here is a *stand-in*, and proves nothing about the real
  * boundary); or OAuth scope enforcement, which lives at the request layer.
  *
+ * Section 7 is the one carve-out from that sentence, and it is a narrow one stated rather than
+ * quietly taken. `HostServletResponse` has no test class of its own and cannot be given one — AAP
+ * §0.4.1 and §0.5.1 fix this folder at exactly four files — and the invariant in question, that every
+ * ordinary mutator honours `isCommitted`, is unreachable from dispatch: nothing in a normal
+ * `/api/bookmark` request commits the response, so the rule has no observable effect in
+ * `BookmarkControllerTest` and would go unasserted wherever it was left. Section 7 therefore
+ * constructs the adapter directly and asserts that one invariant. It asserts no status mapping, no
+ * JSON body, no wire-contract header value and no route, and it involves no controller, converter or
+ * dispatcher — so the boundary the sentence above draws is intact everywhere it matters.
+ *
  * ## Three measured facts that decide how these assertions are written
  *
  * Each of these is a property of the code and the classpath as they actually are, established by
@@ -112,6 +122,7 @@ import metabase.bookmarks.service.BookmarkService
 import metabase.bookmarks.service.BookmarkServiceException
 import metabase.bookmarks.service.BookmarkTargetNotFoundException
 import metabase.bookmarks.service.BookmarkTargets
+import metabase.bookmarks.servlet.HostServletResponse
 import metabase.bookmarks.web.dto.BookmarkOrderingDto
 import metabase.bookmarks.web.dto.BookmarkRowDto
 import metabase.compat.AccessResult
@@ -124,8 +135,10 @@ import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
 import java.time.Instant
+import java.time.ZoneOffset
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -198,14 +211,51 @@ class BookmarkServiceTest {
          */
         val CREATED_AT: Instant = Instant.parse("2026-08-22T23:55:00.594648Z")
 
-        /** The same instant as the retained stack renders it from a zoned column: offset-bearing. */
-        const val CREATED_AT_ZONED: String = "2026-08-22T23:55:00.594648Z"
+        /**
+         * [CREATED_AT] as the retained stack renders it when the driver's offset is UTC.
+         *
+         * This is the rendering on **all three** engines under a UTC host: PostgreSQL because
+         * PgJDBC normalises `timestamptz` to UTC, H2 because a UTC host stores a UTC offset, and
+         * MySQL because the retained reader shifts the naive wall clock to offset 0
+         * (`src/metabase/app_db/jdbc_protocols.clj:135`). The offset is written `Z`, not `+00:00`,
+         * because that is what `DateTimeFormatter.ISO_OFFSET_DATE_TIME` — the formatter behind
+         * `:iso-offset-date-time` (`src/metabase/util/date_2.clj:59-67`) — emits at offset 0.
+         */
+        const val CREATED_AT_RENDERED_UTC: String = "2026-08-22T23:55:00.594648Z"
 
-        /** The same instant as the retained stack renders it from a naive column: no zone at all. */
-        const val CREATED_AT_NAIVE: String = "2026-08-22T23:55:00.594648"
+        /**
+         * The same instant rendered at `+02:00`, which is what H2 reports on a host two hours ahead
+         * of UTC and what the retained stack then renders verbatim.
+         *
+         * Written out rather than computed, so the expectation is a literal a reader can check
+         * against the instant above by hand: 23:55 UTC on the 22nd is 01:55 on the 23rd at `+02:00`.
+         */
+        const val CREATED_AT_RENDERED_PLUS_TWO: String = "2026-08-23T01:55:00.594648+02:00"
+
+        /** The offset [CREATED_AT_RENDERED_PLUS_TWO] is rendered at. */
+        val OFFSET_PLUS_TWO: ZoneOffset = ZoneOffset.ofHours(2)
 
         /** The surrogate key a scripted read-back reports. Arbitrary, fixed, and never predicted. */
         const val ROW_ID: Long = 1234L
+
+        // Section 7's local vocabulary. None of these is a wire contract: the statuses are chosen to
+        // be visibly different from one another and the header names are deliberately not names any
+        // `/api/bookmark` response carries, so a mistake here cannot be mistaken for a parity claim.
+
+        /** A status a caller sets before committing, in section 7. */
+        const val HTTP_NO_CONTENT: Int = 204
+
+        /** The status `sendError` reports in section 7. */
+        const val HTTP_NOT_FOUND: Int = 404
+
+        /** The status a post-commit `setStatus` attempts, and must not achieve. */
+        const val HTTP_SERVER_ERROR: Int = 500
+
+        /** A header section 7 writes to, then tries to mutate after a commit. */
+        const val FIRST_HEADER: String = "X-Parity-First"
+
+        /** A second header, so an unrelated name is shown to be left alone. */
+        const val SECOND_HEADER: String = "X-Parity-Second"
 
         /**
          * The physical item-id column of [target]'s bookmark table.
@@ -223,6 +273,12 @@ class BookmarkServiceTest {
          *
          * Every value is fixed: the surrogate key, the instant and the storage class are constants, so
          * no assertion below depends on a clock, on a sequence or on the engine the suite runs against.
+         *
+         * The driver-reported offset is deliberately **not** a parameter. It matters to two cases out
+         * of the whole file, and `BookmarkRow` is a data class, so those two say
+         * `rowFor(...).copy(createdAtOffset = ...)` at the point where the offset is the subject —
+         * which reads better there and keeps this helper's parameter list at the five values every
+         * other caller actually varies.
          */
         fun rowFor(
             target: TargetKind,
@@ -803,7 +859,7 @@ class BookmarkServiceTest {
             "The other four item-id members stay null, which is what keeps the response at four keys.",
         )
         assertEquals(
-            CREATED_AT_ZONED,
+            CREATED_AT_RENDERED_UTC,
             row.createdAt,
             "A zoned column renders offset-bearing, matching the observed baseline exactly.",
         )
@@ -832,18 +888,82 @@ class BookmarkServiceTest {
         }
 
     @Test
-    @DisplayName("create: a naive timestamp column renders with no zone at all — MySQL and MariaDB")
-    fun aNaiveTimestampColumnRendersWithoutAZone() {
+    @DisplayName("create: a naive timestamp column renders at UTC, with a Z — MySQL and MariaDB")
+    fun aNaiveTimestampColumnRendersAtUtcWithAZuluOffset() {
         fixture.repository.scriptedRow =
             rowFor(TargetKind.CARD, 7L, USER_ID.toLong(), storage = TimestampStorage.NAIVE)
 
         val row = fixture.service.createBookmark(TargetKind.CARD, 7L)
 
+        // The retained reader does NOT hand a bare LocalDateTime to the encoder on MySQL. It reads
+        // the naive column as a LocalDateTime and then converts it with
+        // `(t/with-offset-same-instant (t/offset-date-time t (t/zone-id)) (t/zone-offset 0))`
+        // (src/metabase/app_db/jdbc_protocols.clj:128-136), so the encoder receives an
+        // OffsetDateTime at offset 0 and `:iso-offset-date-time` renders it with a `Z`. An
+        // offset-free rendering would be an observable REST-parity divergence on MySQL and MariaDB.
         assertEquals(
-            CREATED_AT_NAIVE,
+            CREATED_AT_RENDERED_UTC,
             row.createdAt,
-            "MySQL stores a bare timestamp(6) with nowhere to keep an offset, so the retained value " +
-                "is a local date-time and its rendering carries no zone.",
+            "MySQL's naive timestamp(6) is shifted to offset 0 by the retained reader, so the " +
+                "rendering carries a zone — jdbc_protocols.clj:128-136.",
+        )
+        assertTrue(
+            row.createdAt.endsWith("Z"),
+            "The rendering must end in Z: that is what ISO_OFFSET_DATE_TIME emits at offset 0, and " +
+                "it is the lexical form the differential suite compares.",
+        )
+    }
+
+    @Test
+    @DisplayName("create: a zoned column's non-UTC driver offset is rendered verbatim — H2 off UTC")
+    fun aZonedColumnRendersTheDriverOffsetVerbatim() {
+        // H2 declares created_at as TIMESTAMP WITH TIME ZONE and stores whatever offset was in force
+        // when its LOCALTIMESTAMP default fired, so on a host two hours ahead of UTC the driver
+        // reports +02:00. The retained reader asks for an OffsetDateTime
+        // (src/metabase/app_db/jdbc_protocols.clj:138-140) and the encoder renders that offset as it
+        // stands — it does not normalise to Z. Normalising here would change the response body on
+        // every non-UTC instance.
+        fixture.repository.scriptedRow = rowFor(
+            TargetKind.CARD,
+            7L,
+            USER_ID.toLong(),
+            storage = TimestampStorage.ZONED,
+        ).copy(createdAtOffset = OFFSET_PLUS_TWO)
+
+        val row = fixture.service.createBookmark(TargetKind.CARD, 7L)
+
+        assertEquals(
+            CREATED_AT_RENDERED_PLUS_TWO,
+            row.createdAt,
+            "The offset the driver reported is rendered verbatim, and the local time shifts with it.",
+        )
+        assertFalse(
+            row.createdAt.endsWith("Z"),
+            "A +02:00 reading must not be flattened to Z: that is the H2 divergence this asserts against.",
+        )
+    }
+
+    @Test
+    @DisplayName("create: a naive column ignores any offset it is handed and still renders at UTC")
+    fun aNaiveColumnRendersAtUtcRegardlessOfAnyOffsetOnTheRow() {
+        // Defensive, and it pins the rule rather than the implementation: on MySQL the retained
+        // conversion fixes the rendered offset at 0 unconditionally (jdbc_protocols.clj:135), so no
+        // value carried alongside the instant may move it. The repository already produces offset 0
+        // for a naive column, so this can only fail if the rule is reintroduced as "use whatever the
+        // row carries", which would be right for H2 and wrong for MySQL.
+        fixture.repository.scriptedRow = rowFor(
+            TargetKind.CARD,
+            7L,
+            USER_ID.toLong(),
+            storage = TimestampStorage.NAIVE,
+        ).copy(createdAtOffset = OFFSET_PLUS_TWO)
+
+        val row = fixture.service.createBookmark(TargetKind.CARD, 7L)
+
+        assertEquals(
+            CREATED_AT_RENDERED_UTC,
+            row.createdAt,
+            "The naive branch's offset is fixed by the retained conversion, not taken from the row.",
         )
     }
 
@@ -1494,4 +1614,200 @@ class BookmarkServiceTest {
             "And exactly one content check: the collection create, and nothing else.",
         )
     }
+
+    // =============================================================================================
+    // 7. The servlet response adapter's commit semantics
+    // =============================================================================================
+    //
+    // Why here. `HostServletResponse` has no test class of its own: AAP §0.4.1 and §0.5.1 fix
+    // `backend/bookmarks/src/test/kotlin/metabase/bookmarks/` at exactly four files, so a fifth cannot
+    // be added, and the adapter is otherwise exercised only indirectly, through the dispatch cases in
+    // `BookmarkControllerTest`. Indirect coverage cannot reach this behaviour at all: nothing in a
+    // normal `/api/bookmark` dispatch commits the response, so the post-commit rule has no observable
+    // effect there and would go unasserted whichever of the four files it was left to. These cases
+    // therefore construct the adapter directly, commit it, and assert what a late mutation does.
+    //
+    // What they are not. They assert no status mapping, no JSON body, no header value the wire
+    // contract fixes and no route -- all of which remain `BookmarkControllerTest`'s, and none of which
+    // is reachable from here anyway, since no controller, converter or dispatcher is involved. The
+    // subject is one invariant of one adapter: that every ordinary mutator honours `isCommitted`, and
+    // that the one documented exception still does not.
+    //
+    // The invariant matters because the adapter stands in for a real container. A container that has
+    // sent its status line and headers cannot take either back; the specification therefore has
+    // `setStatus`, `setHeader`, `addHeader`, `setContentType` and `setCharacterEncoding` ignore a
+    // post-commit call. An adapter that accepted them would let this module emit a status or a header
+    // that production Jetty would have dropped -- a divergence visible only outside the tests, which is
+    // the worst place for one.
+
+    /**
+     * A committed response ignores a later status.
+     *
+     * `capturedStatus` and `capturedHeaders()` are used throughout this section rather than
+     * `toHostResponse()`, so that it names no type from the interop package beyond the four this file
+     * already carries -- `HostResponse` is on the eight-type allow-list and would pass the gate, but
+     * the claim in this file's own header that it names exactly four is worth keeping true.
+     */
+    @Test
+    @DisplayName("servlet: setStatus after commit is ignored, silently")
+    fun setStatusAfterCommitIsIgnored() {
+        val response = HostServletResponse()
+        response.setStatus(HTTP_NO_CONTENT)
+        response.flushBuffer()
+
+        assertTrue(response.isCommitted, "flushBuffer must commit; without that this case is vacuous.")
+        response.setStatus(HTTP_SERVER_ERROR)
+
+        assertEquals(
+            HTTP_NO_CONTENT,
+            response.capturedStatus,
+            "A status set after the response was committed was accepted. A real container has already " +
+                "sent the status line at that point and drops the call, so accepting it lets this " +
+                "module emit a status production Jetty would not have emitted.",
+        )
+    }
+
+    /**
+     * A committed response ignores every header mutation, including a removal.
+     *
+     * The removal branch is asserted on its own because it is a different code path from the write --
+     * `setHeader(name, null)` deletes rather than records -- and a guard placed only on the recording
+     * path would leave a committed response silently losing a header.
+     */
+    @Test
+    @DisplayName("servlet: setHeader and addHeader after commit are ignored, including a null-value removal")
+    fun headerMutationsAfterCommitAreIgnored() {
+        val response = HostServletResponse()
+        response.setHeader(FIRST_HEADER, "first")
+        response.addHeader(FIRST_HEADER, "second")
+        response.flushBuffer()
+
+        response.setHeader(FIRST_HEADER, "replaced")
+        response.addHeader(FIRST_HEADER, "appended")
+        response.setHeader(SECOND_HEADER, "new")
+        response.setIntHeader(FIRST_HEADER, 7)
+        response.addIntHeader(FIRST_HEADER, 8)
+        response.setDateHeader(FIRST_HEADER, 0L)
+        response.addDateHeader(FIRST_HEADER, 0L)
+        response.setHeader(FIRST_HEADER, null)
+
+        assertEquals(
+            mapOf(FIRST_HEADER to listOf("first", "second")),
+            response.capturedHeaders(),
+            "The header map changed after the response was committed. Eight mutations were attempted " +
+                "-- a replace, an append, a brand-new name, the four int and date arities that delegate " +
+                "to the two guarded setters, and a null-value removal -- and every one of them must be " +
+                "a no-op once the headers have notionally gone out.",
+        )
+    }
+
+    /**
+     * A committed response ignores the content type, whichever of its two spellings is used.
+     *
+     * Spring writes the content type through `setContentType` or through `setHeader` depending on the
+     * message converter, so the two spellings have to agree after a commit as well as before one.
+     */
+    @Test
+    @DisplayName("servlet: the content type after commit is ignored through both spellings")
+    fun contentTypeAfterCommitIsIgnoredThroughBothSpellings() {
+        val response = HostServletResponse()
+        response.contentType = HostServletResponse.JSON_CONTENT_TYPE
+        response.flushBuffer()
+
+        response.contentType = HostServletResponse.TEXT_PLAIN_CONTENT_TYPE
+        assertEquals(
+            listOf(HostServletResponse.JSON_CONTENT_TYPE),
+            response.capturedHeaders()[HostServletResponse.CONTENT_TYPE_HEADER],
+            "setContentType was honoured after the commit.",
+        )
+
+        response.setHeader(HostServletResponse.CONTENT_TYPE_HEADER, HostServletResponse.TEXT_PLAIN_CONTENT_TYPE)
+        assertEquals(
+            listOf(HostServletResponse.JSON_CONTENT_TYPE),
+            response.capturedHeaders()[HostServletResponse.CONTENT_TYPE_HEADER],
+            "setHeader routed the content type past the commit guard. The two spellings of one " +
+                "operation must not disagree: a converter that happens to use the header form would " +
+                "otherwise relabel a body whose bytes are already encoded.",
+        )
+    }
+
+    /**
+     * Before a commit, every one of those mutations still applies.
+     *
+     * The anti-vacuity half. Without it a guard that ignored the call unconditionally -- or an adapter
+     * that had stopped recording headers at all -- would satisfy all three cases above.
+     */
+    @Test
+    @DisplayName("servlet: before commit, the same mutations all take effect")
+    fun mutationsBeforeCommitAllTakeEffect() {
+        val response = HostServletResponse()
+        response.setStatus(HTTP_NO_CONTENT)
+        response.setHeader(FIRST_HEADER, "first")
+        response.addHeader(FIRST_HEADER, "second")
+        response.setHeader(SECOND_HEADER, "kept")
+
+        response.setStatus(HTTP_SERVER_ERROR)
+        response.setHeader(FIRST_HEADER, "replaced")
+        response.addHeader(FIRST_HEADER, "appended")
+
+        assertFalse(response.isCommitted, "Nothing above commits the response; if it did, this case would invert.")
+        assertEquals(
+            HTTP_SERVER_ERROR,
+            response.capturedStatus,
+            "An uncommitted response must accept a later status.",
+        )
+        assertEquals(
+            mapOf(FIRST_HEADER to listOf("replaced", "appended"), SECOND_HEADER to listOf("kept")),
+            response.capturedHeaders(),
+            "An uncommitted response must accept a replace and an append, and must leave an unrelated " +
+                "header alone.",
+        )
+
+        response.setHeader(FIRST_HEADER, null)
+        assertEquals(
+            mapOf(SECOND_HEADER to listOf("kept")),
+            response.capturedHeaders(),
+            "An uncommitted response must honour a null-value removal.",
+        )
+    }
+
+    /**
+     * `sendError` still writes through the guard, which is the one deliberate exception.
+     *
+     * The adapter documents why: this buffer never commits itself, so a post-commit `sendError` can
+     * only follow an explicit flush, and refusing it — or silently dropping half of it — would replace
+     * a reportable status with a stale one inside the dispatcher. Its three effects are indivisible, so
+     * the status, the discarded body and the `text/plain` label must all land. This case is what stops
+     * the commit guard from being "tidied" onto that path: routing the header through the guarded
+     * primitive would leave the status and body replaced and the label silently missing.
+     */
+    @Test
+    @DisplayName("servlet: sendError after commit still sets status, body and content type together")
+    fun sendErrorAfterCommitStillAppliesAllThreeEffects() {
+        val response = HostServletResponse()
+        response.contentType = HostServletResponse.JSON_CONTENT_TYPE
+        response.writer.write("{\"stale\":true}")
+        response.flushBuffer()
+
+        assertTrue(response.isCommitted, "flushBuffer must commit; without that this case proves nothing.")
+        response.sendError(HTTP_NOT_FOUND, "Not found.")
+
+        assertEquals(
+            HTTP_NOT_FOUND,
+            response.capturedStatus,
+            "sendError must set the status even after a commit; the adapter writes the field directly " +
+                "for exactly this reason.",
+        )
+        assertEquals(
+            listOf(HostServletResponse.TEXT_PLAIN_CONTENT_TYPE),
+            response.capturedHeaders()[HostServletResponse.CONTENT_TYPE_HEADER],
+            "sendError replaced the status and the body but not the label on them. Its three effects " +
+                "are one indivisible act: the content type must go through the unguarded primitive.",
+        )
+        assertTrue(
+            response.wroteBody,
+            "sendError with a message must leave a body; an empty one would make the label meaningless.",
+        )
+    }
+
 }

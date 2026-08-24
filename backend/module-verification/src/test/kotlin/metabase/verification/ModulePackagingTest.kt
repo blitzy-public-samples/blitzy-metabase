@@ -226,15 +226,32 @@ class ModulePackagingTest {
         const val BOOKMARKS_MODULE_CLASS_ENTRY = "metabase/bookmarks/BookmarksModule.class"
 
         /**
-         * `BookmarksModule.OPERATIONS`, verbatim and in the order the code declares it
-         * (`backend/bookmarks/src/main/kotlin/metabase/bookmarks/BookmarksModule.kt:559-564`), which
-         * mirrors the four retained `defendpoint` paths at `src/metabase/bookmarks/api.clj:37,48,64,80`.
+         * The item path both parameterized operations serve, patterns included.
+         *
+         * `{model}` is `Models` as `->matching-regex` joins an `:enum`'s children
+         * (`src/metabase/bookmarks/api.clj:14-17`, `src/metabase/api/common/internal.clj:54-58`);
+         * `{id}` is `ms/PositiveInt`'s own `:api/regex` (`src/metabase/util/malli/schema.clj:138-146`).
+         * Written out here rather than derived from `TargetKind`, so this file asserts what the
+         * PACKAGED artifact publishes instead of recomputing it and agreeing with itself.
+         */
+        const val BOOKMARK_ITEM_PATH =
+            "/{model:card|dashboard|collection|document|exploration}/{id:[1-9][0-9]*}"
+
+        /**
+         * `BookmarksModule.OPERATIONS`, verbatim and in the order the code declares it, which mirrors
+         * the four retained `defendpoint` paths at `src/metabase/bookmarks/api.clj:37,48,64,80`.
          * Compared as strings; the module class is never named as a type.
+         *
+         * The two item entries carry their parameters' patterns because the retained router compiles
+         * the inferred regex into the route itself (`src/metabase/api/macros.clj:179-205,736-737`), so
+         * both consumers of this list -- compat's scope guard and the module's own ownership test --
+         * must hold a request to them. `backend/bookmarks/PARITY.md` §10.9 records what publishing
+         * them closed.
          */
         val BOOKMARK_OPERATIONS: List<String> = listOf(
             "GET /",
-            "POST /{model}/{id}",
-            "DELETE /{model}/{id}",
+            "POST $BOOKMARK_ITEM_PATH",
+            "DELETE $BOOKMARK_ITEM_PATH",
             "PUT /ordering",
         )
 
@@ -351,12 +368,17 @@ class ModulePackagingTest {
         /** Lowest status that counts as the host reporting a fault rather than refusing a request. */
         const val HTTP_SERVER_ERROR = 500
 
-        /** Statuses this file names. Bodies and parity belong to `BookmarkControllerTest`. */
+        /**
+         * Statuses this file names. Bodies and parity belong to `BookmarkControllerTest`.
+         *
+         * There is no 405 here, and that is a statement rather than an omission: a request whose
+         * method no published operation serves is DECLINED by the module, so no status is produced
+         * for it at all -- see [theModuleDeclinesARequestOutsideItsPublishedOperations].
+         */
         const val HTTP_NO_CONTENT = 204
         const val HTTP_BAD_REQUEST = 400
         const val HTTP_FORBIDDEN = 403
         const val HTTP_NOT_FOUND = 404
-        const val HTTP_METHOD_NOT_ALLOWED = 405
     }
 
     // =============================================================================================
@@ -529,9 +551,12 @@ class ModulePackagingTest {
      *    schema. `config/ExposedConfig.kt:149` states the same requirement from the other side, in
      *    those words. Starting the whole Boot context over a `DataSource` that cannot produce a
      *    connection is a stronger check of that than any absence of a call could be.
-     *  * **It is the only positive evidence that a database-touching route MATCHED.** An unmatched
-     *    path answers a client error; a matched one reaches the repository and asks for a connection.
-     *    Counting the attempt is unambiguous where a status code alone would not be.
+     *  * **It is the only positive evidence that a database-touching route MATCHED.** A request outside
+     *    the published operations is declined before the dispatcher and produces no status at all; a
+     *    matched one reaches the repository and asks for a connection. Counting the attempt is
+     *    unambiguous where a status code alone would not be -- and it is what makes the converse
+     *    assertion possible too, since a declined `HEAD /` that Spring had mapped onto the list
+     *    handler would show up here as an attempt.
      *
      * Every other member of the interface answers minimally and truthfully; none is a stub with a
      * placeholder body, because a `DataSource` Spring or Exposed calls into must behave.
@@ -584,26 +609,39 @@ class ModulePackagingTest {
     }
 
     /**
-     * What a dispatch produced: a response, or the throwable that escaped.
+     * What a dispatch produced. THREE outcomes, and they are not variations of each other.
      *
-     * Both are legitimate for a database-touching operation, and which one appears is the module's
-     * choice rather than this test's: `web/BookmarkExceptionHandler.kt:95-99` records that there is
-     * deliberately NO catch-all handler, because an unexpected failure must escape
-     * `DispatcherServlet.service` so compat can hand it to Ring's `raise` and the retained
-     * `catch-api-exceptions` produces the identical 500. So the outcome type is not asserted; what
-     * is asserted is that the route was reached.
+     *  - **Answered** -- a [HostResponse]. The module served the request.
+     *  - **Failed** -- a throwable escaped. Legitimate for a database-touching operation, and which
+     *    of the two appears is the module's choice rather than this test's:
+     *    `web/BookmarkExceptionHandler.kt:95-99` records that there is deliberately NO catch-all
+     *    handler, because an unexpected failure must escape `DispatcherServlet.service` so compat can
+     *    hand it to Ring's `raise` and the retained `catch-api-exceptions` produces the identical 500.
+     *    So for those the outcome type is not asserted; what is asserted is that the route was reached.
+     *  - **Declined** -- `handle` returned `null` and nothing was thrown. The module is saying it does
+     *    not serve this request, so the host's own routing continues past it: compat answers
+     *    `(respond nil)` and synthesizes nothing, and the client's answer comes from the host's
+     *    terminal 404 (`src/metabase/api_routes/routes.clj:150-153`). This is a normal, expected
+     *    result for a request outside the four published operations, and it is modelled explicitly
+     *    rather than as "no response" because conflating it with a failure would let a module that
+     *    declines EVERYTHING look like a module whose dispatcher merely threw.
      */
     private class DispatchOutcome(val response: HostResponse?, val failure: Throwable?) {
 
-        /** True when the module answered rather than failing. */
+        /** True when the module answered rather than declining or failing. */
         val answered: Boolean get() = response != null
 
-        /** The status, or `null` when the dispatch threw. */
+        /** True when the module declined the request: no response, and nothing thrown. */
+        val declined: Boolean get() = response == null && failure == null
+
+        /** The status, or `null` when the dispatch was declined or threw. */
         val status: Int? get() = response?.status
 
-        override fun toString(): String =
-            response?.let { "response(status=${it.status}, bodyBytes=${it.body?.size ?: "null"})" }
-                ?: "failure(${failure?.javaClass?.name}: ${failure?.message})"
+        override fun toString(): String = when {
+            response != null -> "response(status=${response.status}, bodyBytes=${response.body?.size ?: "null"})"
+            failure != null -> "failure(${failure.javaClass.name}: ${failure.message})"
+            else -> "declined(handle returned null, so the host's routing continues)"
+        }
     }
 
     /** A `groupId:artifactId:version` coordinate, as `modules.properties` states it. */
@@ -1210,6 +1248,9 @@ class ModulePackagingTest {
      * `RingEntryPoint`'s dispatch handler uses (`RingEntryPoint.kt:781`), at the same call-site shape
      * -- so this drives the module exactly as production does, minus the Ring conversion that
      * `RingTypes` owns and `BookmarkCrossEndpointTest` exercises end to end.
+     *
+     * `handle` returns `HostResponse?`, so a `null` return is carried through as a DECLINED outcome
+     * rather than flattened into the failure case; see [DispatchOutcome].
      */
     private fun dispatch(method: String, pathInfo: String, body: String? = null): DispatchOutcome =
         try {
@@ -1264,11 +1305,18 @@ class ModulePackagingTest {
                     "-- or answer a server error. It answered ${outcome.status}. Outcome was $outcome."
             )
         } else {
+            val failure = outcome.failure
+                ?: fail(
+                    "$description was DECLINED -- `handle` returned null -- so it never reached the " +
+                        "dispatcher at all. A published operation must never be declined: the ownership " +
+                        "check in `BookmarksModule.handle` and the `operations` list it derives from have " +
+                        "diverged from the controller's mappings."
+                )
             assertTrue(
-                carriesDataSourceSentinel(outcome.failure!!),
+                carriesDataSourceSentinel(failure),
                 "$description failed with something other than the refused connection, so the failure " +
                     "does not establish that the repository was reached. Expected the sentinel " +
-                    "\"$DATA_SOURCE_SENTINEL\" somewhere in the cause chain of ${outcome.failure}."
+                    "\"$DATA_SOURCE_SENTINEL\" somewhere in the cause chain of $failure."
             )
         }
     }
@@ -1293,6 +1341,37 @@ class ModulePackagingTest {
             0,
             explodingDataSource.acquisitionAttempts,
             "$description must not ask the host DataSource for a connection."
+        )
+    }
+
+    /**
+     * Asserts the module DECLINED [outcome] and that nothing downstream of the ownership check ran.
+     *
+     * The two side-effect assertions are what make "the dispatcher never saw it" observable rather
+     * than merely stated. The `DataSource` one is the load-bearing half: Spring WebMVC maps `HEAD`
+     * onto a `GET` handler by default, so a dispatched `HEAD /` would run the list controller and its
+     * union query, and this exploding `DataSource` would count the attempt. Zero attempts is therefore
+     * proof the request stopped before the `DispatcherServlet`, not just that it produced no response.
+     */
+    private fun assertDeclinedWithoutSideEffects(outcome: DispatchOutcome, description: String) {
+        assertTrue(
+            outcome.declined,
+            "$description must be DECLINED -- `handle` must return null so compat answers `(respond " +
+                "nil)` and the host's routing continues to its own terminal 404 " +
+                "(`src/metabase/api_routes/routes.clj:150-153`). Any response here, and any escaping " +
+                "failure, is an answer the retained stack does not produce for this request. Outcome " +
+                "was $outcome."
+        )
+        assertEquals(
+            emptyList(),
+            recordingFacade.calls.toList(),
+            "$description was declined, so it must not have reached the boundary facade."
+        )
+        assertEquals(
+            0,
+            explodingDataSource.acquisitionAttempts,
+            "$description was declined, so no connection may have been requested. A non-zero count " +
+                "means the request reached a controller before being turned away."
         )
     }
 
@@ -1390,7 +1469,16 @@ class ModulePackagingTest {
             provider.operations,
             "The published operations are what ScopeGuard matches against per request, so an omission " +
                 "does not merely leave an endpoint undocumented -- it silently drops the OAuth scope " +
-                "check `defendpoint` applies today (src/metabase/api/macros.clj:654,661)."
+                "check `defendpoint` applies today (src/metabase/api/macros.clj:654,661). The parameter " +
+                "patterns are part of that: dropping one widens the guard past the retained route, " +
+                "which is the divergence backend/bookmarks/PARITY.md §10.9 records as closed by " +
+                "publishing them."
+        )
+        assertEquals(
+            4,
+            provider.operations.size,
+            "Four operations across three paths, and no more: the retained namespace declares exactly " +
+                "four `defendpoint` bodies (src/metabase/bookmarks/api.clj:37,48,64,80)."
         )
     }
 
@@ -1858,9 +1946,17 @@ class ModulePackagingTest {
             explodingDataSource.acquisitionAttempts,
             "A refused second init must do no work at all."
         )
-        val outcome = dispatch("GET", "/nope")
+        // A request the module OWNS, so this exercises the Spring context rather than the ownership
+        // check that precedes it: `POST /card/99999999999999999999` resolves the create mapping --
+        // `[1-9]\d*` admits the segment, only `Long` does not -- and is rejected at validation, which
+        // needs the handler mapping, the converters and the exception resolvers all still live. A
+        // declined request would prove nothing here, since declining happens before the dispatcher and
+        // would look identical over a context the second init had broken. `/card/abc` would now be
+        // exactly that declined request (`backend/bookmarks/PARITY.md` §10.8), which is why the id is
+        // the one shape the route admits and the handler still refuses.
+        val outcome = dispatch("POST", "/card/99999999999999999999")
         assertEquals(
-            HTTP_NOT_FOUND,
+            HTTP_BAD_REQUEST,
             outcome.status,
             "The module must still serve after a refused second init, which is what distinguishes 'the " +
                 "call was ignored' from 'the call left the module broken'. Outcome was $outcome."
@@ -2080,35 +2176,124 @@ class ModulePackagingTest {
         assertReachedTheDatabase(outcome, "PUT /ordering")
     }
 
+    /**
+     * A route parameter the retained route regex refuses is DECLINED by the shaded module, before the
+     * facade and before any statement.
+     *
+     * These three paths used to be asserted here as 400s, which was the shaded artifact's real
+     * behaviour and a REST parity break: `defendpoint` compiles the `{model}` enum and
+     * `ms/PositiveInt`'s `:api/regex` INTO the route (`src/metabase/api/macros.clj:179-205` and
+     * `:736-737`, via `src/metabase/api/common/internal.clj:34-64`), so the retained namespace
+     * handler matches nothing, answers `(respond nil)` (`src/metabase/api/macros.clj:773-775`) and the
+     * host's own 404 follows. `backend/bookmarks/PARITY.md` §10.8 carries the measurement of both
+     * legs; `BookmarkDifferentialResponseTest` carries the cross-leg assertion.
+     *
+     * What that test cannot show, and this one can, is that the decision is taken by the PACKAGED
+     * module -- in its own child loader, over its own shaded Spring, Jackson and Servlet versions --
+     * and that it is taken before anything downstream runs. The two side-effect assertions inside
+     * [assertDeclinedWithoutSideEffects] are the valuable half of the case this replaces and are kept
+     * verbatim: no facade call, and no connection asked of the exploding `DataSource`.
+     *
+     * The last row is the one that still reaches the controller's validation, so the pair is not
+     * "everything is declined now": `[1-9]\d*` constrains the shape of `{id}` and not its magnitude,
+     * so an id wider than `Long` matches the route on both legs and both refuse it in the handler
+     * layer with the same 400 envelope. It is asserted here because it is the only request that
+     * exercises the shaded artifact's binding, validation and exception-resolver chain without a
+     * database -- and because a fix that had over-narrowed the pattern would turn it into a decline.
+     */
     @TestFactory
-    @DisplayName("4.7 Request validation is answered by the module before the facade is consulted")
-    fun requestValidationIsAnsweredBeforeAnythingElse(): List<DynamicNode> = listOf(
-        "an unknown model" to "/bogus/1",
-        "a non-positive id" to "/card/0",
-        "a non-numeric id" to "/card/abc",
-    ).map { (description, path) ->
-        DynamicTest.dynamicTest("POST $path is a 400 with no facade call and no statement") {
+    @DisplayName("4.7 A refused route parameter is declined by the module, before the facade or a statement")
+    fun refusedRouteParametersAreDeclinedBeforeAnythingElse(): List<DynamicNode> = listOf(
+        RouteParameterCase("an unknown model", "/bogus/1", declined = true),
+        RouteParameterCase("a non-positive id", "/card/0", declined = true),
+        RouteParameterCase("a non-numeric id", "/card/abc", declined = true),
+        RouteParameterCase(
+            "an id wider than Long, which the route ADMITS",
+            "/card/99999999999999999999",
+            declined = false,
+        ),
+    ).map { case ->
+        val outcomeDescription = if (case.declined) "is declined" else "is a 400"
+        DynamicTest.dynamicTest("POST ${case.path} $outcomeDescription, with no facade call and no statement") {
             recordingFacade.reset()
             explodingDataSource.reset()
-            val outcome = dispatch("POST", path)
-            assertAnsweredWithoutSideEffects(outcome, HTTP_BAD_REQUEST, "POST $path ($description)")
+            val outcome = dispatch("POST", case.path)
+            val description = "POST ${case.path} (${case.description})"
+            if (case.declined) {
+                assertDeclinedWithoutSideEffects(outcome, description)
+            } else {
+                assertAnsweredWithoutSideEffects(outcome, HTTP_BAD_REQUEST, description)
+            }
         }
     }
 
+    /** One row of [refusedRouteParametersAreDeclinedBeforeAnythingElse]. */
+    private class RouteParameterCase(
+        val description: String,
+        val path: String,
+        /** True when the module must decline the request rather than answer it. */
+        val declined: Boolean,
+    )
+
+    /**
+     * A request outside the four published operations is DECLINED by the shaded module.
+     *
+     * `ScopeGuard` passes anything matching no published operation straight through to `handle`
+     * (`ModuleHandler.operations`), so what happens next is the MODULE'S decision -- and the faithful
+     * decision is to decline. `handle` returns `null`, compat answers `(respond nil)`, and the host's
+     * routing continues to whatever it has mounted after the route map, ending at its own
+     * `{:status 404, :body (deferred-tru "API endpoint does not exist.")}`
+     * (`src/metabase/api_routes/routes.clj:150-153`). That is exactly what the retained namespace does
+     * for the same request: `build-ns-handler` calls `(respond nil)` when clout matches nothing
+     * (`src/metabase/api/macros.clj:767-775`) and `compojure.core/routes`
+     * (`src/metabase/api/util/handlers.clj:65-71`) carries the nil onward.
+     *
+     * Asserted HERE, against the shaded artifact in its child loader, because this is the only place
+     * the decision is taken by the packaged module with its own Spring, Jackson and Servlet versions
+     * loaded. A module compiled against the parent's classpath could decline correctly while the
+     * shaded one did not -- for instance if a shaded auto-configuration registered a handler mapping
+     * the unshaded build does not have.
+     *
+     * `HEAD`, `OPTIONS` and `TRACE` are in the list for reasons stronger than parity. Spring maps
+     * `HEAD` onto a `GET` handler, so a dispatched `HEAD /` would run the list controller; `OPTIONS`
+     * would advertise the methods a path serves; and `TRACE` is answered with a `message/http` echo of
+     * the request, headers included -- which for the host's session cookie and API-key header is a
+     * disclosure the retained stack has no equivalent of. Declining before the dispatcher closes all
+     * three at once rather than one method at a time.
+     *
+     * The control at the end is not decoration: a matcher that declined EVERYTHING would satisfy every
+     * assertion above, so one request the module does own is issued to the same instance and must be
+     * answered.
+     */
     @Test
-    @DisplayName("4.7 The module answers an unmatched path and an unmatched method itself")
-    fun theModuleOwnsItsOwnAnswerForAnUnmatchedPathOrMethod() {
-        // `ScopeGuard` passes anything matching no published operation straight through to `handle`
-        // (`ModuleHandler.operations`), so these answers are the MODULE'S, produced through the
-        // ordinary dispatch route rather than by a hand-written status. Which status each is belongs to
-        // `backend/bookmarks/PARITY.md`, which records the retained stack's own answer and the module's
-        // as a known, documented divergence; this file asserts only that the module answers -- and
-        // answers without reaching the facade or the database.
-        assertAnsweredWithoutSideEffects(dispatch("GET", "/nope"), HTTP_NOT_FOUND, "GET /nope")
+    @DisplayName("4.7 A request outside the four operations is declined, and the dispatcher never sees it")
+    fun theModuleDeclinesARequestOutsideItsPublishedOperations() {
+        listOf(
+            "an unknown path under the prefix" to Pair("GET", "/nope"),
+            "PATCH, which no operation publishes" to Pair("PATCH", "/"),
+            "an unsupported method on the item path" to Pair("GET", "/card/42"),
+            "an unsupported method on the ordering path" to Pair("POST", "/ordering"),
+            "HEAD on the list endpoint, which Spring would serve from the GET handler" to Pair("HEAD", "/"),
+            "OPTIONS on the list endpoint" to Pair("OPTIONS", "/"),
+            "TRACE, whose echo would carry the session header back" to Pair("TRACE", "/"),
+            "a literal segment is not a prefix test" to Pair("PUT", "/orderingX"),
+            "a trailing slash is an extra segment" to Pair("PUT", "/ordering/"),
+            "an extra segment below the item path" to Pair("POST", "/card/42/extra"),
+        ).forEach { (description, request) ->
+            val (method, pathInfo) = request
+            recordingFacade.reset()
+            explodingDataSource.reset()
+
+            assertDeclinedWithoutSideEffects(dispatch(method, pathInfo), "$method $pathInfo ($description)")
+        }
 
         recordingFacade.reset()
         explodingDataSource.reset()
-        assertAnsweredWithoutSideEffects(dispatch("PATCH", "/"), HTTP_METHOD_NOT_ALLOWED, "PATCH /")
+        assertAnsweredWithoutSideEffects(
+            dispatch("POST", "/card/99999999999999999999"),
+            HTTP_BAD_REQUEST,
+            "POST /card/99999999999999999999, a published operation the same instance must still ANSWER,"
+        )
     }
 
     // =============================================================================================
@@ -2232,11 +2417,18 @@ class ModulePackagingTest {
     }
 
     @Test
-    @DisplayName("The production mount serves an unmatched path from the packaged artifact, restoring the loader")
+    @DisplayName("The production mount declines an unmatched path from the packaged artifact, restoring the loader")
     fun theProductionMountDispatchesFromThePackagedArtifact() {
         // An unmatched path is chosen deliberately: `ScopeGuard` passes it straight through, so the
-        // module answers without a principal and without a database, and the assertion stays about
+        // module is reached without a principal and without a database, and the assertion stays about
         // PACKAGING rather than about behaviour the differential suite owns.
+        //
+        // It still exercises the WHOLE chain, which is the point of this region. `MountingRingHandler`
+        // resolves the mount before dispatching (`RingEntryPoint.kt:716`), and the mount is what
+        // performs discovery and calls `init` (`RingEntryPoint.kt:542`) -- so reaching the decline at
+        // all means the manifest key resolved to a coordinate, the coordinate to the shaded jar,
+        // `ServiceLoader` to the packaged provider, and the provider's Boot context started. A mount
+        // failure lands in `raise` instead, which the first assertion below reads.
         val responses = mutableListOf<Any?>()
         val failures = mutableListOf<Any?>()
         val respond = RingContinuation { value -> responses += value }
@@ -2257,21 +2449,26 @@ class ModulePackagingTest {
         assertEquals(
             emptyList(),
             failures.toList(),
-            "Nothing may reach Ring's failure continuation for an unmatched path: the module answers it. " +
-                "A mount failure -- a missing artifact, a provider problem, a malformed operation list -- " +
-                "arrives here instead, which is why this assertion is the first one to read."
+            "Nothing may reach Ring's failure continuation for an unmatched path: the module declines " +
+                "it, which is an ordinary result rather than an error. A mount failure -- a missing " +
+                "artifact, a provider problem, a malformed operation list -- arrives here instead, which " +
+                "is why this assertion is the first one to read."
         )
-        assertEquals(1, responses.size, "Exactly one response must be delivered. Got: ${responses.toList()}")
-        // Compared as a NUMBER, not as a boxed identity: the Ring status arrives as a `java.lang.Long`
-        // rather than an `Integer` -- Clojure's own numeric tower widens integral literals -- and
-        // `Long(404).equals(Integer(404))` is false. Verified rather than assumed; a reader who
-        // compares boxes here gets a failure whose message reads "expected 404 but was 404".
-        val status = (responses.single() as? ILookup)?.valAt(ClojureRuntime.keyword(null, "status"))
         assertEquals(
-            HTTP_NOT_FOUND,
-            (status as? Number)?.toInt(),
-            "The packaged module must answer the unmatched path itself, through the production chain. " +
-                "Response was ${responses.single()}"
+            1,
+            responses.size,
+            "Exactly one response must be delivered: `respond` is invoked once per request, and a " +
+                "decline is a `(respond nil)` rather than a silence. Got: ${responses.toList()}"
+        )
+        assertNull(
+            responses.single(),
+            "A path the packaged module does not serve must reach the host as `(respond nil)`, so " +
+                "`compojure.core/routes` (`src/metabase/api/util/handlers.clj:65-71`) carries the nil to " +
+                "the next handler and the host's terminal 404 answers it " +
+                "(`src/metabase/api_routes/routes.clj:150-153`) -- exactly as it does for the retained " +
+                "namespace, whose `build-ns-handler` calls `(respond nil)` when clout matches nothing " +
+                "(`src/metabase/api/macros.clj:767-775`). A Ring map here is a status the retained stack " +
+                "does not produce for this request. It was ${responses.single()}"
         )
     }
 

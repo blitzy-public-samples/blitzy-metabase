@@ -170,20 +170,68 @@ interface ModuleHandler {
      * lines 37, 48, 64 and 80 of `src/metabase/bookmarks/api.clj`:
      *
      * ```
-     * listOf("GET /", "POST /{model}/{id}", "DELETE /{model}/{id}", "PUT /ordering")
+     * listOf(
+     *     "GET /",
+     *     "POST /{model:card|dashboard|collection|document|exploration}/{id:[1-9][0-9]*}",
+     *     "DELETE /{model:card|dashboard|collection|document|exploration}/{id:[1-9][0-9]*}",
+     *     "PUT /ordering",
+     * )
      * ```
      *
-     * Format: an upper-case HTTP method, a single space, then a path pattern RELATIVE to
-     * [routePrefix] and beginning with `/`, exactly as [HostRequest.pathInfo] will present it.
-     * Variable segments are written as `{name}` placeholders. Matching is SEGMENT-WISE -- the
-     * pattern and the request path are split on `/` and compared segment by segment, with a
-     * placeholder matching any one non-empty segment -- and is deliberately not a regular
-     * expression over the whole string, so a pattern cannot accidentally match across a
-     * separator and a literal segment cannot accidentally be read as a character class.
+     * ### The grammar, in full
+     *
+     * An upper-case HTTP method of ASCII letters, a single space, then a path pattern RELATIVE
+     * to [routePrefix] and beginning with `/`, exactly as [HostRequest.pathInfo] will present
+     * it. The pattern carries no whitespace of its own and no empty segment, so neither a
+     * doubled nor a trailing `/` is a pattern. Matching is SEGMENT-WISE -- both sides are split
+     * on `/`, the segment counts must be equal, and each pair is compared on its own -- and is
+     * deliberately neither a regular expression over the whole string nor a prefix test, so a
+     * pattern cannot match across a separator and `/orderingX` cannot satisfy `/ordering`.
+     *
+     * A segment is one of exactly three forms:
+     *
+     *  - **a literal**, such as `ordering`, which must be equal, compared case-SENSITIVELY as
+     *    the host's own router compares it, and which carries no brace;
+     *  - **`{name}`**, which matches any ONE non-empty segment;
+     *  - **`{name:pattern}`**, which matches one segment that `pattern` matches WHOLE.
+     *
+     * In the third form `pattern` is a `java.util.regex` expression applied with
+     * `Matcher.matches`, so it is anchored at both ends and constrains the entire segment; no
+     * flag is set on it, so it is case-sensitive; and it is applied to the RAW, still
+     * percent-encoded segment, because that is the form the host's route rewrite produces
+     * (`src/metabase/api/util/handlers.clj:12-25`) and the form the retained router matches
+     * against. It may contain neither brace nor whitespace -- the outer braces delimit the
+     * segment, and a nested one would make the published string ambiguous to read and to parse
+     * -- so a repetition count such as `{2,3}` is written out instead, as `[0-9][0-9]?`.
+     *
+     * A specification that breaks any of those rules, or whose `pattern` does not compile, is
+     * rejected where it is read, with a message naming the offending string and the reason: an
+     * operation nothing can match would silently lose the scope check its retained endpoint has
+     * today, and an operation that matches too much invents an answer the retained router never
+     * gives.
      *
      * The list must be a constant, complete and non-empty. It is read before any request is
      * served, and an operation omitted from it is not merely undocumented: it silently loses
      * the scope check described below.
+     *
+     * ### Why the `{name:pattern}` form exists
+     *
+     * Because a module whose retained counterpart CONSTRAINED a route parameter has no other
+     * way to publish that constraint, and without it the guard below claims requests the module
+     * declines. `defendpoint` does not route on segment shape and leave the parameters to
+     * validation: it INFERS a Clout route regex from the same route-params schema
+     * (`inferred-route-regexes`, `src/metabase/api/macros.clj:179-205`, via `->matching-regex`,
+     * `src/metabase/api/common/internal.clj:34-64`) and compiles the route with it
+     * (`clout/route-compile`, `src/metabase/api/macros.clj:736-737`). So on the retained side
+     * `POST /api/bookmark/bogus/1` matches no route at all, reaches no per-endpoint middleware,
+     * and is answered by the host's own 404 -- and a `{model}` published without its pattern
+     * would have the guard scope-check a request the module then declines, which is the
+     * granularity defect below at one segment's remove.
+     *
+     * Publishing the pattern is therefore how a module keeps the two matchers in agreement: the
+     * guard holds the request to exactly what the module published, and the module reads the
+     * same strings for its own ownership decision, so neither can be narrowed without the
+     * other.
      *
      * ### Consumer 1 -- the scope guard, and why the granularity matters
      *
@@ -198,18 +246,28 @@ interface ModuleHandler {
      * It re-applies it PER MATCHED OPERATION, against this list, which is the detail that is
      * easy to get wrong. The retained middleware runs only after an operation has matched
      * ("Scope goes last", `src/metabase/api/macros.clj:669`), so today a scoped token asking
-     * for an unknown path under the prefix -- or a known path with an unsupported method --
-     * falls through to the router's own 404 or 405. A guard wrapped around the whole prefix
-     * would answer 403 instead, changing observable behaviour for exactly the callers the
-     * control exists to constrain. So: a request matching an entry here is scope-checked, and
-     * anything unmatched is passed straight through to [handle] so the module answers as the
-     * retained implementation does.
+     * for an unknown path under the prefix -- or a known path with an unsupported method, or a
+     * route parameter the inferred regex refuses -- falls through to the router's own 404 or
+     * 405. A guard wrapped around the whole prefix would answer 403 instead, changing
+     * observable behaviour for exactly the callers the control exists to constrain, and a guard
+     * that read `{name}` where the retained route carried a pattern would do the same thing on
+     * a narrower set of paths. So: a request matching an entry here -- pattern included -- is
+     * scope-checked, and anything unmatched is passed straight through to [handle] so the
+     * module answers as the retained implementation does.
      *
      * ### Consumer 2 -- the OpenAPI description
      *
      * The operation set is what the documentation wrapper needs in order to describe the
      * module; [openApiSpec] must describe the same operations this list names, and the two
      * drifting apart is a documented contract that no longer matches the served one.
+     *
+     * "The same operations" means the same methods and the same paths, not the same spelling.
+     * OpenAPI templates a path parameter as `{name}` and carries its constraint in the
+     * parameter's own `schema`, so there is no `{name:pattern}` form to mirror: a published
+     * `"POST /{model:card|dashboard}/{id:[1-9][0-9]*}"` is documented as the path
+     * `/{model}/{id}` with an `enum` on `model` and a positive-integer `schema` on `id`. The
+     * pattern here and the schema there describe one constraint in the two vocabularies their
+     * consumers speak.
      */
     val operations: List<String>
 
@@ -308,10 +366,49 @@ interface ModuleHandler {
      * error handling makes of it, which is not the response body the differential parity
      * suite compares against. Map the outcome and return it.
      *
+     * ### 4. Return `null` for a request this module does not serve
+     *
+     * `null` is NOT an error and not a 404: it means "no response", and it is how a module
+     * declines a request so that the host's own routing continues past it. Compat converts it
+     * into `(respond nil)` and nothing else -- no status is synthesized anywhere in this port.
+     *
+     * That is the retained behaviour, exactly. A `defendpoint` namespace whose route table
+     * matches neither the method nor the path calls `(respond nil)`
+     * (`src/metabase/api/macros.clj:767-775`), the route map does the same for an unknown
+     * prefix (`src/metabase/api/util/handlers.clj:18-25`), and because the host composes these
+     * with `compojure.core/routes` (`src/metabase/api/util/handlers.clj:65-71`) a `nil`
+     * response falls through to the next handler in the chain. What eventually answers is the
+     * host's own terminal handler -- `{:status 404, :body (deferred-tru "API endpoint does not
+     * exist.")}` (`src/metabase/api_routes/routes.clj:150-153`) -- after any handler mounted
+     * between the two has had its turn, which in a development build includes
+     * `dev.api.routes`. A module that manufactured its own 404 would skip those handlers,
+     * hardcode a body the host localizes, and answer a status the retained stack never
+     * produces for this case; a module that manufactured a 405 would answer a status the
+     * retained stack produces NOWHERE, since its dispatch is keyed on the method and a
+     * method miss is simply a miss.
+     *
+     * So a module must decide ownership BEFORE it dispatches, matching the request's method
+     * and relative path against the operations it publishes in [operations], and return `null`
+     * on a miss. Getting this wrong is not a cosmetic difference: a web framework left to
+     * answer an unmatched request of its own accord will also volunteer whatever it does for
+     * `HEAD`, `OPTIONS` and `TRACE`, and `TRACE` in particular echoes the request -- headers
+     * included -- back to the caller, which for the host's session cookie and API-key headers
+     * is a disclosure the retained stack does not have (AAP 0.2.4's frozen wire format).
+     *
+     * **Deviation from the AAP, recorded deliberately.** AAP 0.4.5 sketches this member as
+     * returning a non-null [HostResponse]. It is nullable here because the frozen wire format
+     * the same AAP mandates cannot be reproduced otherwise: fall-through is a *response-less*
+     * outcome in the host's Ring contract and there is no [HostResponse] value that encodes
+     * it. The JVM descriptor is unchanged -- Kotlin nullability is an annotation, not a type in
+     * the signature -- so the frozen ABI and the parent-first single-class property above are
+     * unaffected, and an existing implementation that never returns `null` keeps its exact
+     * behaviour.
+     *
      * @param request the inbound request; single-use, and its body is readable once.
-     * @return the response to send, never `null`.
+     * @return the response to send, or `null` to decline the request and let the host's
+     *   routing continue past this module. Never `null` for a request this module owns.
      */
-    fun handle(request: HostRequest): HostResponse
+    fun handle(request: HostRequest): HostResponse?
 
     /**
      * Describe this module's operations as an OpenAPI fragment.

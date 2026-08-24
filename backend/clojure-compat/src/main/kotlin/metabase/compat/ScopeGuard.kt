@@ -35,6 +35,33 @@
  * check at all: it falls through to the router's own 404 or 405. This guard reproduces
  * that by matching first and guarding second (AAP 0.5.2).
  *
+ * THE SAME ARGUMENT, ONE SEGMENT DEEPER: ROUTE PARAMETERS
+ * -------------------------------------------------------------------------------------
+ * The matched-first rule is not satisfied by matching the SHAPE of a path. `defendpoint`
+ * does not route on shape and leave the path parameters to validation: it infers a Clout
+ * route regex from the same route-params schema (`inferred-route-regexes`,
+ * `src/metabase/api/macros.clj:179-205`, via `->matching-regex`,
+ * `src/metabase/api/common/internal.clj:34-64`) and compiles the route with it
+ * (`clout/route-compile`, `:736-737`). `Models` becomes
+ * `card|dashboard|collection|document|exploration` and `ms/PositiveInt` contributes its own
+ * explicit `:api/regex`, `[1-9]\d*` (`src/metabase/util/malli/schema.clj:138-146`). So
+ * `POST /api/bookmark/bogus/1` and `DELETE /api/bookmark/card/0` match NO retained route:
+ * `find-matching-handler` finds nothing, the namespace handler calls `(respond nil)`
+ * (`:773-775`), and the host's own 404 answers without any per-endpoint middleware having
+ * run.
+ *
+ * A guard that treated every `{parameter}` as any one non-empty segment therefore claimed
+ * those requests, applied `ensure-scopes-checked` to them, and answered 403 to a
+ * restricted-scope token where the retained router answers 404 -- the prefix-wide defect
+ * above at one segment's remove, and measured as exactly that on both legs. It is closed by
+ * the grammar rather than by a second matcher: an operation may publish
+ * `{name:pattern}`, [Operation.parse] compiles the pattern once, and [Operation.matches]
+ * holds the segment to the whole of it. The module publishes the constraint its retained
+ * counterpart compiled into the route, so the guard matches no more than that route does and
+ * the two cannot be narrowed independently. `ModuleHandler.operations` states the grammar
+ * from the module's side; `backend/bookmarks/PARITY.md` §10.9 records the measurement that
+ * required it.
+ *
  * THE VAR, AND ITS EASILY CONFUSED SIBLING
  * -------------------------------------------------------------------------------------
  * `src/metabase/api/macros/scope.clj` defines two middlewares and this file must apply the
@@ -93,6 +120,7 @@ import clojure.lang.AFn
 import clojure.lang.IFn
 import clojure.lang.ILookup
 import clojure.lang.Named
+import java.util.regex.PatternSyntaxException
 
 /**
  * Re-applies the retained `ensure-scopes-checked` middleware to a mounted module handler,
@@ -210,6 +238,23 @@ public object ScopeGuard {
     private const val PLACEHOLDER_CLOSE: Char = '}'
 
     /**
+     * Separator between a variable segment's name and its optional pattern, as in
+     * `{id:[1-9][0-9]*}`.
+     *
+     * The FIRST occurrence divides the two, so a name cannot contain one and a pattern may
+     * contain as many as a regular expression needs.
+     */
+    private const val PLACEHOLDER_PATTERN_SEPARATOR: Char = ':'
+
+    /**
+     * The shortest a variable segment can be: the two delimiters, as in `{}`.
+     *
+     * A shorter one is unclosed, which is a different fault with a different message; `{}`
+     * itself is closed and is rejected one step later, for naming no parameter.
+     */
+    private const val MINIMUM_VARIABLE_LENGTH: Int = 2
+
+    /**
      * Wraps [handler] so that a request matching one of [operations] is scope-checked by
      * the retained middleware, and anything unmatched is passed through untouched.
      *
@@ -234,8 +279,10 @@ public object ScopeGuard {
      * from the module's side -- the list must be constant, complete and non-empty.
      *
      * @param operations the module's published operations, each `"<METHOD>
-     *   <relative-path-pattern>"`, for example `"POST /{model}/{id}"`. See
-     *   [ModuleHandler.operations] and [Operation.parse] for the exact grammar.
+     *   <relative-path-pattern>"`, for example `"GET /"`, `"POST /{model}/{id}"` or, with the
+     *   route parameters constrained as the retained route constrains them,
+     *   `"POST /{model:card|dashboard}/{id:[1-9][0-9]*}"`. See [ModuleHandler.operations] and
+     *   [Operation.parse] for the exact grammar.
      * @param handler the mounted module handler to guard; invoked with the request
      *   unchanged, on the calling thread.
      * @return a three-arity Ring handler applying the guard per matched operation.
@@ -256,8 +303,9 @@ public object ScopeGuard {
      * Instances are immutable, thread-safe and produced only by [parse]. The type is public
      * so that the matching rules below can be asserted directly, with no Clojure runtime
      * and no Metabase namespace in sight -- the four bookmarks operations against `"/"`,
-     * `"/ordering"`, `"/card/42"`, `"/card/42/extra"`, `"/orderingX"`, `"/ordering/"` and a
-     * `PATCH` on a known path, where the last four must all be unmatched.
+     * `"/ordering"`, `"/card/42"`, `"/card/42/extra"`, `"/orderingX"`, `"/ordering/"`,
+     * `"/bogus/1"`, `"/card/0"` and a `PATCH` on a known path, where everything after
+     * `"/card/42"` must be unmatched.
      *
      * @property method the upper-cased HTTP method this operation serves.
      * @property pattern the relative path pattern exactly as published, for diagnostics.
@@ -265,7 +313,7 @@ public object ScopeGuard {
     public class Operation private constructor(
         public val method: String,
         public val pattern: String,
-        private val segments: List<String>,
+        private val segments: List<SegmentMatcher>,
     ) {
 
         /**
@@ -283,19 +331,24 @@ public object ScopeGuard {
          * ### Path comparison is SEGMENT-WISE, and that is load-bearing
          *
          * Both sides are split on `/`, the segment counts must be equal, a literal segment
-         * must be equal (case-sensitively, as the retained router compares it), and a
-         * `{name}` segment matches any ONE non-empty segment. Neither a regular expression
-         * over the whole string nor a `startsWith` prefix test is used, and the difference
-         * is observable:
+         * must be equal (case-sensitively, as the retained router compares it), a `{name}`
+         * segment matches any ONE non-empty segment, and a `{name:pattern}` segment matches
+         * one segment that `pattern` matches WHOLE. Neither a regular expression over the
+         * whole string nor a `startsWith` prefix test is used, and the difference is
+         * observable -- the alternation is elided as `…` below only to keep the table
+         * readable, and is the five bookmark kinds:
          *
-         * | Pattern             | Path               | Result   | Why                          |
-         * |---------------------|--------------------|----------|------------------------------|
-         * | `/`                 | `/`                | match    | both have zero segments      |
-         * | `/ordering`         | `/ordering`        | match    | literal segment              |
-         * | `/{model}/{id}`     | `/card/42`         | match    | two placeholders             |
-         * | `/{model}/{id}`     | `/card/42/extra`   | NO match | three segments against two   |
-         * | `/ordering`         | `/orderingX`       | NO match | literal is not a prefix test |
-         * | `/ordering`         | `/ordering/`       | NO match | trailing slash adds a segment|
+         * | Pattern                        | Path             | Result   | Why                        |
+         * |--------------------------------|------------------|----------|----------------------------|
+         * | `/`                            | `/`              | match    | both have zero segments    |
+         * | `/ordering`                    | `/ordering`      | match    | literal segment            |
+         * | `/{model:…}/{id:[1-9][0-9]*}`  | `/card/42`       | match    | both patterns satisfied    |
+         * | `/{model:…}/{id:[1-9][0-9]*}`  | `/card/42/extra` | NO match | three segments against two |
+         * | `/{model:…}/{id:[1-9][0-9]*}`  | `/bogus/1`       | NO match | `bogus` is not in the enum  |
+         * | `/{model:…}/{id:[1-9][0-9]*}`  | `/card/0`        | NO match | `{id}` admits no `0` first  |
+         * | `/{model:…}/{id:[1-9][0-9]*}`  | `/CARD/1`        | NO match | patterns do not fold case  |
+         * | `/ordering`                    | `/orderingX`     | NO match | not a prefix test          |
+         * | `/ordering`                    | `/ordering/`     | NO match | trailing slash adds one    |
          *
          * The trailing-slash decision is deliberate and is the faithful one: the retained
          * routes are Compojure/Clout patterns, which would not have matched `/ordering/`
@@ -303,6 +356,13 @@ public object ScopeGuard {
          * the same 404 it gets today -- rather than being scope-checked as though it had
          * matched. A prefix test would have accepted both `/orderingX` and `/ordering/`,
          * over-applying the guard to requests the retained implementation never guarded.
+         *
+         * The parameter rows are the same argument at one segment's remove, and the file
+         * header records the measurement that put them there: Clout compiles the inferred
+         * parameter regex INTO the route, so a request the regex refuses matches nothing at
+         * all and no per-endpoint middleware runs on it. Holding the segment to the pattern
+         * the module published is what keeps this guard from claiming such a request and
+         * answering 403 where the retained router answers its own 404.
          *
          * The root operation `GET /` is the case worth stating explicitly: the host's
          * `split-path` returns `[path "/"]` when the path has no second slash
@@ -329,22 +389,50 @@ public object ScopeGuard {
         private fun matchesPath(requestPath: String): Boolean {
             val requestSegments = splitSegments(requestPath) ?: return false
             return requestSegments.size == segments.size &&
-                segments.indices.all { index -> segmentMatches(segments[index], requestSegments[index]) }
+                segments.indices.all { index -> segments[index].matches(requestSegments[index]) }
         }
 
         /**
-         * A placeholder matches any single non-empty segment; a literal must be equal.
+         * One segment of a published pattern, compiled: a literal to be equalled, or a
+         * parameter to be matched against the pattern it published, if it published one.
          *
-         * The non-empty requirement is what stops `//42` from satisfying `/{model}/{id}`
-         * with an empty model, which would then reach the module as a request the retained
-         * router would never have routed.
+         * Produced only by [parse], which has already validated the grammar and compiled
+         * [parameterPattern], so nothing here can fail and no request pays for parsing.
+         * Immutable, and `Regex` is itself thread-safe for matching, so one instance serves
+         * every request.
+         *
+         * @property published the segment exactly as the operation string published it, both
+         *   for diagnostics and as the comparand for a literal.
+         * @property parameter true for a `{name}` or `{name:pattern}` segment.
+         * @property parameterPattern the compiled pattern of a `{name:pattern}` segment;
+         *   `null` for a literal and for a bare `{name}`, which the grammar leaves total.
          */
-        private fun segmentMatches(patternSegment: String, requestSegment: String): Boolean =
-            if (isPlaceholder(patternSegment)) {
-                requestSegment.isNotEmpty()
-            } else {
-                patternSegment == requestSegment
+        private class SegmentMatcher(
+            private val published: String,
+            private val parameter: Boolean,
+            private val parameterPattern: Regex?,
+        ) {
+
+            /**
+             * True when [requestSegment] -- one raw segment of the request's relative path --
+             * is what this segment accepts.
+             *
+             * A literal must be equal. A parameter with a pattern must satisfy the WHOLE of
+             * it: [Regex.matches] is `Matcher.matches`, which is how Clout applies the regex
+             * it compiled into the route, so neither side accepts a partial match. A
+             * parameter without a pattern accepts any single non-empty segment, which is what
+             * stops `//42` from satisfying `/{model}/{id}` with an empty model -- a request
+             * the retained router would never have routed either.
+             */
+            fun matches(requestSegment: String): Boolean = when {
+                !parameter -> published == requestSegment
+                parameterPattern != null -> parameterPattern.matches(requestSegment)
+                else -> requestSegment.isNotEmpty()
             }
+
+            /** The published form, so an operation's diagnostics round-trip to what it published. */
+            override fun toString(): String = published
+        }
 
         public companion object {
 
@@ -354,17 +442,24 @@ public object ScopeGuard {
              * ### Grammar, enforced rather than assumed
              *
              * An HTTP method of ASCII letters only, a space, then a path pattern that
-             * begins with `/`, contains no whitespace of its own, has no empty segment --
-             * which rules out both `//` and a trailing slash -- and whose variable segments
-             * are complete `{name}` forms with a non-empty name. Literal segments may not
-             * contain a brace, so `{model` or `mo{del}` is rejected as the typo it is
-             * rather than being matched literally and never matching anything. Whitespace
-             * around the whole string, and around the pattern after the first space, is
-             * trimmed rather than rejected: a published list is authored by hand and a
-             * stray space is not a routing difference.
+             * begins with `/`, contains no whitespace of its own and has no empty segment --
+             * which rules out both `//` and a trailing slash. Each segment is a literal
+             * carrying no brace, a `{name}` form with a non-empty name, or a
+             * `{name:pattern}` form with a non-empty name and a pattern that compiles. So
+             * `{model` or `mo{del}` is rejected as the typo it is rather than being matched
+             * literally and never matching anything, `{}` and `{id:}` are rejected for
+             * naming nothing and constraining nothing, and `{id:[}` is rejected because its
+             * pattern is not a regular expression. Whitespace around the whole string, and
+             * around the pattern after the first space, is trimmed rather than rejected: a
+             * published list is authored by hand and a stray space is not a routing
+             * difference.
              *
-             * The method is upper-cased here, once, so no allocation happens per request
-             * and [matches] can compare without normalising the pattern side.
+             * Two things are done once, here, rather than per request. The method is
+             * upper-cased, so [matches] can compare without normalising the pattern side.
+             * And every `{name:pattern}` is COMPILED, so a request pays one
+             * `Matcher.matches` and no parsing at all -- and an expression that does not
+             * compile is reported at mount time instead of on the first request that
+             * happens to reach that segment.
              *
              * ### Why a malformed entry throws rather than being skipped
              *
@@ -376,7 +471,7 @@ public object ScopeGuard {
              * @param specification the published operation string.
              * @return the parsed operation.
              * @throws IllegalArgumentException if [specification] does not satisfy the
-             *   grammar above; the message quotes the offending string.
+             *   grammar above; the message quotes the offending string and gives the reason.
              */
             public fun parse(specification: String): Operation {
                 val trimmed = specification.trim()
@@ -402,15 +497,11 @@ public object ScopeGuard {
                             "trailing '$PATH_SEPARATOR' is a routable pattern",
                     )
                 }
-                require(segments.all(::isWellFormedSegment)) {
-                    malformed(
-                        specification,
-                        "the path pattern \"$pattern\" has a malformed segment: a variable segment is " +
-                            "written \"${PLACEHOLDER_OPEN}name$PLACEHOLDER_CLOSE\" and a literal segment " +
-                            "carries no brace",
-                    )
-                }
-                return Operation(method, pattern, segments)
+                return Operation(
+                    method,
+                    pattern,
+                    segments.map { segment -> matcherFor(specification, segment) },
+                )
             }
 
             /**
@@ -430,17 +521,119 @@ public object ScopeGuard {
                     null
                 }
 
-            /** A complete `{name}` form, as [parse] has already validated. */
-            private fun isPlaceholder(segment: String): Boolean =
-                segment.startsWith(PLACEHOLDER_OPEN) && segment.endsWith(PLACEHOLDER_CLOSE)
+            /**
+             * Validates one already-non-empty segment and compiles it into a matcher.
+             *
+             * A segment that opens with `{` is a variable segment and is held to that form;
+             * anything else is a literal. Splitting on the opening brace rather than on the
+             * presence of a brace anywhere is what makes `mo{del}` a rejected literal rather
+             * than a variable segment with a strange name.
+             */
+            private fun matcherFor(specification: String, segment: String): SegmentMatcher =
+                if (segment.startsWith(PLACEHOLDER_OPEN)) {
+                    variableMatcher(specification, segment)
+                } else {
+                    literalMatcher(specification, segment)
+                }
 
-            /** A well-formed `{name}` placeholder, or a literal carrying no brace. */
-            private fun isWellFormedSegment(segment: String): Boolean = when {
-                segment.startsWith(PLACEHOLDER_OPEN) ->
-                    segment.endsWith(PLACEHOLDER_CLOSE) &&
-                        segment.length > 2 &&
-                        hasNoBrace(segment.substring(1, segment.length - 1))
-                else -> hasNoBrace(segment)
+            /** A literal segment: it must carry no brace, and it matches only itself. */
+            private fun literalMatcher(specification: String, segment: String): SegmentMatcher {
+                require(hasNoBrace(segment)) {
+                    malformed(
+                        specification,
+                        "the literal segment \"$segment\" carries a brace: a variable segment is written " +
+                            "\"${PLACEHOLDER_OPEN}name$PLACEHOLDER_CLOSE\" or " +
+                            "\"${PLACEHOLDER_OPEN}name${PLACEHOLDER_PATTERN_SEPARATOR}pattern" +
+                            "$PLACEHOLDER_CLOSE\" and must open the segment",
+                    )
+                }
+                return SegmentMatcher(segment, parameter = false, parameterPattern = null)
+            }
+
+            /**
+             * A variable segment: `{name}`, or `{name:pattern}` with the pattern compiled.
+             *
+             * The name is everything up to the FIRST separator, so a name cannot contain one
+             * and a pattern may contain as many as it needs. Neither part may contain a
+             * brace: the outer pair delimits the segment, so a nested one would make the
+             * published string ambiguous -- which is why a repetition count is written out as
+             * `[0-9][0-9]?` rather than as `[0-9]{1,2}`.
+             */
+            private fun variableMatcher(specification: String, segment: String): SegmentMatcher {
+                require(segment.length >= MINIMUM_VARIABLE_LENGTH && segment.endsWith(PLACEHOLDER_CLOSE)) {
+                    malformed(
+                        specification,
+                        "the variable segment \"$segment\" is not closed with " +
+                            "'$PLACEHOLDER_CLOSE'",
+                    )
+                }
+                val declaration = segment.substring(1, segment.length - 1)
+                require(hasNoBrace(declaration)) {
+                    malformed(
+                        specification,
+                        "the variable segment \"$segment\" contains a nested brace: neither a parameter " +
+                            "name nor its pattern may carry one, so a repetition count is written out " +
+                            "(\"[0-9][0-9]?\" rather than \"[0-9]{1,2}\")",
+                    )
+                }
+                val separatorIndex = declaration.indexOf(PLACEHOLDER_PATTERN_SEPARATOR)
+                val name = if (separatorIndex < 0) declaration else declaration.substring(0, separatorIndex)
+                require(name.isNotEmpty()) {
+                    malformed(
+                        specification,
+                        "the variable segment \"$segment\" names no parameter: write " +
+                            "\"${PLACEHOLDER_OPEN}name$PLACEHOLDER_CLOSE\" for any one non-empty segment",
+                    )
+                }
+                val expression =
+                    if (separatorIndex < 0) null else declaration.substring(separatorIndex + 1)
+                val compiled = expression?.let { pattern ->
+                    compiled(specification, segment, name, pattern)
+                }
+                return SegmentMatcher(segment, parameter = true, parameterPattern = compiled)
+            }
+
+            /**
+             * Compiles a `{name:pattern}` segment's pattern, once.
+             *
+             * An empty pattern is a malformed specification rather than a silently
+             * unconstrained parameter: `{id:}` reads as a constraint and would behave as
+             * none, and the author who wrote it meant one of the two things the grammar can
+             * express. An expression the regex engine rejects is malformed for the same
+             * reason -- the alternative is a segment that matches nothing, which takes an
+             * endpoint out of service and reports it as a 404.
+             *
+             * `PatternSyntaxException` is itself an `IllegalArgumentException`, so it would
+             * already have surfaced as one; it is wrapped so that the message names the
+             * published specification -- which the engine's own message cannot -- and kept as
+             * the cause so the engine's description of the syntax error is not lost.
+             */
+            private fun compiled(
+                specification: String,
+                segment: String,
+                name: String,
+                expression: String,
+            ): Regex {
+                require(expression.isNotEmpty()) {
+                    malformed(
+                        specification,
+                        "the variable segment \"$segment\" declares an empty pattern for \"$name\": write " +
+                            "\"$PLACEHOLDER_OPEN$name$PLACEHOLDER_CLOSE\" for any one non-empty segment, or " +
+                            "give a pattern",
+                    )
+                }
+                return try {
+                    Regex(expression)
+                } catch (invalid: PatternSyntaxException) {
+                    throw IllegalArgumentException(
+                        malformed(
+                            specification,
+                            "the pattern \"$expression\" of \"$segment\" is not a regular expression: " +
+                                "${invalid.description} at index ${invalid.index}",
+                        ),
+                        invalid,
+                    )
+                }
             }
 
             /** True when [text] contains neither placeholder delimiter. */

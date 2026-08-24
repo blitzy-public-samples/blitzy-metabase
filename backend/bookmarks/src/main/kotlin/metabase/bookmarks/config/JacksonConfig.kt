@@ -3,12 +3,17 @@
  *  JacksonConfig — the mapper configuration that freezes the JSON contract
  * ============================================================================
  *
- *  Two settings, and a long list of settings deliberately NOT made. That ratio
+ *  Three settings, and a long list of settings deliberately NOT made. That ratio
  *  is the point of this file: the four `/api/bookmark` operations must answer
  *  byte-for-byte what the retained Clojure endpoints answer today, and almost
  *  every knob a mapper offers would change that. AAP §0.2.4 freezes the wire
  *  format; AAP §0.10.2 measures it exactly — the complete top-level key set,
  *  with no key added, dropped or renamed, and the JSON type of every value.
+ *
+ *  Two of the three are additions; the third is a REMOVAL of a Jackson default
+ *  that quietly accepts input the retained schema rejects. A coercion that turns
+ *  a malformed request into a successful one is the one class of default this
+ *  file cannot leave alone, because nothing downstream can tell that it happened.
  *
  *  Why the file exists at all. `spring-boot-webmvc` does NOT bring Jackson
  *  (verified against the 4.1.0 POM), so `backend/bookmarks/build.gradle.kts`
@@ -59,6 +64,7 @@ import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.Ordered
 import org.springframework.core.annotation.Order
+import tools.jackson.databind.DeserializationFeature
 import tools.jackson.module.kotlin.KotlinModule
 
 /**
@@ -162,7 +168,7 @@ import tools.jackson.module.kotlin.KotlinModule
 class JacksonConfig {
 
     /**
-     * Applies the module's two mandatory mapper settings to Boot's `JsonMapper.Builder`.
+     * Applies the module's three mandatory mapper settings to Boot's `JsonMapper.Builder`.
      *
      * ### 1. The Kotlin module — without it the `PUT` body cannot bind
      *
@@ -207,10 +213,39 @@ class JacksonConfig {
      * exactly by AAP §0.10.2. Root-level rendering is untouched either way, so an empty
      * result list still serializes as `[]` rather than being dropped.
      *
+     * ### 3. `ACCEPT_FLOAT_AS_INT` disabled — the coercion that turns a 400 into a 204
+     *
+     * Jackson enables `DeserializationFeature.ACCEPT_FLOAT_AS_INT` by default, and it does
+     * what it says: a JSON `1.5` bound to an integral target is TRUNCATED to `1` and
+     * accepted. The retained schema does not accept it. `item_id` is `ms/PositiveInt`,
+     * which is `[:int {:min 1}]` (`src/metabase/util/malli/schema.clj:138-146`) applied to
+     * each element of `BookmarkOrderings` (`src/metabase/bookmarks/api.clj:19-23`), and a
+     * Malli `:int` rejects a fractional number outright — so `PUT /api/bookmark/ordering`
+     * with `{"orderings":[{"type":"card","item_id":1.5}]}` is a 400 today.
+     *
+     * Left enabled, this module answered 204 and PERSISTED an ordering row for item 1, an
+     * item the caller never named. That is the worst shape a parity break can take: no
+     * error anywhere, a success status, and a silently invented row. `jakarta.validation`
+     * cannot catch it either — `@Positive` sees the `Long` 1 that Jackson already produced,
+     * and 1 is positive.
+     *
+     * This is REST parity rather than general input hardening, and the distinction matters
+     * for scope: nothing else about number binding is touched. `ACCEPT_FLOAT_AS_INT` is
+     * disabled because the retained schema rejects that input; features that would reject
+     * input the retained schema ACCEPTS are deliberately left alone, exactly as the
+     * inclusion list above leaves `FAIL_ON_UNKNOWN_PROPERTIES` at its default.
+     *
+     * Disabled on the builder rather than fixed in the DTO because the mapper is where the
+     * coercion happens: by the time a DTO constructor runs, the fractional value is already
+     * gone. Spring wraps the resulting Jackson failure in `HttpMessageNotReadableException`,
+     * which `web/BookmarkExceptionHandler.kt` already translates into the same 400
+     * validation body as any other unreadable body, so no exception handling changes with
+     * this setting.
+     *
      * ### Ordering
      *
      * Boot's own `StandardJsonMapperBuilderCustomizer` reports order 0, and this bean is
-     * ordered last, so these two settings are applied after anything Boot derives from
+     * ordered last, so these settings are applied after anything Boot derives from
      * `spring.jackson.*`. No such property is set today — see the class documentation — so
      * the ordering changes nothing observable now; it is declared explicitly so that it
      * stays deterministic rather than resting on how an unordered bean happens to sort.
@@ -229,5 +264,6 @@ class JacksonConfig {
             builder.changeDefaultPropertyInclusion { inclusion ->
                 inclusion.withValueInclusion(JsonInclude.Include.NON_NULL)
             }
+            builder.disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
         }
 }

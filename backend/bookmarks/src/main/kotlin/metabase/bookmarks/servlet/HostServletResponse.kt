@@ -81,14 +81,33 @@ import java.util.function.Supplier
  *
  * ## Status and headers are carried, never corrected
  *
- * Whatever status Spring sets is the status emitted, and an `Allow` header Spring attaches to a
- * `405` survives untouched. Normalizing an unmatched path or method belongs to the module that owns
- * dispatch, not here, and one verified fact is worth recording for it: the retained implementation
- * has **no** `405` at all. An unmatched path and an unmatched method both reach `(respond nil)` in
- * `src/metabase/api/macros.clj:767-777`, which the router's not-found handler turns into a `404`
- * whose body is the plain text `API endpoint does not exist.`
- * (`src/metabase/api_routes/routes.clj:146-152`). The plan's phrase "the router's own 404 or 405"
- * is imprecise; the observable behaviour is `404` only.
+ * Whatever status Spring sets is the status emitted; nothing here rewrites a status or synthesizes a
+ * header to make one look more like the retained answer.
+ *
+ * There is one status this class will never see, and it is worth recording where the reasoning
+ * lives, because "why is there no `405` handling?" is otherwise a question every reader has to
+ * re-derive. An unmatched path or an unmatched method under the prefix never reaches Spring at all:
+ * `metabase.bookmarks.BookmarksModule.handle` matches the request against its four published
+ * operations first and **declines** anything else by returning no response, so no
+ * `DispatcherServlet`, no handler mapping and no instance of this class is involved. The declined
+ * request falls through the host's own routing to `not-found-handler`
+ * (`src/metabase/api_routes/routes.clj:150-156`), which is exactly where the retained namespace
+ * handler's `(respond nil)` (`src/metabase/api/macros.clj:773-775`) falls through to as well. The
+ * retained answer is therefore reused rather than reproduced.
+ *
+ * Two facts about that answer, verified rather than assumed, because a future reader may be tempted
+ * to "improve" the module's decline into a locally generated response:
+ *
+ *  - **There is no `405` anywhere.** Both an unmatched path and an unmatched method end at the same
+ *    `404`; the plan's phrase "the router's own 404 or 405" is imprecise.
+ *  - **The body is JSON, not plain text.** `not-found-handler`'s body is
+ *    `(deferred-tru "API endpoint does not exist.")` (`src/metabase/api_routes/routes.clj:153`),
+ *    which is a `UserLocalizedString` record (`src/metabase/util/i18n.clj:122`). A record is
+ *    `coll?`, so `wrap-streamed-json-response` encodes it and sets the content type
+ *    (`src/metabase/server/middleware/json.clj:63-67`), and its registered encoder writes it as a
+ *    JSON string (`src/metabase/util/i18n.clj:132-139`). The wire result is `404` with the
+ *    JSON-quoted string `"API endpoint does not exist."` under
+ *    `application/json; charset=utf-8` — localized by the host, in the caller's locale.
  *
  * ## Lifecycle and threading
  *
@@ -99,6 +118,16 @@ import java.util.function.Supplier
  * buffer overflow: it commits only on an explicit [flushBuffer] or [sendError], which is what lets
  * an exception handler replace an already-written body, exactly as a container with a large enough
  * buffer would. The body is flushed exactly once, by [toHostResponse].
+ *
+ * Once committed, every mutator is a no-op or refuses, uniformly and in the way the specification
+ * describes for each: [setStatus], [setHeader], [addHeader], [setContentType] and
+ * [setCharacterEncoding] ignore the call silently, while [reset], [resetBuffer] and [setBufferSize]
+ * throw, because those three are specified to. `sendError` is the one deliberate exception and is the
+ * only path that writes through the guard; its own documentation says why, and it is asserted rather
+ * than merely asserted about (`BookmarkServiceTest`, the servlet-adapter region). A late mutation that
+ * silently succeeded would be worse than either behaviour: the module would emit a status or a header
+ * that no real container would have let it emit, so a difference between this adapter and production
+ * Jetty would surface only outside the tests.
  *
  * Nothing here logs. A body or a header value can carry a bookmark name or a session cookie, and no
  * diagnostic is worth writing either to a log.
@@ -216,8 +245,18 @@ class HostServletResponse : HttpServletResponse {
     // Status
     // ---------------------------------------------------------------------------------------
 
-    /** Records the status code verbatim. No value is validated, rewritten or rejected. */
+    /**
+     * Records the status code verbatim. No value is validated, rewritten or rejected.
+     *
+     * Ignored once the response is committed, silently, which is what a real container does: the
+     * status line has notionally already gone out, so there is nothing left to change and the
+     * specification gives `setStatus` no exception to throw. [sendError] deliberately does **not**
+     * go through here -- see there.
+     */
     override fun setStatus(sc: Int) {
+        if (committed) {
+            return
+        }
         statusCode = sc
     }
 
@@ -235,8 +274,15 @@ class HostServletResponse : HttpServletResponse {
      * content type is routed to [setContentType] so that the two spellings of the same operation
      * cannot disagree — Spring writes the content type through both paths depending on the message
      * converter, and a container coalesces them the same way.
+     *
+     * Ignored once the response is committed, both when setting a value and when removing one — a
+     * removal is a mutation of the header map like any other, and a container that had already sent
+     * the headers could no longer take one back.
      */
     override fun setHeader(name: String?, value: String?) {
+        if (committed) {
+            return
+        }
         val headerName = name ?: return
         when {
             isContentTypeHeader(headerName) -> setContentType(value)
@@ -249,9 +295,13 @@ class HostServletResponse : HttpServletResponse {
      * Adds [value] to [name], keeping any value already recorded for it.
      *
      * A `null` [value] adds nothing. The content type is single-valued on the wire, so adding it is
-     * treated as setting it, for the reason given in [setHeader].
+     * treated as setting it, for the reason given in [setHeader]. Ignored once the response is
+     * committed, for the same reason.
      */
     override fun addHeader(name: String?, value: String?) {
+        if (committed) {
+            return
+        }
         val headerName = name ?: return
         when {
             isContentTypeHeader(headerName) -> setContentType(value)
@@ -614,10 +664,12 @@ class HostServletResponse : HttpServletResponse {
     /**
      * Records [sc] as the status and commits the response, leaving the body as it stands.
      *
-     * The specification's commit check is deliberately not applied. This buffer is unbounded and
-     * never commits itself, so a call arriving after a commit can only follow an explicit
-     * [flushBuffer]; turning that into a thrown exception inside the dispatcher would replace a
-     * reportable status with a `500`, which is the opposite of what an error path should do.
+     * The specification's commit check is deliberately not applied, and [setStatus]'s guard is
+     * bypassed by writing the field directly. This buffer is unbounded and never commits itself, so a
+     * call arriving after a commit can only follow an explicit [flushBuffer]; turning that into a
+     * thrown exception -- or into a silently ignored status -- inside the dispatcher would replace a
+     * reportable status with a `500` or a stale `200`, which is the opposite of what an error path
+     * should do.
      *
      * The module's exception handler is expected to own all four error mappings — the two `400`s, the
      * `403` and the `404` — so this should not normally fire. A silently unregistered exception
@@ -638,12 +690,15 @@ class HostServletResponse : HttpServletResponse {
      * `text/plain` by the fallback (`src/metabase/server/middleware/misc.clj:36-41`). The message is
      * encoded as `UTF-8` explicitly, matching the label this class emits for every other body.
      *
-     * See [sendError] for why this should not normally fire and why no commit check is applied.
+     * See [sendError] for why this should not normally fire and why no commit check is applied. The
+     * status is written to the field directly rather than through [setStatus], and the content type
+     * through [putHeader] rather than [recordHeader], for exactly that reason: both of those are
+     * commit-guarded, and this method's three effects have to stay indivisible.
      */
     override fun sendError(sc: Int, msg: String?) {
         statusCode = sc
         discardBufferedContent()
-        recordHeader(CONTENT_TYPE_HEADER, TEXT_PLAIN_CONTENT_TYPE, append = false)
+        putHeader(CONTENT_TYPE_HEADER, TEXT_PLAIN_CONTENT_TYPE, append = false)
         msg?.takeIf(String::isNotEmpty)?.let { sink.write(it.toByteArray(StandardCharsets.UTF_8)) }
         committed = true
     }
@@ -761,8 +816,34 @@ class HostServletResponse : HttpServletResponse {
     /** `true` when [name] names the content type, whatever its casing. */
     private fun isContentTypeHeader(name: String): Boolean = headerKey(name) == CONTENT_TYPE_KEY
 
-    /** Records [value] under [name], appending to or replacing the values already recorded. */
+    /**
+     * Records [value] under [name], appending to or replacing the values already recorded, unless the
+     * response is committed.
+     *
+     * The guard lives here as well as on the two public setters, and the redundancy is deliberate:
+     * this is the single choke point every header-writing path funnels through, so a future caller
+     * added above it inherits the rule instead of having to remember it. What it must **not** catch is
+     * the error path, which is why [putHeader] exists.
+     */
     private fun recordHeader(name: String, value: String, append: Boolean) {
+        if (committed) {
+            return
+        }
+        putHeader(name, value, append)
+    }
+
+    /**
+     * Writes a header with no commit check at all.
+     *
+     * One caller: `sendError(sc, msg)`. That method documents, at its own definition, why it applies no
+     * commit check -- turning a post-commit error report into a thrown exception inside the dispatcher
+     * would replace a reportable status with a `500` -- and it writes a status, a body and a
+     * `text/plain` content type as one indivisible act. Routing its header through [recordHeader] would
+     * have left that act half-applied after a commit: the status and the body replaced, the label on
+     * them silently dropped. Splitting the primitive keeps the guard on every ordinary path and keeps
+     * the error path's documented behaviour exactly as it was.
+     */
+    private fun putHeader(name: String, value: String, append: Boolean) {
         val field = headers.getOrPut(headerKey(name)) { HeaderField(name) }
         if (!append) {
             field.values.clear()

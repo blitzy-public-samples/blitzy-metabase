@@ -32,12 +32,20 @@
 
   so a rename or an arity change here is not a compile error on the Kotlin side -- it is a runtime
   `Unable to resolve var`, i.e. a test that fails for a reason unrelated to the thing under test. The
-  public surface is frozen at these eight names and arities:
+  public surface is frozen at these nine names and arities:
 
       do-with-session-principal/2        do-with-target-fixture/3
       do-with-api-key-principal/1        do-with-root-collection-perms-blocked/1
       do-with-group-manager-principal/1  do-with-model-cleanup/2
       do-with-nil-principal/1            archive-collection!/2
+      do-with-bookmark-list-fixture/3
+
+  The ninth exists for the differential full-response harness of AAP 0.10.2
+  (`backend/module-verification/src/test/kotlin/metabase/verification/BookmarkDifferentialResponseTest.kt`),
+  which needs a `GET /api/bookmark` fixture no other consumer needs: bookmark ROWS, with `created_at`
+  set explicitly. [[do-with-target-fixture]] deliberately creates items and never bookmarks, and it
+  creates one item rather than several, so neither it nor any composition of it can produce the
+  golden dataset of AAP 0.7.1.
 
   Loading this namespace has no side effects beyond the `:require`s above; every harness interaction
   happens inside a function call.
@@ -72,13 +80,15 @@
 
   ## What the permission matrix should compare against
 
-  The facade's native counterpart is `toucan2.core/select-one` on the item model followed by
-  `metabase.models.interface/can-read?` / `can-write?` on the instance -- what `BoundaryFacadeImpl`
-  does. It is **not** `metabase.api.common/read-check`: that additionally logs and publishes
-  `:event/read-permission-failure` on the deny path, so comparing against it would introduce side
-  effects the facade does not have. What `read-check` does contribute is the ordering the
-  three-valued `AccessResult` reproduces -- `check-404` before `check-403`, so an absent row is a 404
-  and never a 403.
+  Two oracles are equivalent, and both are consulted. `toucan2.core/select-one` on the item model
+  followed by `metabase.models.interface/can-read?` / `can-write?` on the instance is what
+  `BoundaryFacadeImpl` does statement for statement. `metabase.api.common/read-check` is the fuller
+  oracle: it contributes the ordering the three-valued `AccessResult` reproduces -- `check-404`
+  before `check-403`, so an absent row is a 404 and never a 403 -- and it publishes
+  `:event/read-permission-failure` on the deny path, which the facade now reproduces as well
+  (`src/metabase/api/common.clj:337-346`). Because that side effect is no longer missing from the
+  Kotlin side, comparing against `read-check` no longer introduces a difference of its own, and the
+  audit row it causes is itself asserted rather than excluded.
 
   ## Collection content validation (context for the 12 `checkAllowedContent` cases)
 
@@ -132,7 +142,10 @@
    [metabase.test.util :as tu]
    [metabase.util :as u]
    [metabase.util.secret :as u.secret]
-   [toucan2.core :as t2]))
+   [toucan2.core :as t2]
+   [toucan2.tools.with-temp :as t2.with-temp])
+  (:import
+   (java.time OffsetDateTime ZoneOffset)))
 
 (set! *warn-on-reflection* true)
 
@@ -883,6 +896,345 @@
     (if (contains? states-starting-from-no-collection-perms state)
       (do-with-root-collection-perms-blocked build)
       (build))))
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                          Bookmark list fixtures                                                 |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+(def ^:private bookmark-models
+  "The five bookmark-row models and the item-id column each carries, keyed by target kind.
+
+  Taken from the private `lookup` map at `src/metabase/bookmarks/api.clj:25-31`, which is where the
+  retained create path reads both halves (`:55-58`). The column name is part of the contract rather
+  than an implementation detail: it is a top-level key of the `POST` response row, so a fixture that
+  wrote the wrong column would produce a response the harness would then compare against itself."
+  {"card"        {:model :model/CardBookmark        :column :card_id}
+   "dashboard"   {:model :model/DashboardBookmark   :column :dashboard_id}
+   "collection"  {:model :model/CollectionBookmark  :column :collection_id}
+   "document"    {:model :model/DocumentBookmark    :column :document_id}
+   "exploration" {:model :model/ExplorationBookmark :column :exploration_id}})
+
+(def ^:private ^OffsetDateTime list-fixture-created-at-base
+  "The instant every fixture bookmark's `created_at` is derived from, by subtracting its
+  `created-at-offset` in seconds.
+
+  Fixed rather than `now()`, for a reason that is a correctness requirement and not tidiness. The
+  list query's secondary sort is `created_at DESC` (`src/metabase/bookmarks/models/bookmark.clj:172-177`)
+  and the whole fixture is built inside ONE transaction -- and on PostgreSQL `now()` is the
+  transaction's start time, identical for every statement in it. Leaving the column to its default
+  would therefore give every row the same value on that engine, making the secondary sort a tie whose
+  resolution is the engine's business and not the query's. Two legs comparing tied rows would compare
+  an arbitrary order. Distinct explicit values remove the tie, which is what makes AAP 0.10.2's
+  \"row order\" an EXACT comparison rather than a hopeful one.
+
+  2024 is inside MySQL's `timestamp` range (1970-2038), so the same literal works on all three
+  engines. The value never reaches the wire: `normalize-bookmark-result` does not select `created_at`
+  (`src/metabase/bookmarks/models/bookmark.clj:68-69`), so it decides order and nothing else."
+  (OffsetDateTime/of 2024 1 1 12 0 0 0 ZoneOffset/UTC))
+
+(defn- spec-value
+  "Read `key` out of a fixture spec, which arrives from Kotlin as a `java.util.Map` with String keys."
+  [spec key]
+  (get spec key))
+
+(defn- ->spec-kind
+  "Validate the `\"kind\"` of one fixture spec, returning the canonical String."
+  [spec index]
+  (let [kind (spec-value spec "kind")]
+    (when-not (and (string? kind) (contains? bookmark-models kind))
+      (throw (ex-info (format "Fixture spec %d has kind %s. Valid kinds are %s."
+                              index
+                              (pr-str kind)
+                              (pr-str (vec (sort (keys bookmark-models)))))
+                      {:index index, :kind kind, :valid-kinds (set (keys bookmark-models))})))
+    kind))
+
+(defn- reject-inapplicable-spec-keys!
+  "Fail loudly when a spec sets a projection its target kind does not have.
+
+  `card_type` and `display` come from `report_card`, `authority_level` and `is_remote_synced` from
+  `collection` (`src/metabase/bookmarks/models/bookmark.clj:131-151`). Silently ignoring one would
+  produce a fixture that does not exercise the projection the test believes it is exercising -- the
+  failure mode a differential harness is least able to notice, because both legs would agree on the
+  wrong thing."
+  [spec index kind]
+  (doseq [[key kinds] {"card-type"       #{"card"}
+                       "display"         #{"card"}
+                       "authority-level" #{"collection"}
+                       "remote-synced"   #{"collection"}}]
+    (when (and (some? (spec-value spec key))
+               (not (contains? kinds kind)))
+      (throw (ex-info (format "Fixture spec %d sets %s, which only the %s kind has, but its kind is %s."
+                              index
+                              (pr-str key)
+                              (pr-str (vec (sort kinds)))
+                              (pr-str kind))
+                      {:index index, :key key, :kind kind, :valid-kinds kinds})))))
+
+(defn- ->created-at-offset
+  "Validate one spec's `created-at-offset`, returning it as a long."
+  [spec index]
+  (let [offset (spec-value spec "created-at-offset")]
+    (when-not (number? offset)
+      (throw (ex-info (format (str "Fixture spec %d has created-at-offset %s. Every spec needs a "
+                                   "distinct number of seconds, because the list query's secondary "
+                                   "sort is created_at DESC and a tie has no defined resolution.")
+                              index
+                              (pr-str offset))
+                      {:index index, :created-at-offset offset})))
+    (long offset)))
+
+(defn- ->ordering
+  "Validate one spec's optional `ordering`, returning a long or nil."
+  [spec index]
+  (when-let [ordering (spec-value spec "ordering")]
+    (when-not (number? ordering)
+      (throw (ex-info (format "Fixture spec %d has ordering %s, which is neither a number nor absent."
+                              index
+                              (pr-str ordering))
+                      {:index index, :ordering ordering})))
+    (long ordering)))
+
+(defn- item-attributes
+  "The item row's attributes for one spec: the shared ones, plus whichever kind-specific projections
+  the spec asks for.
+
+  `:archived` is always set explicitly, including to `false`, so the fixture states what it means
+  instead of relying on a column default -- the five archived predicates of
+  `src/metabase/bookmarks/models/bookmark.clj:163-166` are exactly what an archived spec exists to
+  exercise."
+  [kind spec]
+  (let [archived? (boolean (spec-value spec "archived"))]
+    (merge
+     {:name     (spec-value spec "name")
+      :archived archived?}
+     (when-let [description (spec-value spec "description")]
+       {:description description})
+     (case kind
+       "card"       (merge (when-let [display (spec-value spec "display")]
+                             {:display display})
+                           (when-let [card-type (spec-value spec "card-type")]
+                             {:type (keyword card-type)}))
+       "collection" (merge (when-let [authority-level (spec-value spec "authority-level")]
+                             {:authority_level authority-level})
+                           (when (some? (spec-value spec "remote-synced"))
+                             {:is_remote_synced (boolean (spec-value spec "remote-synced"))}))
+       nil))))
+
+(defn- do-with-fixture-item
+  "Create one item row through toucan's own `with-temp` machinery and call `(f item-id)`.
+
+  `do-with-temp*` is used rather than the `with-temp` macro because the number of items is a runtime
+  value and a macro cannot take a spec list. Everything else about it is identical -- it merges
+  `with-temp-defaults`, so `:creator_id`, `:database_id`, `:dataset_query`, `:entity_id` and a
+  Document's ProseMirror body come from `test/metabase/test/util.clj:115-210` and cannot drift, and
+  Metabase's own `:around` method runs (`test/metabase/test/redefs.clj:17-29`).
+
+  It is also what DELETES the row. That is not a detail: `:rollback-only` does not work on this
+  application database. Metabase replaces toucan's `do-with-transaction` for `java.sql.Connection`
+  with a savepoint implementation that reads only `:nested-transaction-rule` from `options` and
+  commits at depth 1 (`src/metabase/app_db/connection.clj:265-301`), so the option toucan would have
+  passed to `next.jdbc` is silently dropped. What actually makes `with-temp` clean up is the
+  `delete!` in its own `finally` (`toucan2/tools/with_temp.clj:64-68`) -- measured, not assumed: a
+  `with-temp` Collection is gone afterwards while a hand-written `t2/with-transaction` with
+  `{:rollback-only true}` leaves its row behind."
+  [kind spec f]
+  (t2.with-temp/do-with-temp* (get target-models kind)
+                              (item-attributes kind spec)
+                              (fn [item] (f (u/the-id item)))))
+
+(defn- do-with-fixture-items
+  "Create every item in `prepared`, each in its own nested `with-temp` scope, then call `(f built)`
+  with the same entries carrying their `:item-id`.
+
+  Recursive rather than iterative because each scope has to stay open around the callback: the items
+  must all exist at once for the list query to join them, and each has to be deleted on the way out.
+  The outermost scope is the one that opens the ambient transaction, and every inner one nests inside
+  it, which is what lets the ported module join a single connection (AAP 0.7.2)."
+  [prepared built f]
+  (if-let [{:keys [kind spec] :as entry} (first prepared)]
+    (do-with-fixture-item kind spec
+                          (fn [item-id]
+                            (do-with-fixture-items (rest prepared)
+                                                   (conj built (assoc entry :item-id item-id))
+                                                   f)))
+    (f built)))
+
+(defn- count-bookmarks
+  "How many bookmark and ordering rows `user-id` owns right now, keyed by model.
+
+  Read by [[do-with-bookmark-list-fixture]] on the way in and on the way out. On the way in it is a
+  precondition: `GET /api/bookmark` is scoped by user and by nothing else
+  (`src/metabase/bookmarks/api.clj:37-42`), so a row left behind by anything else would join the
+  response and the comparison would be comparing test history. On the way out it is the proof that
+  this fixture cleaned up after itself -- the failure that is otherwise invisible here and surfaces
+  in some later test's assertion instead."
+  [user-id]
+  (into {:model/BookmarkOrdering (t2/count :model/BookmarkOrdering :user_id user-id)}
+        (map (fn [[kind {:keys [model]}]]
+               [kind (t2/count model :user_id user-id)]))
+        bookmark-models))
+
+(defn- delete-owned-bookmark-rows!
+  "Delete every bookmark and ordering row belonging to `user-id`.
+
+  Safe as a blanket delete because [[do-with-bookmark-list-fixture]] has already established that the
+  user owned none when it started, so everything this removes is the fixture's own -- including any
+  row a LEG wrote, which is the point: the ported module's `POST` insert and its ordering replacement
+  have to disappear too, and only the ordering rows need this. The five bookmark tables would also be
+  cleared by the cascade on their item foreign key when [[do-with-fixture-item]] deletes the item, but
+  `bookmark_ordering` has no foreign key to anything -- it stores `type` and `item_id` as plain
+  columns (`resources/migrations/initialization/metabase_postgres.sql:71-77`) -- so nothing would
+  collect those. Deleting both is one rule instead of two and does not depend on that asymmetry."
+  [user-id]
+  (doseq [{:keys [model]} (vals bookmark-models)]
+    (t2/delete! model :user_id user-id))
+  (t2/delete! :model/BookmarkOrdering :user_id user-id)
+  nil)
+
+(defn- do-with-fixture-bookmarks
+  "Insert one bookmark row per entry in `built`, plus an ordering row for each that asked for one, call
+  `(f ctx)` with the context map [[do-with-bookmark-list-fixture]] documents, and delete every
+  bookmark and ordering row the user owns on the way out.
+
+  The bookmark rows are inserted directly rather than through `with-temp` because `created_at` has to
+  be set explicitly -- `with-temp-defaults` would not, and the secondary sort is `created_at DESC`, so
+  a fixture that let the database choose would have no deterministic expected order to assert
+  (AAP 0.7.1). Cleanup is therefore this function's own responsibility, and the `finally` runs before
+  the enclosing item scopes unwind, which is the order the item foreign keys require."
+  [user-id built f]
+  (try
+    (let [items (mapv (fn [{:keys [kind spec offset ordering item-id]}]
+                        (let [{:keys [model column]} (get bookmark-models kind)]
+                          (t2/insert! model {:user_id    user-id
+                                             column      item-id
+                                             :created_at (.minusSeconds list-fixture-created-at-base
+                                                                        offset)})
+                          (when ordering
+                            (t2/insert! :model/BookmarkOrdering {:user_id  user-id
+                                                                 :type     kind
+                                                                 :item_id  item-id
+                                                                 :ordering ordering}))
+                          {"kind"     kind
+                           "name"     (spec-value spec "name")
+                           "item-id"  item-id
+                           "ordering" ordering
+                           "archived" (boolean (spec-value spec "archived"))}))
+                      built)]
+      (f {"user-id" user-id
+          "items"   items}))
+    (finally
+      (delete-owned-bookmark-rows! user-id))))
+
+(defn do-with-bookmark-list-fixture
+  "Build a `GET /api/bookmark` fixture for `user-kw` from `specs`, call `(f ctx)`, and return its value.
+  Nothing survives the call, and that is checked rather than assumed: the counts of the bookmark rows
+  this user owns are read on the way in and on the way out, a non-zero count on entry refuses to build
+  the fixture at all, and a difference on exit throws with both maps.
+
+  This is the golden dataset of AAP 0.7.1 as a parameter rather than as a fixed shape, because the
+  differential harness needs several shapes: no rows at all, all five targets ordered, ordered and
+  unordered rows interleaved, and optional projections both present and absent.
+
+  `specs` is a list of maps with String keys -- a Kotlin `List<Map<String, Any?>>` reaches this
+  unchanged. Order matters only in that `ctx` reports the items in the same order; the response order
+  is the query's business, which is the point.
+
+  | key                 | required | meaning                                                                        |
+  |---------------------|----------|--------------------------------------------------------------------------------|
+  | `\"kind\"`            | yes      | `\"card\"`, `\"dashboard\"`, `\"collection\"`, `\"document\"` or `\"exploration\"`       |
+  | `\"name\"`            | yes      | the item's name, which reaches the wire as `name`                              |
+  | `\"created-at-offset\"` | yes    | seconds subtracted from a fixed base to make the secondary sort deterministic  |
+  | `\"ordering\"`        | no       | when present, a `bookmark_ordering` row with this `ordering` value              |
+  | `\"description\"`     | no       | reaches the wire as `description`; absent means the key is dropped             |
+  | `\"display\"`         | no       | `card` only                                                                    |
+  | `\"card-type\"`       | no       | `card` only; the `report_card.type` the wire calls `card_type`                  |
+  | `\"authority-level\"` | no       | `collection` only                                                              |
+  | `\"remote-synced\"`   | no       | `collection` only; `is_remote_synced`                                          |
+  | `\"archived\"`        | no       | archives the ITEM, which the list query must then exclude                      |
+
+  A spec that sets a projection its kind does not have, an unknown kind, a non-numeric or duplicated
+  `created-at-offset`, or a missing `name` throws with the diagnosis. A duplicated offset is rejected
+  rather than tolerated for the reason [[list-fixture-created-at-base]] gives.
+
+  `ctx` is a map with String keys:
+
+  | key         | value                                                                                |
+  |-------------|--------------------------------------------------------------------------------------|
+  | `\"user-id\"` | the acting user's id -- the value the response's `user_id` must equal                |
+  | `\"items\"`   | one map per spec, in spec order, each `{\"kind\" \"name\" \"item-id\" \"ordering\" \"archived\"}` |
+
+  Every item is created in the Root Collection, and no permission is granted or removed. That is not
+  an omission: `GET /api/bookmark` performs no per-item permission check at all -- it is user-scoped
+  SQL (`src/metabase/bookmarks/api.clj:37-42`) -- so a fixture that granted anything would be
+  describing a check that does not exist. The create path's permission behaviour is
+  [[do-with-target-fixture]]'s job.
+
+  Items are created through toucan's `with-temp` machinery and deleted by it; the bookmark and
+  ordering rows are inserted directly, because `created_at` has to be explicit, and deleted by
+  [[do-with-fixture-bookmarks]]'s own `finally`. **Cleanup is deletion, not rollback.** An earlier
+  version of this function relied on `toucan2.connection/with-transaction` with `{:rollback-only true}`,
+  copying the shape `with-temp`'s `:around` uses (`test/metabase/test/redefs.clj:26-29`), and that
+  silently committed everything: Metabase replaces toucan's `do-with-transaction` for
+  `java.sql.Connection` with its own savepoint implementation, which reads only
+  `:nested-transaction-rule` from `options` and commits at depth 1
+  (`src/metabase/app_db/connection.clj:265-301`), so `:rollback-only` never reaches `next.jdbc`. What
+  makes `with-temp` clean is the `delete!` in its `finally` (`toucan2/tools/with_temp.clj:64-68`).
+
+  The ambient transaction `with-temp` opens still matters for a different reason, and this function
+  still runs inside it: `AppDbDataSource` joins `toucan2.connection/*current-connectable*` when it
+  holds a live connection
+  (`backend/clojure-compat/src/main/kotlin/metabase/compat/AppDbDataSource.kt:265-267`), so the ported
+  module and the retained implementation read one connection and see the same rows. Both legs' own
+  writes land there too, which is why the exit cleanup deletes by user rather than by remembered id."
+  {:arglists '([user-kw specs f])}
+  [user-kw specs f]
+  (ensure-harness!)
+  (let [username (->test-user-name user-kw)
+        user-id  (test.users/user->id username)
+        specs    (->vector specs)
+        prepared (map-indexed
+                  (fn [index spec]
+                    (let [kind (->spec-kind spec index)]
+                      (reject-inapplicable-spec-keys! spec index kind)
+                      (when-not (string? (spec-value spec "name"))
+                        (throw (ex-info (format "Fixture spec %d has name %s; a String is required."
+                                                index
+                                                (pr-str (spec-value spec "name")))
+                                        {:index index, :name (spec-value spec "name")})))
+                      {:kind     kind
+                       :spec     spec
+                       :offset   (->created-at-offset spec index)
+                       :ordering (->ordering spec index)}))
+                  specs)
+        prepared (vec prepared)
+        offsets  (map :offset prepared)]
+    (when-not (apply distinct? (or (seq offsets) [::only-one]))
+      (throw (ex-info (str "Two fixture specs share a created-at-offset. Each needs its own, so the "
+                           "created_at DESC secondary sort has no tie for an engine to resolve as it "
+                           "pleases.")
+                      {:created-at-offsets (vec offsets)})))
+    (let [before (count-bookmarks user-id)]
+      (when-not (every? zero? (vals before))
+        (throw (ex-info (format (str "%s already owns bookmark rows before this fixture created any, "
+                                     "so `GET /api/bookmark` would return rows no fixture describes "
+                                     "and the comparison would be comparing test history. Something "
+                                     "earlier in this JVM did not clean up. Counts by model: %s.")
+                                username
+                                (pr-str before))
+                        {:user-id user-id, :before before})))
+      (let [result (do-with-fixture-items prepared []
+                                          (fn [built] (do-with-fixture-bookmarks user-id built f)))
+            after  (count-bookmarks user-id)]
+        (when (not= before after)
+          (throw (ex-info (format (str "The bookmark list fixture left rows behind. Every later "
+                                       "`GET /api/bookmark` in this JVM would read them, because that "
+                                       "query is scoped by user and by nothing else. Counts by model, "
+                                       "before %s, after %s.")
+                                  (pr-str before)
+                                  (pr-str after))
+                          {:user-id user-id, :before before, :after after})))
+        result))))
 
 ;;; +----------------------------------------------------------------------------------------------------------------+
 ;;; |                                              Model cleanup                                                      |

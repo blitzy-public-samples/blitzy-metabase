@@ -559,8 +559,10 @@ private class ModuleMount(val routePrefix: String) {
     /**
      * Loads the boundary's Clojure namespaces ahead of first use, best effort.
      *
-     * Exactly the namespaces the facade and the scope guard resolve vars from -- AAP 0.5.2's
-     * production allow-list, less the two entries that do not belong here:
+     * The namespaces this module resolves a var from on a served request -- AAP 0.5.2's
+     * production allow-list plus the two the seam itself needs (the host's JSON encoder for
+     * an already-decoded request body, and toucan2's ambient-connection var) -- less the two
+     * entries that do not belong here:
      * `metabase.api.open-api` is already loaded by the time [RingEntryPoint.ringHandler] runs,
      * and `metabase.app-db.connection` is deliberately NOT warmed, because requiring it
      * constructs `*application-db*` with `:create-pool? true`
@@ -620,8 +622,13 @@ private class ModuleMount(val routePrefix: String) {
     private companion object {
 
         /**
-         * The namespaces [warmBoundaryNamespaces] loads: `BoundaryFacadeImpl`'s four and
-         * `ScopeGuard`'s one, in the order the request path first needs them.
+         * The namespaces [warmBoundaryNamespaces] loads: the boundary's own, `ScopeGuard`'s
+         * one, and the ones the request seam itself resolves a var from, in the order the
+         * request path first needs them. It is AAP 0.5.2's production allow-list as this
+         * checkpoint left it (see `ClojureRuntime`'s inventory), less the two entries that
+         * deliberately do not belong here -- `metabase.api.open-api`, already loaded by the
+         * time [RingEntryPoint.ringHandler] runs, and `metabase.app-db.connection`, whose
+         * load constructs the pool.
          */
         val BOUNDARY_NAMESPACES: List<String> = listOf(
             // *current-user-id* -- identity, read per call.
@@ -630,10 +637,19 @@ private class ModuleMount(val routePrefix: String) {
             "metabase.models.interface",
             // select-one -- establishes existence and supplies the dispatch instance.
             "toucan2.core",
+            // publish-event! -- the audit event the facade republishes on the deny path,
+            // reproducing what `api/read-check` does (`src/metabase/api/common.clj:337-346`).
+            "metabase.events.core",
+            // *current-connectable* -- the host's ambient connection, which AppDbDataSource
+            // joins when one is bound. Loaded transitively by `toucan2.core` above; named
+            // here so the warmed list is the resolved surface rather than a subset of it.
+            "toucan2.connection",
             // check-allowed-content -- the collection content validation.
             "metabase.collections.models.collection",
             // ensure-scopes-checked -- the OAuth scope control the guard re-applies.
             "metabase.api.macros.scope",
+            // encode -- RingTypes re-encodes a body the host's JSON middleware decoded.
+            "metabase.util.json",
         )
     }
 }

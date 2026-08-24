@@ -42,16 +42,22 @@
  * This is one of exactly five sources in this module permitted to NAME a Clojure type -- with
  * `ClojureRuntime.kt`, `BoundaryFacadeImpl.kt`, `RingEntryPoint.kt` and `ScopeGuard.kt`
  * (AAP 0.4.1). It uses that permission for the stable interop surface only: `IFn` to invoke the
- * continuations, `IPersistentMap` and `IPersistentVector` as the shapes Ring middleware expects,
- * `Keyword` to read one that arrives in a request map, and `RT` to build a map or a vector. Vars
- * and functions are NOT resolved here: that is [ClojureRuntime]'s single job, and keywords are
- * interned through it too rather than through a second, parallel lookup.
+ * continuations and the host's JSON encoder, `IPersistentMap` and `IPersistentVector` as the shapes
+ * Ring middleware expects, `Keyword` to read one that arrives in a request map, and `RT` to build a
+ * map or a vector. No Var is resolved by this file itself: the one function it invokes by name is
+ * resolved through [ClojureRuntime], as keywords are interned through it, so there is no second,
+ * parallel lookup path to audit -- and `respond` and `raise` are not resolved at all, being handed
+ * in as arguments.
  *
  * Nothing outside `clojure.lang`, the JDK and the Kotlin standard library appears, because nothing
  * else is on this module's compile classpath: no Spring, no servlet API, no persistence library and
- * no JSON library (`backend/clojure-compat/build.gradle.kts`). There is no logger either -- this
- * module deliberately declares no SLF4J dependency -- which is why every failure below is raised as
- * an exception carrying its own diagnosis instead of being logged and swallowed.
+ * no JSON library (`backend/clojure-compat/build.gradle.kts`). That last absence is why the one
+ * conversion below that needs JSON -- re-encoding a request body the host's middleware has already
+ * decoded -- borrows the host's own encoder instead of adding a dependency: the host's encoder is
+ * also, and more importantly, the only encoder guaranteed to agree with the host's decoder. There is
+ * no logger either -- this module deliberately declares no SLF4J dependency -- which is why every
+ * failure below is raised as an exception carrying its own diagnosis instead of being logged and
+ * swallowed.
  *
  * NO CLASS-INITIALIZATION SIDE EFFECTS
  * -------------------------------------------------------------------------------------
@@ -83,8 +89,10 @@ import java.io.InputStream
  * `:request-method` (a lower-case keyword) becomes an upper-case [String], `:path-info` falling
  * back to `:uri` becomes the path, `:query-string` becomes a nullable [String] with the null-versus-
  * empty distinction intact, `:headers` becomes a lower-case-keyed `Map<String, List<String>>`, and
- * `:body` becomes a non-null [InputStream]. Nothing that reaches a [HostRequest] is a `clojure.lang`
- * instance; [toHostRequest] is where that is enforced, one field at a time.
+ * `:body` becomes a non-null [InputStream] -- re-encoded first, when the host's JSON middleware has
+ * already turned it into Clojure data, which on a real request it has. Nothing that reaches a
+ * [HostRequest] is a `clojure.lang` instance; [toHostRequest] is where that is enforced, one field
+ * at a time.
  *
  * ## Phase 2 -- [HostResponse] to a Ring response map
  *
@@ -150,6 +158,20 @@ public object RingTypes {
 
     /** `:status` -- written in Phase 2. */
     private val statusKeyword: Lazy<Any> = lazy { keyword(KEY_STATUS) }
+
+    /**
+     * The host's JSON encoder, resolved on first use -- the one Var this file names.
+     *
+     * `Lazy<Any>` for the same reason as the keywords above: the field's own type names no Clojure
+     * class, and the lambda's descriptor names none either, so this object still initializes on a
+     * classpath without Clojure. The value is cast to `IFn` where it is invoked, inside
+     * [reEncodedBody], which is a function body rather than a static initializer.
+     *
+     * Memoized twice over and harmlessly: [ClojureRuntime.fn] caches the Var handle, and this
+     * `Lazy` avoids even the cache lookup on the hot path. It is a handle, never a value, so nothing
+     * about a request is retained between requests.
+     */
+    private val jsonEncodeFn: Lazy<Any> = lazy { ClojureRuntime.fn(JSON_NAMESPACE, JSON_ENCODE_VAR) }
 
     // =============================================================================================
     // Phase 1 -- Ring request to HostRequest
@@ -312,10 +334,51 @@ public object RingTypes {
      *
      * A `String` or `byte[]` body is accepted as well as an [InputStream], because a request map
      * built by hand carries one: `ring.mock.request` and the differential parity harness both
-     * compose requests without a servlet container (AAP 0.10.2), and the retained stack tolerates
-     * the same shapes -- its JSON body middleware slurps whatever `:body` holds. A string is decoded
-     * as UTF-8 explicitly rather than through the platform default, so the bytes a module parses do
-     * not depend on the host JVM's `file.encoding`.
+     * compose requests without a servlet container (AAP 0.10.2). Both are treated as the raw entity,
+     * byte for byte -- a `String` is the request's text, not a JSON value to be re-encoded -- and a
+     * string is decoded as UTF-8 explicitly rather than through the platform default, so the bytes a
+     * module parses do not depend on the host JVM's `file.encoding`.
+     *
+     * ### The production shape is none of those: it is already-decoded Clojure data
+     *
+     * `#'mw.json/wrap-json-body` sits ABOVE the route map in the host's handler stack
+     * (`src/metabase/server/handler.clj:90`), and on a request whose content type is JSON it
+     * REPLACES `:body` with the parsed value -- `(assoc request :body (json/decode+kw rdr))`
+     * (`src/metabase/server/middleware/json.clj:93-103`). So by the time a mounted handler is
+     * called, the entity of a `PUT /api/bookmark/ordering` is a `clojure.lang.PersistentArrayMap`
+     * with keyword keys and no stream survives anywhere: the middleware consumed it. A seam that
+     * rejected that shape would reject every real request carrying a body, and -- because the
+     * rejection travels through `raise` -- would answer 500 where the retained implementation
+     * answers 204.
+     *
+     * Such a body is therefore RE-ENCODED to JSON bytes here, by the host's own encoder, and the
+     * module parses them with its own mapper exactly as it would parse a stream from a container.
+     * The round trip is lossless for what these endpoints carry, because it is the inverse of the
+     * decode that produced the value: `decode+kw` keywordizes object keys and `encode` writes a
+     * keyword back as its name (both wrap Cheshire -- `src/metabase/util/json.clj:64-69` for
+     * `encode`), so `{:orderings [{:type "card" :item_id 1}]}` becomes
+     * `{"orderings":[{"type":"card","item_id":1}]}`. It is not, however, lossless for JSON *number
+     * syntax*: a fractional `1.5` decodes to a `Double` and re-encodes as `1.5`, which is why the
+     * module's mapper -- not this seam -- is what rejects a fractional integer (AAP 0.10.2's
+     * validation contract; the module's Jackson configuration disables float-to-int coercion for
+     * exactly this reason).
+     *
+     * ### Why re-encoding is the last branch and not the first
+     *
+     * The three JDK shapes above are recognised first because they are unambiguous entities. The
+     * re-encode is the catch-all instead of a test for `IPersistentMap` or `IPersistentVector`,
+     * because it must cover every value the host's decoder can produce -- a map, a vector, a
+     * `Long`, a `Double`, a `Boolean`, a `String` inside a collection -- and enumerating those here
+     * would mean re-deriving Cheshire's output types in a second place and being wrong when they
+     * change. A value the encoder genuinely cannot write raises with the diagnosis, so the
+     * unencodable case is reported rather than silently forwarded as an empty body.
+     *
+     * `content-length` needs no attention on this path even though the byte count has changed: the
+     * module's servlet adapter buffers the entity it is given and answers `Content-Length` from the
+     * buffer rather than from the header
+     * (`backend/bookmarks/src/main/kotlin/metabase/bookmarks/servlet/HostServletRequest.kt`, the
+     * `CONTENT_LENGTH_KEY` handling), so the length a framework reads is the length of the bytes it
+     * can actually read.
      */
     private fun requestBody(ringRequest: Any?): InputStream =
         when (val raw = ringValue(ringRequest, bodyKeyword.value)) {
@@ -323,11 +386,53 @@ public object RingTypes {
             is InputStream -> raw
             is ByteArray -> ByteArrayInputStream(raw)
             is String -> ByteArrayInputStream(raw.toByteArray(Charsets.UTF_8))
-            else -> throw IllegalArgumentException(
-                "The Ring request's :body is ${describe(raw)}; a Ring body is an InputStream, or nil, " +
-                    "or -- in a hand-composed request -- a String or byte array.",
+            else -> ByteArrayInputStream(reEncodedBody(raw))
+        }
+
+    /**
+     * Re-encodes an already-decoded request body to the JSON bytes a module can parse.
+     *
+     * Uses the host's `encode` (`metabase.util.json`), resolved through [ClojureRuntime] on first
+     * use, for the two reasons the file header gives: this module has no JSON library of its own,
+     * and the host's encoder is the one that agrees with the host's decoder. `encode` returns a
+     * `String` (`src/metabase/util/json.clj:64-69`, which delegates to Cheshire's
+     * `generate-string`), so the bytes are taken as UTF-8 explicitly -- JSON's default and required
+     * encoding for a bare byte stream (RFC 8259 §8.1) -- rather than through the platform default.
+     *
+     * Both failure modes name the value and the encoder, because a request that cannot be re-encoded
+     * is a fault at the seam and the reader needs to know which half to look at.
+     *
+     * @param decoded the non-null, non-JDK-shaped `:body` value the host's middleware installed.
+     * @return the entity as UTF-8 JSON bytes.
+     * @throws IllegalArgumentException if the host's encoder cannot write the value, or returns
+     *   something other than a string. Raised rather than logged, and it reaches the client through
+     *   `raise` -- the same route any other malformed-request-map fault takes.
+     */
+    private fun reEncodedBody(decoded: Any): ByteArray {
+        val encoded: Any? = try {
+            (jsonEncodeFn.value as IFn).invoke(decoded)
+        } catch (@Suppress("TooGenericExceptionCaught") failure: RuntimeException) {
+            // Deliberately broad: Cheshire reports an unwritable value as an assortment of
+            // unchecked exceptions and `ClojureRuntime.fn` reports an unresolvable var as another,
+            // and all of them mean one thing to this caller -- the entity cannot be handed on.
+            // `Error` is deliberately not caught.
+            throw IllegalArgumentException(
+                "The Ring request's :body is ${describe(decoded)}, which the host's own JSON encoder " +
+                    "($QUALIFIED_JSON_ENCODE) could not write. A body in this position has already been " +
+                    "decoded by the host's JSON middleware " +
+                    "(`src/metabase/server/middleware/json.clj:93-103`), so it is re-encoded here for the " +
+                    "module to parse; a value that will not round-trip cannot be handed on as an entity.",
+                failure,
             )
         }
+        return (encoded as? String)?.toByteArray(Charsets.UTF_8)
+            ?: throw IllegalArgumentException(
+                "$QUALIFIED_JSON_ENCODE returned ${describe(encoded)} for a :body of " +
+                    "${describe(decoded)}; it is declared to return the JSON string " +
+                    "(`src/metabase/util/json.clj:64-69`). The host's JSON utilities have changed shape " +
+                    "and this conversion must be updated with them.",
+            )
+    }
 
     // =============================================================================================
     // Phase 2 -- HostResponse to a Ring response map
@@ -469,7 +574,8 @@ public object RingTypes {
      *
      *  1. convert the Ring request into a [HostRequest];
      *  2. call the module;
-     *  3. convert the returned [HostResponse] into a Ring response map;
+     *  3. convert the returned [HostResponse] into a Ring response map -- or, when the module
+     *     returned `null`, carry that `null` through untouched;
      *  4. invoke `respond` with it -- ONCE.
      *
      * Anything that escapes steps 1 to 3 goes to `raise` instead, and `respond` is then not called
@@ -478,6 +584,19 @@ public object RingTypes {
      * That is the double-continuation bug this shape exists to make impossible -- a Ring handler must
      * call exactly one of the two, exactly once, and a `respond` followed by a `raise` corrupts the
      * response the client is already receiving.
+     *
+     * ### A module that returns `null` is answered with `(respond nil)`, and nothing is invented
+     *
+     * `null` from [ModuleHandler.handle] means the module does not serve this request, and the whole
+     * of the handling is to pass `nil` to `respond`. No status is synthesized -- not a 404, not a 405,
+     * not a body. That is what the retained router does with the same situation
+     * (`src/metabase/api/macros.clj:767-775`), and because the host composes handlers with
+     * `compojure.core/routes` (`src/metabase/api/util/handlers.clj:65-71`) a `nil` response falls
+     * through to the next handler and ultimately to the host's own terminal 404
+     * (`src/metabase/api_routes/routes.clj:150-153`). Answering here instead would skip every handler
+     * mounted between the two -- `dev.api.routes` in a development build -- and would hardcode in
+     * Kotlin a body the host localizes. Step 4 still runs exactly once: fall-through is a `respond`
+     * call with `nil`, never a silent return.
      *
      * If `respond` itself throws, the exception propagates to the caller rather than being handed to
      * `raise`. By then the host owns the response and a second continuation would be precisely the
@@ -535,11 +654,16 @@ public object RingTypes {
      * wrapped -- a scope-guarded handler, or a recording stand-in in a test. Keeping one
      * implementation for both is what makes "`respond` is invoked in exactly one place" checkable by
      * reading this file.
+     *
+     * [handle] is nullable in its result for the reason the overload above records: `null` is the
+     * module declining the request, and it reaches `respond` as `nil`.
      */
-    public fun dispatch(ringRequest: Any?, respond: IFn, raise: IFn, handle: (HostRequest) -> HostResponse): Any? {
-        val ringResponse: Any =
+    public fun dispatch(ringRequest: Any?, respond: IFn, raise: IFn, handle: (HostRequest) -> HostResponse?): Any? {
+        val ringResponse: Any? =
             try {
-                toRingResponse(handle(toHostRequest(ringRequest)))
+                // `?.let` rather than a branch: a null module result must reach `respond` as nil,
+                // and routing it through `toRingResponse` would build `{:status nil ...}` instead.
+                handle(toHostRequest(ringRequest))?.let(::toRingResponse)
             } catch (@Suppress("TooGenericExceptionCaught") failure: Throwable) {
                 // Deliberately broad, and deliberately not rethrown: `raise` is the host's own
                 // failure continuation and the retained handler wrappers hand it every `Throwable`
@@ -954,6 +1078,15 @@ public object RingTypes {
 
     /** Shared empty body for a request that carries no entity. Zero-length, so sharing is safe. */
     private val EMPTY_BODY = ByteArray(0)
+
+    /** The host namespace holding the JSON encoder this file borrows. Not a type name. */
+    private const val JSON_NAMESPACE = "metabase.util.json"
+
+    /** `encode`, the one-argument arity of which returns the JSON string (`util/json.clj:64-67`). */
+    private const val JSON_ENCODE_VAR = "encode"
+
+    /** Qualified rendering, so a re-encoding failure names the function that produced it. */
+    private const val QUALIFIED_JSON_ENCODE = "$JSON_NAMESPACE/$JSON_ENCODE_VAR"
 
     /** The separator that delimits the tokens of an HTTP header name. */
     private const val HEADER_NAME_SEPARATOR = '-'

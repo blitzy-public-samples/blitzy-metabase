@@ -35,8 +35,7 @@
  * counterpart -- it is what `src/metabase/bookmarks/api.clj:54` actually calls, and what turns a
  * decision into the 404 or 403 a client sees. `test_bridge.clj`'s docstring argues instead for
  * `toucan2.core/select-one` followed by `can-read?` / `can-write?`, on the grounds that `read-check`
- * additionally logs and publishes `:event/read-permission-failure` on the deny path, which the facade
- * does not.
+ * additionally logs and publishes `:event/read-permission-failure` on the deny path.
  *
  * Reading `src/metabase/api/common.clj:333-370` settles it without choosing: the two-argument arity of
  * `read-check` IS `(read-check (t2/select-one entity :id id))`, and its one-argument arity is
@@ -46,9 +45,23 @@
  * stops being an unexamined assumption and becomes a failing assertion that names both answers.
  *
  * Each case consequently asserts twice: that the two native oracles agree with each other, and that
- * the facade agrees with them. The facade is called FIRST, then the constituent oracle, then the
- * entry-point oracle -- so the only side effect in play (the deny-path event publish) happens after
- * both value-producing calls and cannot influence either.
+ * the facade agrees with them.
+ *
+ * ## The deny-path side effect is asserted, not assumed away
+ *
+ * That publish is no longer a difference between the facade and `read-check`: [BoundaryFacadeImpl]
+ * reproduces it, and Region 12b compares the rows it produces against the rows the retained entry
+ * point produces on the same fixture. Two consequences for the 342-case matrix, both stated so a
+ * reader does not have to work them out:
+ *
+ *  * A denied case now publishes twice -- once from the facade, once from the entry-point oracle --
+ *    and the ordering claim this section used to make still holds for the reason that matters. The only
+ *    thing either publication does is append a `view_log` row, so neither can influence a permission
+ *    decision, whichever order they run in.
+ *  * The matrix runs with no premium features set, and `record-views!` short-circuits on
+ *    `premium-features/log-enabled?` (`src/metabase/view_log/events/view_log.clj:109`), so the 342
+ *    cases write no `view_log` row at all. Region 12b turns `:audit-app` on precisely because that is
+ *    what makes the publication observable.
  *
  * ## Naming Clojure types here is correct, not a leak
  *
@@ -262,6 +275,58 @@ class BoundaryFacadeParityTest {
     private val initializeIfNeededFn: IFn by lazy { ClojureRuntime.fn(TEST_INITIALIZE_NS, INITIALIZE_IF_NEEDED_VAR) }
 
     /**
+     * `toucan2.core/count` -- how Region 12b observes the retained audit side effect.
+     *
+     * A count rather than a select, because what the assertions compare is a DELTA across one call and
+     * nothing about the row's other columns. Counting also keeps the query to plain kv-args, with no
+     * nested Clojure vector for an `:order-by`, which is the only reason to prefer it over `select`.
+     */
+    private val countFn: IFn by lazy { ClojureRuntime.fn(TOUCAN_NS, COUNT_VAR) }
+
+    /**
+     * `metabase.app-db.core/in-transaction?` -- the anti-vacuity guard for Region 12b.
+     *
+     * `metabase.batch-processing.impl/submit!` processes a batch synchronously when
+     * `synchronous-batch-updates` is set OR when a transaction is already open
+     * (`src/metabase/batch_processing/impl.clj:55-58`), and `do-with-target-fixture` builds every
+     * fixture inside `with-temp`, hence inside a transaction. So the `view_log` insert the event
+     * ultimately performs lands immediately and is rolled back with the fixture -- no setting is
+     * temporarily written, and nothing is left behind.
+     *
+     * That is a property of the harness rather than of the code under test, which is exactly why
+     * [assertBatchUpdatesAreSynchronous] asserts it instead of relying on it. Were a fixture to stop
+     * opening a transaction, the insert would go to a 20-second grouper
+     * (`src/metabase/view_log/events/view_log.clj:84,95-99`) and every assertion in the region would
+     * observe zero rows and pass for the wrong reason -- which is not hypothetical: the `target-absent`
+     * state opens no transaction, and [withSynchronousBatchUpdates] is why that case is still sound.
+     */
+    private val inTransactionFn: IFn by lazy { ClojureRuntime.fn(APP_DB_CORE_NS, IN_TRANSACTION_VAR) }
+
+    /**
+     * `metabase.batch-processing.settings/synchronous-batch-updates` and its generated `!` setter.
+     *
+     * The second half of `submit!`'s disjunction, and the half Region 12b has to supply itself. Four of
+     * its five audit cases run inside a fixture transaction, but `do-with-target-fixture` short-circuits
+     * the `target-absent` state -- it computes one-past-the-maximum id and calls the callback directly
+     * (`test_bridge.clj:886-887`), with no `with-temp` and so no transaction. That case is the one where
+     * the assertion is that NO row appears, which is precisely where asynchronous queueing would produce
+     * a false pass: a wrongly published event would sit in the grouper and the delta would read zero.
+     * Setting the flag makes the precondition uniform across all five instead of an accident of which
+     * fixture state was chosen.
+     *
+     * `defsetting` generates the `!` setter from the same name
+     * (`src/metabase/settings/models/setting.clj:1441`); the setting exists for exactly this purpose and
+     * says so in its own docstring, "Should be used for testing purposes only"
+     * (`src/metabase/batch_processing/settings.clj:8`).
+     */
+    private val synchronousBatchUpdatesFn: IFn by lazy {
+        ClojureRuntime.fn(BATCH_SETTINGS_NS, SYNCHRONOUS_BATCH_UPDATES_VAR)
+    }
+    private val setSynchronousBatchUpdatesFn: IFn by lazy {
+        ClojureRuntime.fn(BATCH_SETTINGS_NS, "$SYNCHRONOUS_BATCH_UPDATES_VAR!")
+    }
+
+    /**
      * `metabase.premium-features.test-util/do-with-premium-features` -- already a plain
      * `[features thunk]`, which is why `test_bridge.clj` deliberately adds no wrapper for it.
      */
@@ -314,6 +379,18 @@ class BoundaryFacadeParityTest {
     /** `:oss` and `:ee`, the two registry slots `defenterprise` dispatches between. */
     private val ossKeyword: Any by lazy { ClojureRuntime.keyword(null, "oss") }
     private val eeKeyword: Any by lazy { ClojureRuntime.keyword(null, "ee") }
+
+    /**
+     * `:model/ViewLog` and the two `view_log` columns Region 12b counts on.
+     *
+     * The column keywords are snake_case because they are columns, not event keys: `generate-view`
+     * emits `:user_id` and `:has_access` (`src/metabase/view_log/events/view_log.clj:119-124`), while
+     * the event map the facade publishes uses the kebab-case `:user-id` / `:has-access`. Conflating
+     * the two would silently count nothing.
+     */
+    private val viewLogModelKeyword: Any by lazy { ClojureRuntime.keyword(MODEL_KEYWORD_NS, VIEW_LOG_MODEL_NAME) }
+    private val userIdColumnKeyword: Any by lazy { ClojureRuntime.keyword(null, "user_id") }
+    private val hasAccessColumnKeyword: Any by lazy { ClojureRuntime.keyword(null, "has_access") }
 
     /** `:library`, the premium feature the enterprise content validation is gated on. */
     private val libraryFeatureKeyword: Any by lazy { ClojureRuntime.keyword(null, LIBRARY_FEATURE_NAME) }
@@ -1522,6 +1599,400 @@ class BoundaryFacadeParityTest {
     }
 
     // =================================================================================================
+    // Region 12b -- the read-denial audit event
+    // =================================================================================================
+    //
+    // `api/read-check` does not merely throw a 403. On the denial path it catches the `ExceptionInfo` it
+    // just threw, logs, publishes `:event/read-permission-failure` with
+    // `{:user-id ... :object ... :has-access false}`, and rethrows
+    // (`src/metabase/api/common.clj:339-346`). That publication is load-bearing:
+    // `src/metabase/view_log/events/view_log.clj:229-240` subscribes to the derived topic and, for a
+    // `:model/Card` or a `:model/Dashboard` only, turns the event into a `view_log` row. A facade that
+    // returned the right `AccessResult` and published nothing would leave the ported endpoint quieter
+    // than the retained one on a security-relevant event -- invisible to every value-comparing case in
+    // this file, and invisible on the wire, which is precisely why it needs its own assertions.
+    //
+    // ## What is observed, and why it is the strongest thing reachable here
+    //
+    // The event itself is a Methodical multimethod dispatch with no return value, so there is nothing to
+    // capture without installing an auxiliary method -- global mutation this harness will not perform for
+    // an observation it can make honestly. What IS reachable is the retained CONSEQUENCE: a `view_log`
+    // row. Two conditions make it appear synchronously, both established rather than assumed:
+    //
+    //  * `premium-features/log-enabled?` must pass (`view_log.clj:109`), which
+    //    `src/metabase/premium_features/token_check.clj:710-713` satisfies from the `:audit-app` feature;
+    //  * `metabase.batch-processing.impl/submit!` must take its synchronous branch, which either an
+    //    open transaction or the `synchronous-batch-updates` setting gives it
+    //    (`src/metabase/batch_processing/impl.clj:55-58`). Four of the five cases below satisfy the
+    //    first arm from `with-temp`; the `target-absent` case opens no transaction, so
+    //    [withSynchronousBatchUpdates] supplies the second. [assertBatchUpdatesAreSynchronous] asserts
+    //    the disjunction per case rather than trusting either.
+    //
+    // ## Differential, like everything else in this file
+    //
+    // No assertion below says "the facade must write one row". Each measures the rows the FACADE call
+    // added and the rows the retained ENTRY POINT added, on the same fixture under the same principal,
+    // and requires them equal -- so the retained implementation remains the oracle for its own side
+    // effect. The one expectation written in Kotlin is the finding's own contract, that a row appears on
+    // the `Denied` outcome and on no other, and the model filter that governs it is read off the
+    // subscriber cited above rather than invented.
+
+    /**
+     * One audit case: a target, a fixture state, and whether the retained subscriber covers the model.
+     *
+     * [subscribed] is not an outcome prediction. It restates
+     * `(#{:model/Card :model/Dashboard} (t2/model object))` from `view_log.clj:235`, which is a filter
+     * on the model and nothing else -- so a `Denied` collection publishes the same event and writes no
+     * row, and asserting that is what distinguishes "the retained event was published" from "something
+     * inserted a `view_log` row".
+     */
+    private data class AuditCase(
+        val target: TargetKind,
+        val state: FixtureState,
+        val subscribed: Boolean,
+        val label: String,
+    )
+
+    /**
+     * The five audit cases, chosen to make each of the three outcomes and both sides of the subscriber
+     * filter observable in one run.
+     *
+     * `rasta` is the principal throughout: it is the only one for which the fixture states below produce
+     * more than one distinct outcome, and holding the principal fixed keeps each row about the outcome
+     * and the model rather than about identity, which the 342-case matrix already covers exhaustively.
+     */
+    private val auditCases: List<AuditCase> = listOf(
+        AuditCase(TargetKind.CARD, FixtureState.PRESENT_NO_PERMISSIONS, true, "a denied Card read"),
+        AuditCase(TargetKind.DASHBOARD, FixtureState.PRESENT_NO_PERMISSIONS, true, "a denied Dashboard read"),
+        AuditCase(TargetKind.COLLECTION, FixtureState.PRESENT_NO_PERMISSIONS, false, "a denied Collection read"),
+        AuditCase(TargetKind.CARD, FixtureState.TARGET_ABSENT, true, "a Card read of an absent row"),
+        AuditCase(TargetKind.CARD, FixtureState.COLLECTION_READ_GRANTED, true, "a permitted Card read"),
+    )
+
+    /**
+     * How many permission-failure `view_log` rows [userId] currently has.
+     *
+     * `:has_access false` narrows the count to permission failures, which is the column
+     * `generate-view` fills from the event's `:has-access` key. No `:model` or `:model_id` condition:
+     * every assertion here reads a DELTA across a single call, and a delta needs no further filter --
+     * whereas filtering on `model_id` would have to contend with a Card and a Dashboard legitimately
+     * sharing an integer id across two tables.
+     */
+    private fun viewLogDenialRows(userId: Int): Long {
+        val counted = countFn.invoke(
+            viewLogModelKeyword,
+            userIdColumnKeyword,
+            userId,
+            hasAccessColumnKeyword,
+            false,
+        )
+        return (counted as? Number)?.toLong()
+            ?: fail(
+                "`$TOUCAN_NS/$COUNT_VAR` on `:$MODEL_KEYWORD_NS/$VIEW_LOG_MODEL_NAME` returned " +
+                    "${describe(counted)} instead of a number, so no audit assertion in this region can " +
+                    "be trusted.",
+            )
+    }
+
+    /**
+     * Runs [body] with everything the audit observation needs: `:audit-app` on, batch processing
+     * synchronous.
+     *
+     * Both conditions belong together because neither alone makes the row observable -- `log-enabled?`
+     * decides whether the event is turned into a submission at all
+     * (`src/metabase/view_log/events/view_log.clj:109`), and the synchronous branch decides whether the
+     * submission reaches the table before the count runs.
+     */
+    private fun <T> withAuditObservation(body: () -> T): T =
+        withSynchronousBatchUpdates { withPremiumFeatures(listOf(AUDIT_APP_FEATURE_NAME), body) }
+
+    /**
+     * Runs [body] with batch processing forced synchronous, restoring the previous value afterwards.
+     *
+     * The restore writes the original value back when it was set and clears the setting when it was the
+     * default, so the `setting` table ends as it began. `nil` is what `defsetting`'s setter takes to
+     * clear a value, and clearing is indistinguishable from an explicit `false` here because `false` is
+     * this setting's declared default (`src/metabase/batch_processing/settings.clj:10`).
+     *
+     * One consequence worth naming: with the flag on and no transaction open -- the `target-absent`
+     * case -- a wrongly published event would write a row that OUTLIVES the test rather than rolling
+     * back. That only happens on a failure, and a failure that leaves evidence is preferable to one that
+     * disappears; the alternative, leaving that case asynchronous, hides the failure entirely.
+     */
+    private fun <T> withSynchronousBatchUpdates(body: () -> T): T {
+        val original = clojureTruthy(synchronousBatchUpdatesFn.invoke())
+        setSynchronousBatchUpdatesFn.invoke(true)
+        return try {
+            body()
+        } finally {
+            setSynchronousBatchUpdatesFn.invoke(if (original) true else null)
+        }
+    }
+
+    /**
+     * Asserts the `view_log` insert will happen before the measurement reads it.
+     *
+     * This mirrors `metabase.batch-processing.impl/submit!`'s own condition rather than a proxy for it:
+     * `(or (synchronous-batch-updates) (mdb/in-transaction?))`
+     * (`src/metabase/batch_processing/impl.clj:55-58`). Asserting the real disjunction is what keeps the
+     * guard honest as fixtures change -- four of the five cases satisfy the second arm from `with-temp`
+     * and the fifth satisfies the first from [withSynchronousBatchUpdates], and the guard does not care
+     * which.
+     *
+     * The failure it exists for is silent by construction: with neither arm true, the row is queued for
+     * up to twenty seconds (`src/metabase/view_log/events/view_log.clj:84,95-99`), every delta in this
+     * region reads zero, and every equality between two zeroes holds.
+     */
+    private fun assertBatchUpdatesAreSynchronous(where: String) {
+        val flagged = clojureTruthy(synchronousBatchUpdatesFn.invoke())
+        val transactional = clojureTruthy(inTransactionFn.invoke())
+        assertTrue(
+            flagged || transactional,
+            "Batch processing is asynchronous while measuring $where: " +
+                "`$BATCH_SETTINGS_NS/$SYNCHRONOUS_BATCH_UPDATES_VAR` is $flagged and " +
+                "`$APP_DB_CORE_NS/$IN_TRANSACTION_VAR` is $transactional. " +
+                "`metabase.batch-processing.impl/submit!` writes the `view_log` row immediately only " +
+                "when one of those holds (`src/metabase/batch_processing/impl.clj:55-58`); otherwise the " +
+                "row is queued for up to 20 seconds, every delta in this region reads zero, and every " +
+                "equality here is satisfied while proving nothing.",
+        )
+    }
+
+    /**
+     * The gate: a denied Card read publishes the retained event, and publishes exactly what
+     * `api/read-check` publishes.
+     *
+     * Three assertions, each closing a different failure. The outcome is compared against the native
+     * entry point, so this case cannot pass on a fixture that stopped denying. The facade's row count is
+     * compared against the entry point's, which is the fidelity claim. And the count is asserted
+     * non-zero, which is what stops the comparison from holding as `0 == 0` -- the shape every other
+     * assertion in this region would take if the publication were dropped again.
+     */
+    @Test
+    @DisplayName("checkRead: a denied Card read publishes the same audit event api/read-check publishes")
+    fun deniedReadPublishesTheRetainedAuditEvent() {
+        withAuditObservation {
+            withTargetFixture(TargetKind.CARD, FixtureState.PRESENT_NO_PERMISSIONS.name) { fixture ->
+                val id = fixture.targetId
+                withSessionPrincipal(TEST_USER_RASTA) {
+                    assertBatchUpdatesAreSynchronous("a denied Card read")
+                    val userId = assertNotNull(
+                        facade.currentUserId(),
+                        "The session probe bound no principal, so there is no `user_id` to count " +
+                            "`view_log` rows for and this case would measure nothing.",
+                    )
+
+                    val before = viewLogDenialRows(userId)
+                    val fromFacade = facade.checkRead(TargetKind.CARD, id)
+                    val afterFacade = viewLogDenialRows(userId)
+                    val viaEntryPoint = nativeDecisionViaEntryPoint(Arity.READ, TargetKind.CARD, id)
+                    val afterNative = viewLogDenialRows(userId)
+
+                    assertEquals(
+                        viaEntryPoint,
+                        fromFacade,
+                        "The fixture did not produce a denial: `$API_COMMON_NS/$READ_CHECK_VAR` said " +
+                            "${render(viaEntryPoint)} and the facade said ${render(fromFacade)} for Card " +
+                            "$id. Until both deny, this case says nothing about the audit event.",
+                    )
+                    assertEquals(
+                        AccessResult.Denied,
+                        fromFacade,
+                        "This case exists to exercise the DENY path, and the fixture " +
+                            "${FixtureState.PRESENT_NO_PERMISSIONS.bridgeState} answered " +
+                            "${render(fromFacade)} instead. Fix the fixture rather than the assertion: " +
+                            "with any other outcome the row counts below are all zero and prove nothing.",
+                    )
+                    assertEquals(
+                        1L,
+                        afterFacade - before,
+                        "BoundaryFacade.checkRead denied Card $id and wrote " +
+                            "${afterFacade - before} permission-failure `view_log` rows for user " +
+                            "$userId, where the retained deny path writes exactly one. The facade must " +
+                            "publish `:event/read-permission-failure` with the instance it dispatched " +
+                            "`$CAN_READ_VAR` on -- an id in `:object` would make " +
+                            "`view_log.clj:235`'s model filter miss and lose the row silently.",
+                    )
+                    assertEquals(
+                        afterNative - afterFacade,
+                        afterFacade - before,
+                        "The facade and `$API_COMMON_NS/$READ_CHECK_VAR` produced different numbers of " +
+                            "audit rows for the same denied Card $id: the facade " +
+                            "${afterFacade - before}, the retained entry point " +
+                            "${afterNative - afterFacade}. The retained path is the oracle for its own " +
+                            "side effect, so any difference is the finding this case exists to catch.",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs one [AuditCase] and returns what it observed: its label, its outcome, and the number of
+     * permission-failure `view_log` rows the FACADE call added.
+     *
+     * The three per-case assertions live here rather than in the caller because each is a statement
+     * about this case alone -- that both paths agreed on the outcome, that they wrote the same number
+     * of rows, and that the number is the one the outcome and the subscriber's model filter imply. The
+     * statements about the SET of cases stay in the caller, which is where they are meaningful.
+     *
+     * Both row counts are read around each call separately, so the facade's rows and the entry point's
+     * are attributed rather than summed. The facade is called first, then the entry-point oracle; the
+     * only side effect either has is appending a row, so neither can influence the other's decision.
+     */
+    private fun measureAuditCase(case: AuditCase): Triple<String, AccessResult, Long> =
+        withTargetFixture(case.target, case.state.name) { fixture ->
+            val id = fixture.targetId
+            withSessionPrincipal(TEST_USER_RASTA) {
+                assertBatchUpdatesAreSynchronous(case.label)
+                val userId = assertNotNull(
+                    facade.currentUserId(),
+                    "The session probe bound no principal while measuring ${case.label}.",
+                )
+
+                val before = viewLogDenialRows(userId)
+                val fromFacade = facade.checkRead(case.target, id)
+                val afterFacade = viewLogDenialRows(userId)
+                val viaEntryPoint = nativeDecisionViaEntryPoint(Arity.READ, case.target, id)
+                val afterNative = viewLogDenialRows(userId)
+
+                val facadeRows = afterFacade - before
+                val nativeRows = afterNative - afterFacade
+
+                assertEquals(
+                    viaEntryPoint,
+                    fromFacade,
+                    "${case.label}: the facade said ${render(fromFacade)} and " +
+                        "`$API_COMMON_NS/$READ_CHECK_VAR` said ${render(viaEntryPoint)} for " +
+                        "${itemModelName(case.target)} $id, so the two calls are not on the same " +
+                        "path and their audit rows cannot be compared.",
+                )
+                assertEquals(
+                    nativeRows,
+                    facadeRows,
+                    "${case.label}: the facade wrote $facadeRows permission-failure `view_log` " +
+                        "rows and `$API_COMMON_NS/$READ_CHECK_VAR` wrote $nativeRows for the " +
+                        "same ${itemModelName(case.target)} $id, outcome ${render(fromFacade)}. " +
+                        "The retained path is the oracle for its own side effect.",
+                )
+
+                val expected = if (fromFacade == AccessResult.Denied && case.subscribed) 1L else 0L
+                assertEquals(
+                    expected,
+                    facadeRows,
+                    "${case.label}: expected $expected audit rows and saw $facadeRows. The " +
+                        "contract is that `:event/read-permission-failure` is published on the " +
+                        "Denied outcome and on no other -- never on NotFound, where no instance " +
+                        "was even fetched, and never on Allowed -- and that a row follows only " +
+                        "for the models `view_log.clj:235` filters to " +
+                        "(`:$MODEL_KEYWORD_NS/Card`, `:$MODEL_KEYWORD_NS/Dashboard`). Observed " +
+                        "outcome ${render(fromFacade)}, subscribed model ${case.subscribed}.",
+                )
+
+                Triple(case.label, fromFacade, facadeRows)
+            }
+        }
+
+    /**
+     * The event is published on the `Denied` outcome and on no other, and only the retained subscriber
+     * decides whether a row follows.
+     *
+     * Five cases in one test rather than five tests, because the anti-vacuity check at the end is a
+     * statement about the SET: without it, a facade that published nothing would satisfy every
+     * `deltaFacade == deltaNative` here as `0 == 0`, and a subscriber filter that had stopped working
+     * would look identical to one that never matched.
+     */
+    @Test
+    @DisplayName("checkRead: an audit row appears on the Denied outcome only, for the subscribed models only")
+    fun auditRowsTrackTheOutcomeAndTheSubscribedModels() {
+        val observed = withAuditObservation { auditCases.map(::measureAuditCase) }
+
+        assertEquals(
+            auditCases.size,
+            observed.size,
+            "Only ${observed.size} of ${auditCases.size} audit cases ran, so the coverage below is not " +
+                "the coverage this test claims.",
+        )
+        assertTrue(
+            observed.any { (_, outcome, rows) -> outcome == AccessResult.Denied && rows == 1L },
+            "No case produced an audit row. Every `deltaFacade == deltaNative` above then held as " +
+                "0 == 0, which is exactly the shape a dropped publication takes -- so this set proved " +
+                "nothing. Observed: $observed.",
+        )
+        assertTrue(
+            observed.any { (_, outcome, rows) -> outcome == AccessResult.Denied && rows == 0L },
+            "No case produced a denial WITHOUT an audit row, so `view_log.clj:235`'s model filter was " +
+                "never exercised and a row appearing for every denial would have passed. Observed: " +
+                "$observed.",
+        )
+        assertTrue(
+            observed.any { (_, outcome, _) -> outcome == AccessResult.NotFound },
+            "No case produced NotFound, so the assertion that an absent row publishes nothing was " +
+                "never reached. Observed: $observed.",
+        )
+        assertTrue(
+            observed.any { (_, outcome, _) -> outcome == AccessResult.Allowed },
+            "No case produced Allowed, so the assertion that a permitted read publishes nothing was " +
+                "never reached. Observed: $observed.",
+        )
+    }
+
+    /**
+     * `checkWrite` publishes no `:event/read-permission-failure`, and this assertion's limit is stated
+     * rather than glossed.
+     *
+     * What it proves: a denied `checkWrite` adds no permission-failure `view_log` row, so the READ topic
+     * was not published from the write arity -- which is the contract, since that topic's `:object`
+     * would be attributed to a read that never happened.
+     *
+     * What it cannot prove: that nothing at all was published. `api/write-check` publishes
+     * `:event/write-permission-failure` (`src/metabase/api/common.clj:361-366`) and
+     * `view_log.clj:226-240` derives a subscriber for the READ topic only, so the write topic writes no
+     * `view_log` row either -- and a zero delta therefore cannot distinguish "published the write topic"
+     * from "published nothing". Distinguishing them needs an auxiliary method on the multimethod, i.e.
+     * global mutation of the dispatch table, which this harness does not perform for an observation it
+     * can make honestly. The write arity has no production caller (AAP 0.9.3 C-7), so the ambiguity is
+     * currently unobservable in any case; [BoundaryFacadeImpl.checkWrite] records the decision and the
+     * condition under which it must be revisited.
+     */
+    @Test
+    @DisplayName("checkWrite: a denial publishes no :event/read-permission-failure")
+    fun deniedWritePublishesNoReadPermissionFailure() {
+        withAuditObservation {
+            withTargetFixture(TargetKind.CARD, FixtureState.PRESENT_NO_PERMISSIONS.name) { fixture ->
+                val id = fixture.targetId
+                withSessionPrincipal(TEST_USER_RASTA) {
+                    assertBatchUpdatesAreSynchronous("a denied Card write")
+                    val userId = assertNotNull(
+                        facade.currentUserId(),
+                        "The session probe bound no principal, so this case would measure nothing.",
+                    )
+
+                    val before = viewLogDenialRows(userId)
+                    val fromFacade = facade.checkWrite(TargetKind.CARD, id)
+                    val afterFacade = viewLogDenialRows(userId)
+
+                    assertEquals(
+                        AccessResult.Denied,
+                        fromFacade,
+                        "This case exists to exercise the write DENY path and the facade answered " +
+                            "${render(fromFacade)} for Card $id. With any other outcome the row count " +
+                            "below is trivially zero.",
+                    )
+                    assertEquals(
+                        0L,
+                        afterFacade - before,
+                        "BoundaryFacade.checkWrite denied Card $id and added ${afterFacade - before} " +
+                            "permission-failure `view_log` rows. It must publish no " +
+                            "`:event/read-permission-failure`: that topic's `:object` would be recorded " +
+                            "as a denied READ of a row nobody tried to read.",
+                    )
+                }
+            }
+        }
+    }
+
+    // =================================================================================================
     // Region 13 -- the arithmetic self-check
     // =================================================================================================
 
@@ -1646,6 +2117,8 @@ class BoundaryFacadeParityTest {
         // Namespaces. Held as constants so a failure message names the same var the resolution used, and
         // so the sanctioned interop surface of this harness can be read off one block.
         const val CLOJURE_CORE_NS = "clojure.core"
+        const val APP_DB_CORE_NS = "metabase.app-db.core"
+        const val BATCH_SETTINGS_NS = "metabase.batch-processing.settings"
         const val API_COMMON_NS = "metabase.api.common"
         const val MODEL_INTERFACE_NS = "metabase.models.interface"
         const val TOUCAN_NS = "toucan2.core"
@@ -1667,6 +2140,9 @@ class BoundaryFacadeParityTest {
         const val CAN_WRITE_VAR = "can-write?"
         const val CHECK_ALLOWED_CONTENT_VAR = "check-allowed-content"
         const val CURRENT_USER_ID_VAR = "*current-user-id*"
+        const val COUNT_VAR = "count"
+        const val IN_TRANSACTION_VAR = "in-transaction?"
+        const val SYNCHRONOUS_BATCH_UPDATES_VAR = "synchronous-batch-updates"
         const val HAS_FEATURE_VAR = "has-feature?"
         const val INITIALIZE_IF_NEEDED_VAR = "initialize-if-needed!"
         const val DO_WITH_PREMIUM_FEATURES_VAR = "do-with-premium-features"
@@ -1677,6 +2153,12 @@ class BoundaryFacadeParityTest {
 
         /** The premium feature the enterprise content validation is gated on. */
         const val LIBRARY_FEATURE_NAME = "library"
+
+        /** The premium feature `premium-features/log-enabled?` accepts; without it no view is recorded. */
+        const val AUDIT_APP_FEATURE_NAME = "audit-app"
+
+        /** The audit model Region 12b counts rows of. */
+        const val VIEW_LOG_MODEL_NAME = "ViewLog"
 
         // Test users, as `test_bridge.clj` accepts them. `:lucky` is the matrix's no-access principal;
         // `:trashbird` is deliberately not used -- its user row is inactive, so no session for it can

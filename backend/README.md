@@ -102,6 +102,53 @@ or stay on JDK 25 and skip the task, which costs only in-editor feedback and no 
 Both forms were exercised for this document; the JDK-21-daemon form runs `:clojure-compat:detekt` and
 `:bookmarks:detekt` and still produces class files targeting JVM 25.
 
+What Detekt reports on the JDK-21 path is default-ruleset *threshold* findings, and as this document
+was written the whole list was ten, none in `clojure-compat`:
+
+| Rule | Where | Why it is accepted |
+| --- | --- | --- |
+| `LargeClass` ×5 | `BookmarkControllerTest`, `BookmarkServiceTest`, `BookmarkResultNormalizerTest`, `DialectTest`, `BookmarkDifferentialResponseTest` | One executable home per retained assertion and per parity scenario (AAP §0.9.1.1, §0.9.1.2). Splitting them would fragment the assertion-level mapping in [`bookmarks/PARITY.md`](bookmarks/PARITY.md). |
+| `TooManyFunctions` | `BookmarkValidationErrors` | It mirrors the retained Malli error envelope field by field, which §0.10.2 requires be reproduced from captured baselines. |
+| `LongParameterList` ×3 | `Capture`, `Normalized`, `FixtureSpec` in the differential harness | Data holders for one captured response, one normalized response and one fixture row; collapsing a field into a bag would hide what each comparison treatment reads. |
+| `CyclomaticComplexMethod` | `timestampShape` | The per-engine `created_at` lexical classifier — one branch per shape §0.10.2 compares. |
+
+Everything mechanically fixable was fixed rather than accepted: a `ReturnCount` on the facade's
+three-valued decision, two `LongMethod`s on `@TestFactory` bodies that inlined their case lists, a
+`LongParameterList` on a test row builder and thirteen `MaxLineLength`s. The exact list still moves
+with the code, so read it from the run rather than from here. They are advisory:
+every Detekt task runs with
+`ignoreFailures = true`, the generated configuration switches on exactly one rule of its own
+(`ForbiddenImport`, the seam rule), and the enforcing controls are the three tasks in
+[§7](#7-the-seam-and-how-it-is-enforced). The class and method sizes are a direct consequence of the
+plan — one executable home for each of the 36 retained assertions and each of the 342 facade parity
+cases (AAP §0.9.1.1, §0.9.1.2) — so they are accepted rather than split or suppressed. List them for
+yourself with the JDK-21 command above; the reports also land in `<module>/build/reports/detekt/`.
+
+### The one deprecation warning this build emits
+
+Every invocation ends with:
+
+```text
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 10.
+```
+
+It comes from the pinned Detekt plugin, not from anything in this tree. `--warning-mode all` names the
+call — `ReportingExtension.file(String)`, [removed in Gradle
+10](https://docs.gradle.org/9.5.1/userguide/upgrading_version_9.html#reporting_extension_file) — and
+`--stacktrace` attributes it to `io.gitlab.arturbosch.detekt.DetektPlugin.apply(DetektPlugin.kt:28)`,
+reached from the `apply(plugin = "io.gitlab.arturbosch.detekt")` convention in
+[`build.gradle.kts`](build.gradle.kts). Reproduce with:
+
+```bash
+./gradlew --warning-mode all --stacktrace help
+```
+
+No authored `.kts` in this tree touches `ReportingExtension`, so there is nothing here to fix. The two
+things that would silence it are both worse: bumping Detekt deviates from the version AAP §0.6.1 pins,
+and dropping the plugin removes the in-editor seam feedback and would make `-x detekt` above an unknown
+task. It is recorded here because the acceptance gate treats an unexplained new warning as blocking —
+this one is explained, attributed and confined to Gradle's own deprecation channel.
+
 ### `./bin/mage backend-publish` is a prerequisite of the Clojure entry points
 
 ```bash
@@ -120,16 +167,18 @@ bun run generate-openapi
 ```
 
 Two facts make it mandatory rather than advisory. [`deps.edn`](../deps.edn) now carries a top-level
-`metabase.backend/clojure-compat` coordinate and a matching file repository, so every Clojure
-invocation resolves the facade while building its basis — and it does that *before* any CI hook could
-run. And `metabase.compat.RingEntryPoint` is named in an `(:import …)` form in
+`metabase.backend/clojure-compat` coordinate, so every Clojure invocation resolves the facade while
+building its basis — and it does that *before* any CI hook could run. And
+`metabase.compat.RingEntryPoint` is named in an `(:import …)` form in
 [`src/metabase/api_routes/routes.clj`](../src/metabase/api_routes/routes.clj), so the class must
 resolve **regardless of which arm of the rollback `if` is taken**; selecting the Clojure
 implementation does not make the artifact optional.
 
 Publication targets the local Maven repository — `~/.m2/repository`, or `maven.repo.local` when that
-system property is set. Babashka consumes `-D` arguments itself, so pass system properties through
-`GRADLE_OPTS`:
+system property is set. That is the *only* place the artifacts live, and no `:mvn/repos` entry is
+needed for them: tools.deps always consults the local Maven repository, and
+`metabase.compat.ModuleClassLoader` resolves the shaded bookmarks jar from the same location. Babashka
+consumes `-D` arguments itself, so pass system properties through `GRADLE_OPTS`:
 
 ```bash
 GRADLE_OPTS=-Dmaven.repo.local=/tmp/m2 ./bin/mage backend-publish
@@ -149,7 +198,7 @@ the artifact.
 Both publications share one version:
 
 ```text
-0.0.0-<git-describe>-<sha256-12>
+0.0.0-<sha256-12>
 ```
 
 The hash is computed at Gradle **configuration** time over the contents of every file under
@@ -161,37 +210,39 @@ a coordinate the local Maven cache has never seen. That removes the stale-jar pr
 
 ```bash
 cd backend
-./gradlew -q printBackendVersion       # 0.0.0-notag-339c4de81f69
-./gradlew -q printBackendSourceHash    # 339c4de81f69
+./gradlew -q printBackendVersion       # e.g. 0.0.0-e93896b64754 — moves with any hashed source
 ./gradlew -q printBackendVersionInputs # every file feeding the hash, one path per line
 ```
 
-Each prints exactly one line (the last, one path per line) and nothing else, so all three are usable
-verbatim under `-q` in a CI check.
+The first prints exactly one line, the second one path per line, and neither prints anything else, so
+both are usable verbatim under `-q` in a CI check.
 
-**tools.deps does not interpolate**, so the version appears *literally* in `deps.edn`. The publish
-task rewrites that one string, and it is committed alongside the source that produced it. Because the
-version is a content hash, the rewrite is a no-op unless a `backend/` source actually changed. The CI
-check recomputes the value and **fails** when it disagrees with the committed coordinate, so a stale
-`deps.edn` is a build failure rather than a silent version mismatch.
+**tools.deps does not interpolate**, so the version appears *literally* in `deps.edn`. It is
+maintained by hand — commit what `printBackendVersion` prints, alongside the source change that moved
+it — and because the version is a content hash, nothing needs committing unless a `backend/` source
+actually changed. The CI check recomputes the value and **fails** when it disagrees with the committed
+coordinate, so a stale `deps.edn` is a build failure rather than a silent version mismatch.
 
-### The `<git-describe>` component is the nearest tag only
+### Nothing about the clone is in the version
 
-A full `git describe` embeds the commit count and abbreviated SHA and so changes on *every* commit,
-which would force a `deps.edn` rewrite per commit and leave that CI check failing permanently. The
-build therefore:
+The version is derived from file **content alone**: no `git describe`, no tag, no branch, no property
+override. Two consequences, and both are the point:
 
-- uses `git describe --tags --abbrev=0` — the nearest reachable tag, so the string moves only when a
-  release tag moves;
-- sanitizes it to `[A-Za-z0-9._]`, mapping every other character to `-`;
-- falls back to the literal `notag` when git is unavailable, the clone is shallow, or no tag is
-  reachable. CI checkouts are frequently shallow, so this is a routine path, not an exceptional one —
-  it is the live path in a fresh worktree of this repository, which carries no tags at all;
-- accepts `-PbackendVersionGitDescribe=<value>` to pin it explicitly.
+- every clone publishes the same coordinate for the same sources, so the literal in `deps.edn` is
+  resolvable everywhere — on a shallow CI checkout, in a fresh worktree, and in a full clone that has
+  release tags reachable;
+- the CI staleness check compares the **whole** string
+  ([`.github/workflows/backend.yml`](../.github/workflows/backend.yml), step *Verify the deps.edn
+  backend coordinate is not stale*), because there is no clone-dependent component left for it to
+  tolerate. Its error message names the exact line to commit.
 
-Because a shallow CI clone can legitimately disagree with a full local clone about the tag,
-`printBackendVersion` and `printBackendSourceHash` report the two halves separately, so a check can
-compare the part that must match rather than the whole string.
+An earlier revision prefixed the hash with the nearest reachable tag (`git describe --tags
+--abbrev=0`, sanitized, falling back to `notag`) and accepted `-PbackendVersionGitDescribe` to pin it.
+That is gone, and deliberately so: no publish hook passed the property — `./bin/mage
+backend-publish`, the `prepare-backend` action and `bin/build.sh` all invoke `publishToMavenLocal`
+bare — so a clone with a reachable tag published `0.0.0-<tag>-<hash>` while `deps.edn` pinned
+`0.0.0-notag-<hash>`, and every command in [§2](#2-build-and-publish) failed to resolve the facade
+there while a tag-less CI checkout stayed green.
 
 Documentation-only files are **not** hash inputs: `printBackendVersionInputs` lists no Markdown, so
 editing this README or `bookmarks/PARITY.md` cannot move the coordinate.
@@ -214,7 +265,7 @@ what produces a test that passes while proving nothing.
 | Task | Classpath | What it is for |
 | --- | --- | --- |
 | `:bookmarks:test` | The module's own output plus its Gradle-resolved dependencies, parent-loaded | Controller, service, normalizer and dialect units. Fast. |
-| `:module-verification:test` | The retained-Clojure classpath, plus `clojure-compat`, plus the **shaded** jar — with the bookmarks main output and its unshaded dependencies deliberately **absent** | The only place the entry point's real job is exercised: discovering and child-loading a shaded artifact. The absence of the module's own output is what makes the exercise real. |
+| `:module-verification:test` | The retained-Clojure classpath, plus `clojure-compat`, plus the **shaded** jar — with the bookmarks main output and its unshaded dependencies deliberately **absent** | The only place the entry point's real job is exercised: discovering and child-loading a shaded artifact. The absence of the module's own output is what makes the exercise real. It is also the only classpath on which the retained Clojure implementation and the shaded artifact can be driven side by side, which is what `BookmarkDifferentialResponseTest` does (§12). |
 
 `:clojure-compat:test` carries the boundary-facade parity matrix, the entry-point ABI and the
 classloader delegation table.
@@ -262,6 +313,59 @@ background" — the command then appears to succeed while testing nothing.
 `./bin/mage start-db` recreates its container from scratch: it runs `docker kill` and `docker rm`
 first. On a shared machine, check whether the container is already running before you invoke it.
 
+### The one Clojure file in this tree, and which Clojure gates reach it
+
+[`clojure-compat/src/test/resources/metabase/compat/test_bridge.clj`](clojure-compat/src/test/resources/metabase/compat/test_bridge.clj)
+is the only `.clj` file under `backend/`. It exists because Kotlin can invoke an `IFn` but cannot
+expand a Clojure macro, so the harness needs function wrappers over `mt/with-temp`,
+`mt/with-non-admin-groups-no-root-collection-perms`, the trash helper and the real session middleware
+(AAP §0.7.3, §0.9.1.2).
+
+It is **deliberately outside both repository-wide Clojure gates** — `./bin/mage kondo` and
+`./bin/mage cljfmt-all` — and neither omission is an oversight:
+
+- clj-kondo lints the roots listed in `deps.edn`'s `:kondo/all` alias — `src`, `test`,
+  `enterprise/backend/{src,test}`, `bin/*` and `modules/drivers/*` — and `.cljfmt.edn`'s `:paths` is
+  the same shape. Neither names `backend/`.
+- Adding `backend/` to either would change `.cljfmt.edn` or the clj-kondo configuration, and neither
+  is in the ten-file allow-list this change set is measured against — an eleventh changed path fails
+  the no-collateral-change gate (AAP §0.9.3 C-3, and [§12](#12-gates-and-thresholds)). The gate wins
+  over the lint coverage.
+
+One gate does reach it, and it needs no configuration change to do so: the repository's `lint-staged`
+pre-commit rule is keyed on the glob `**/*.{clj,cljc,cljs,bb}` rather than on `.cljfmt.edn`'s
+`:paths`, so `./bin/mage cljfmt-files` and `./bin/mage fix-unused-requires` run over this file
+whenever it is staged (`lint-staged.config.cjs`). It is therefore kept cljfmt-clean and
+unused-require-free on every commit, even though `./bin/mage cljfmt-all --force-check` — which walks
+`:paths` — never visits it. If you edit it outside a commit, run
+`./bin/mage cljfmt-files backend/clojure-compat/src/test/resources/metabase/compat/test_bridge.clj`
+yourself; the hook would otherwise reformat it under you at commit time, and because the file lives
+under a module's `src` tree it is a **version-hash input**, so a reformat moves the published
+coordinate and `deps.edn` has to be re-pinned
+([§3](#3-versioning-and-the-depsedn-coordinate)).
+
+What kondo would say if it did lint the file is known rather than guessed. Run it yourself:
+
+```bash
+clojure -M:kondo --lint backend/clojure-compat/src/test/resources/metabase/compat/test_bridge.clj
+```
+
+It reports **14 warnings, 0 errors** — every one the same `:metabase/modules … :uses` module-boundary
+warning, at lines 131–144, for requiring `api-keys`, `app-db`, `collections`,
+`initialization-status`, `permissions`, `premium-features`, `request`, `server`, `test` (four times)
+and `util` (twice) from a `metabase.compat.*` namespace. Those warnings are **correct and expected,
+not defects**: the module-boundary linter's whole purpose is to stop production code reaching across
+module lines, and this file's purpose is to reach across them — it composes the real
+`wrap-current-user-info` and `bind-current-user` middleware and the real permission-grant helpers so
+that the facade parity comparison runs under the bindings a genuine request carries, which AAP §0.7.3
+requires and which reconstruction from a user id provably cannot achieve. It is a **test resource**,
+never on a production classpath, and it is loaded only by `:clojure-compat:test` and
+`:module-verification:test`.
+
+The consequence to keep in mind: a change to this file is reviewed rather than linted. The Kotlin
+tests that drive it are the functional gate — a broken wrapper fails
+`BoundaryFacadeParityTest`'s 342 cases immediately.
+
 ---
 
 ## 5. Rollback
@@ -278,9 +382,15 @@ touching the settings module, which is out of bounds for this port, and the repo
 behaviour this way — the `:test` alias selects its run mode, its in-memory application database and
 its Jetty port through plain `-D` properties.
 
-This same switch is the differential-parity baseline leg: one CI run exercises both implementations,
-once with the property and once without. **Rollback is therefore verified on every build rather than
-assumed.**
+This same switch is the differential-parity baseline leg: one CI job exercises both implementations,
+once with the property and once without, and the job runs **once per application database** — H2,
+PostgreSQL and MySQL (`be-bookmarks-differential` in
+[`.github/workflows/backend.yml`](../.github/workflows/backend.yml), a matrix over the engine, with
+the two legs of an engine always run against the same database). Three engines matter here rather
+than only in the Kotlin suite, because the engines differ exactly where the comparison is sharpest:
+`created_at` is zoned on PostgreSQL and H2 and naive on MySQL, and MySQL sorts NULLs first under the
+plain `ASC` the ordering join emits there. **Rollback is therefore verified on every build, on every
+engine, rather than assumed.**
 
 Under both settings the route resolves behind the same `+auth` wrapper and reports the same three
 paths and the same four operationIds — `get-api-bookmark`, `put-api-bookmark-ordering`,
@@ -320,8 +430,9 @@ single jar carrying its own Spring, Exposed, Servlet 6.1, Validation and Jackson
 | **Child-first** | `jakarta.servlet.**`, `jakarta.validation.**`, `org.springframework.**`, `tools.jackson.**`, `org.jetbrains.exposed.**`, `org.hibernate.validator.**` | The module's versions must win. The parent has an incompatible Servlet API and no Spring at all. |
 | **Parent-first** | `java.**`, `javax.sql.**`, `clojure.**`, `kotlin.**`, `org.slf4j.**`, `com.fasterxml.jackson.annotation.**`, `metabase.compat.**` | Shared types must be *one* type. `javax.sql.DataSource` crosses the boundary as a value; `metabase.compat.**` is the SPI both sides implement, so it must resolve to the same `Class` on both sides or the classic double-loaded-interface failure follows; `kotlin.**` is one 2.3.20 runtime serving both loaders; `org.slf4j.**` routes the module's logs to Metabase's Log4j 2 instead of a shaded Logback; `jackson-annotations` stays at the host's version (transitively resolved 2.21 — `deps.edn` pins core and databind at 2.21.5, and no 2.21.5 release of annotations exists). |
 
-Two servlet API versions coexist **by loader, never by convergence**. Tomcat is excluded outright,
-because nothing here binds a port.
+Two servlet API versions coexist **by loader, never by convergence**. The Tomcat *servlet container*
+is excluded, because nothing here binds a port — see [§7](#7-the-seam-and-how-it-is-enforced) for what
+that exclusion covers and what it deliberately does not.
 
 The shaded jar is deliberately **not** on the tools.deps classpath — putting it there would place
 Servlet 6.1 beside Jetty's 5.0 in the parent, which is the exact collision this design avoids. It is
@@ -329,11 +440,51 @@ located instead through `metabase/compat/modules.properties` *inside the compat 
 `<prefix>=<group>:<artifact>:<version>` line per module, resolved against the local Maven repository;
 in a release build, from `META-INF/metabase-modules/bookmarks-<version>.jar` inside the uberjar.
 
-The tools.deps classpath consequently gains **three** jars and no more — `clojure-compat` itself plus
-`kotlin-stdlib` and `kotlin-reflect`, both 2.3.20, which the facade declares as real runtime
-dependencies. Verify with `clojure -Spath`. None of the three conflicts with anything Metabase ships,
-and the Kotlin pair is the same 2.3.20 the module shades, which is why `kotlin.**` delegates
-parent-first: one Kotlin runtime, two loaders.
+### What the parent classpath actually gains
+
+Two figures, both measured, and they are **not** the same figure. Conflating them is how three
+comments in this tree came to claim two, three and two jars respectively while resolution said
+something else again.
+
+**(a) The compat publication's own closure — four jars.** This is what the published POM commits to
+and what the gate asserts:
+
+| # | Artifact | Why it is there |
+| --- | --- | --- |
+| 1 | `metabase.backend:clojure-compat` | The publication `deps.edn` names. |
+| 2 | `org.jetbrains.kotlin:kotlin-stdlib:2.3.20` | A real runtime dependency of the facade, declared `api` so it reaches the published POM. |
+| 3 | `org.jetbrains.kotlin:kotlin-reflect:2.3.20` | Also `api`, and not optional: `kotlin.**` delegates parent-first, so the parent's Kotlin runtime has to be *complete*. With only the stdlib there, `kotlin.jvm.internal.Reflection` decides once that reflection is unavailable while `kotlin.reflect.full.KClasses` still resolves out of the shaded jar — Spring's `KotlinDetector` then reports reflection present, takes the Kotlin path, and the module's Boot context cannot refresh. |
+| 4 | `org.jetbrains:annotations:13.0` | kotlin-stdlib's own single transitive dependency — `@NotNull`/`@Nullable` for Java consumers, no code. Nothing declares it and nothing can drop it without dropping the stdlib; it is listed because an undisclosed artifact in this closure is what the gate exists to rule out. |
+
+Reproduce it in an **empty** directory, so nothing else can contribute:
+
+```bash
+clojure -Sdeps '{:deps {metabase.backend/clojure-compat {:mvn/version "0.0.0-<hash>"}}}' -Spath
+```
+
+That set is a **gate, not a claim**: `verifyParentClasspathContribution` (see
+[§7](#7-the-seam-and-how-it-is-enforced)) asserts exactly those three external coordinates at exactly
+those versions and fails the build on any addition *or* removal. Cross-check with
+`./gradlew :clojure-compat:dependencies --configuration runtimeClasspath`.
+
+**(b) What the full Metabase basis actually changes — two additions and one version move.**
+tools.deps resolves a version conflict in favour of the newer artifact (`clojure -Stree` marks the
+loser `:older-version`), and the Metabase basis already carries Kotlin artifacts of its own, so
+adding the coordinate to `deps.edn` does *not* add all four:
+
+| Effect | Artifact | Detail |
+| --- | --- | --- |
+| **added** | `metabase.backend:clojure-compat` | The facade itself. |
+| **added** | `org.jetbrains.kotlin:kotlin-reflect:2.3.20` | Nothing in the basis brought it before. |
+| **moved up** | `org.jetbrains.kotlin:kotlin-stdlib` `2.2.0` → `2.3.20` | The 2.2.0 arrives transitively through `opentelemetry-exporter-sender-okhttp` → `okhttp-jvm` → `okio-jvm`. One Kotlin runtime at the pinned 2.3.20 is what the design requires, so this is the intended outcome rather than a side effect. |
+| **unchanged** | `org.jetbrains:annotations` stays at `24.0.1` | The basis already resolves 24.0.1 through `com.vladsch.flexmark`, so compat's transitive 13.0 is superseded and never lands on the classpath. |
+
+Verify with `clojure -Stree` at the repository root, and against the same command with the
+`metabase.backend/clojure-compat` line removed from `deps.edn` for a baseline.
+
+Nothing in either figure conflicts with anything Metabase ships, and the Kotlin pair is the same
+2.3.20 the module shades, which is why `kotlin.**` delegates parent-first: one Kotlin runtime, two
+loaders.
 
 Because `loadClass` delegation alone does not cover resource lookup or the Jakarta Validation provider
 lookup — both consult the thread context classloader, and the request thread arrives carrying the
@@ -384,11 +535,32 @@ this, in increasing completeness:
 3. **String-literal scan.** The one thing bytecode cannot show: reflective lookup by name. Task:
    `verifySeamStringLiterals`.
 
-All three are wired into `check`, alongside `verifyResolvedClasspathPins` — the conflict audit that
-asserts the pinned versions in *resolution* rather than in declaration (the shaded module's POM is
-intentionally empty, so it is not evidence of anything) and that no Clojure, no Tomcat servlet
-container and no Logback artifact resolves, with exactly one Jakarta Servlet API at 6.1.0. Reports
-land under `<module>/build/reports/seam/`.
+All three are wired into `check`, alongside two classpath audits — one per scope of AAP §0.6.2 —
+whose reports land under `<module>/build/reports/seam/`:
+
+- **`verifyResolvedClasspathPins`** (Scope A, the module's own `runtimeClasspath`) asserts the pinned
+  versions in *resolution* rather than in declaration — the shaded module's POM is intentionally
+  empty, so it is not evidence of anything — and that no Clojure, no Tomcat servlet container and no
+  Logback artifact resolves, with exactly one Jakarta Servlet API at 6.1.0.
+
+  What "no Tomcat servlet container" covers is deliberately narrower than "no Tomcat": the audit
+  forbids `tomcat-embed-core`, `tomcat-embed-websocket` and `spring-boot-starter-tomcat`, because
+  only those can register a `ServletWebServerFactory` in place of `NoOpWebServerFactory` or bind a
+  second listener beside the host's Jetty. `org.apache.tomcat.embed:tomcat-embed-el:11.0.22` **does**
+  resolve, and legitimately: it is the Jakarta EL engine that `spring-boot-starter-validation` brings
+  in (through `spring-boot-validation`) for Hibernate Validator's message interpolation. It registers
+  no servlet and binds no port, and removing it would break the validation-400 bodies the REST parity
+  gate compares.
+
+- **`verifyParentClasspathContribution`** (Scope B, `:clojure-compat`'s `runtimeClasspath`) asserts
+  the **exact** dependency closure the compat publication contributes to the retained-Clojure
+  classpath — `kotlin-stdlib:2.3.20`, `kotlin-reflect:2.3.20`, `annotations:13.0`, and nothing else,
+  four jars counting the publication itself, tabulated as figure (a) in
+  [§6](#what-the-parent-classpath-actually-gains). It asserts the closure, not the net change to the
+  Metabase basis — figure (b) there — because the closure is what the POM commits to and what a
+  regression would widen. Both directions fail: an addition means the closure silently grew, a
+  removal means the documented count is stale. The message names the coordinate and the three files
+  that state the count.
 
 Detekt's `ForbiddenImport` covers the same rule for **fast in-editor feedback only**. It is not the
 gate; skipping it (`-x detekt`) loses no enforcement. The stronger structural option — publishing the
@@ -457,10 +629,58 @@ request path issues.
   `ensure-scopes-checked` only on a match, passing anything unmatched straight through. That
   granularity is the whole point: `defendpoint`'s middleware runs *after* an operation has matched, so
   today a scoped token requesting an unknown path under `/api/bookmark` — or a known path with an
-  unsupported method — falls through to the router's own 404 or 405. A guard wrapped around the whole
-  prefix would turn those into a 403, changing observable behaviour for exactly the callers the control
-  exists to constrain. See [§11](#11-decisions-that-ship-applied) for why the control has to be
-  re-applied at all.
+  unsupported method — falls through to the router's own 404. A guard wrapped around the whole prefix
+  would turn those into a 403, changing observable behaviour for exactly the callers the control exists
+  to constrain. See [§11](#11-decisions-that-ship-applied) for why the control has to be re-applied at
+  all. The same reasoning applies one level further down, to the route parameters, so the guard's
+  grammar carries them: a published segment is a literal, `{name}` for any one non-empty segment, or
+  `{name:pattern}` for one segment matching `pattern` whole — anchored, case-sensitive, against the raw
+  undecoded segment, compiled once when the operation is parsed. `BookmarksModule` publishes
+  `POST /{model:card|dashboard|collection|document|exploration}/{id:[1-9][0-9]*}` and its `DELETE`
+  twin, so the guard matches no more than the retained route does and a restricted-scope token asking
+  for `/bogus/1` or `/card/0` gets the module's decline and the host's 404 rather than a 403. A guard
+  that was operation-aware but parameter-blind was the last measured divergence of the pilot, and
+  publishing the patterns closed it: [`bookmarks/PARITY.md`](bookmarks/PARITY.md) §10.9 has both
+  measured bodies. A malformed specification — an unclosed brace, an empty name, an empty or
+  unparseable pattern, a nested brace — fails at parse time naming the specification and the reason,
+  because a published operation nobody can parse would either drop the scope check or make a live
+  route unreachable.
+- **A request the module does not own is *declined*, not answered.** `ModuleHandler.handle` returns a
+  **nullable** `HostResponse`, and `null` means "fall through": the module matches method and
+  prefix-relative path against its four operations first, and an unmatched path, an unmatched method,
+  a `{model}` or `{id}` the retained route regex refuses, `HEAD`, `OPTIONS` and `TRACE` all return
+  `null` before the `DispatcherServlet` is consulted. Compat translates that into `(respond nil)`, so
+  the host's routing continues past the module to its own terminal
+  `{:status 404, :body "API endpoint does not exist."}` — the same answer the retained
+  namespace produces, which reaches it the same way (`ns-handler` calls `(respond nil)` on a miss,
+  `src/metabase/api/macros.clj:767-777`). Answering inside the module instead would hardcode a body the
+  host localizes and, for a known path with an unsupported method, produce a **405 that the retained
+  stack produces nowhere** — its dispatch is keyed on the method, so a method miss is simply a miss
+  (`src/metabase/api/macros.clj:715-766`) — and it would leave Spring's `TRACE` handler free to echo
+  the request, session cookie included, back to the caller. The nullable return is a **recorded
+  deviation from AAP §0.4.5**, whose SPI sketch returns a non-null `HostResponse`; it is required by
+  §0.2.4's "the wire format and its security controls are frozen", and the ownership test is
+  implemented in the module rather than borrowed from `ScopeGuard` because the guard's operation type
+  is a compat internal and not one of the eight SPI types a ported module may name (§0.2.4).
+- **Route parameters are part of ownership, not just of validation.** `defendpoint` infers a clout
+  route regex from the same route-params schema (`src/metabase/api/macros.clj:179-205` via
+  `src/metabase/api/common/internal.clj:34-64`) and compiles the route with it, so on the retained side
+  a `{model}` outside the five kinds or an `{id}` that is not `[1-9]\d*` matches **no route** and the
+  Malli refusal at `src/metabase/bookmarks/api.clj:50-52` is unreachable from the wire.
+  `BookmarksModule` holds both parameters to the same patterns — `{model}` derived from `TargetKind`'s
+  members rather than restated, `{id}` matched whole-segment against the raw path — and declines what
+  the retained route declines. It publishes those patterns on the operations that carry them, and
+  compiles its own ownership matcher **from the same strings**, so the module's matcher and
+  `ScopeGuard`'s cannot drift apart: one edit to `OPERATIONS` moves both.
+  `BookmarkController`'s own `{model}`/`{id}` validation stays: it is what
+  an id the pattern *admits* and no `Long` can hold still receives, identically on both legs, and it is
+  the port of a retained schema that is equally unreachable through the router. See
+  [`bookmarks/PARITY.md`](bookmarks/PARITY.md) §10.8 for the measurement of every case on both sides.
+- **A fractional `item_id` is rejected, not rounded.** The module's Jackson mapper disables
+  `DeserializationFeature.ACCEPT_FLOAT_AS_INT`, so `{"orderings": [{"type": "card", "item_id": 1.5}]}`
+  answers **400** rather than silently coercing to `1` and persisting it — matching retained
+  `ms/PositiveInt`, which rejects a fractional number outright. Nothing else about number binding is
+  changed.
 
 ---
 
@@ -498,7 +718,7 @@ nine steps:
 | --- | --- | --- |
 | 1 | Delete the `backend/` tree | |
 | 2 | Revert the `"/bookmark"` value in [`src/metabase/api_routes/routes.clj`](../src/metabase/api_routes/routes.clj) to `(+auth 'metabase.bookmarks.api)`, and drop the `(:import (metabase.compat RingEntryPoint))` form | **load-bearing** |
-| 3 | Remove the coordinate from `:deps` and the file repository from `:mvn/repos` in [`deps.edn`](../deps.edn) | **load-bearing** |
+| 3 | Remove the `metabase.backend/clojure-compat` coordinate from `:deps` in [`deps.edn`](../deps.edn), and the `:mvn/repos` note that explains why it needs no repository entry | **load-bearing** |
 | 4 | Remove the `backend-publish` task from [`bb.edn`](../bb.edn) | |
 | 5 | Remove the publish step and the JDK pin from `.github/actions/prepare-backend/action.yml` | |
 | 6 | Remove the publish, jar-embedding and licence-append steps from `bin/build.sh` | |
@@ -543,7 +763,8 @@ One MUST-NOT the commissioning request could not have anticipated, because it is
 replace the router: **`defendpoint` automatically applies an OAuth scope check** to any endpoint that
 declares no `:scope`, and all four bookmarks endpoints rely on that default. `+auth` alone does **not**
 supply it, so a raw Spring handler mounted behind `+auth` would silently *lose* a security control.
-`ScopeGuard` re-applies it **per matched operation**, never per prefix — see
+`ScopeGuard` re-applies it **per matched operation** — and, where the retained route constrains a route
+parameter, per matched *parameter* — never per prefix; see
 [§8](#8-what-stays-in-clojure-and-why-nothing-was-deleted) for why the granularity matters.
 
 Two boundary facts follow structurally rather than by discipline: the Exposed `Table` objects **mirror**
@@ -578,10 +799,28 @@ strings are captured for human review; the assertion is on results.
 
 | Gate | Threshold as commissioned | What is actually measured |
 | --- | --- | --- |
-| **REST API parity** | 100% of `/api/bookmark` endpoints, identical schema | **Behaviour:** four operations across three paths, through a differential harness composing *two identically wrapped stacks* — same session middleware, same `+auth`, only the innermost handler differing — so unauthenticated and thrown-error responses are comparable. Status, the complete key set, JSON value types and row order are compared exactly; ids are asserted against each leg's own fixture; the surrogate id, `created_at` and headers are canonicalized, with `created_at`'s lexical format captured per engine first. **Schema:** the three paths and four operationIds are preserved; the `"exploration"` addition ships as the C-10 correction and is **not** counted as a parity pass. |
+| **REST API parity** | 100% of `/api/bookmark` endpoints, identical schema | **Behaviour:** measured by `BookmarkDifferentialResponseTest` — **88 cases** over two identically composed host stacks; see the note below and [`bookmarks/PARITY.md`](bookmarks/PARITY.md) §9.3 for the instrument, §9.2 for the three comparison treatments. **Schema:** the three paths and four operationIds are preserved; the `"exploration"` addition ships as the C-10 correction and is **not** counted as a parity pass. **No behavioural divergence is open.** The one that was — an invalid `/{model}/{id}` answered 400 where the retained router declines and the host answers 404 — is closed in `BookmarksModule`, whose ownership test now holds `{model}` and `{id}` to the route regexes `defendpoint` infers from the same schema; PARITY.md §10.8 records the measurement on both legs, including the two ids the pattern deliberately admits. The last residual of the same defect — a token carrying restricted scopes refused for scope by compat's `ScopeGuard` where the retained router matches nothing and answers 404 — is closed too: the guard's grammar now carries the route-parameter patterns the module publishes, so both legs answer the host's 404. PARITY.md §10.9 records the before-and-after bodies and the two perturbations that show the assertions are not vacuous. Nothing in §10 is open. |
 | **Interop Boundary fidelity** | Identical allow/deny to native Clojure calls, 0 discrepancies | **342 cases**, each asserting the exact three-valued result (`NotFound` / `Denied` / `Allowed`) or the exact `Rejected` text — 300 permission cases across five targets, five principals and six states, 30 API-key read cases, and 12 content-validation cases — plus `currentUserId()` on and off the bound thread. Zero tolerance. Principals are established by composing the real session middleware around the comparison, never reconstructed from a user id. |
 | **Test suite** | 100% of the module's assertions ported, CI green | All **36** assertions accounted for at assertion level in [`bookmarks/PARITY.md`](bookmarks/PARITY.md) — 31 in the controller test, 3 cross-endpoint, 2 model-level — every one executable rather than merely mapped. Both Gradle test tasks green on all three engines. Both Clojure test files pass unmodified in both legs of the differential run. The contract tests still pass: `modules-config-up-to-date-test`, `model-boundaries-test`, and the kondo ratchet with the budget still at **441**. |
 | **No collateral change** | 0 modifications outside `src/metabase/bookmarks/` and the new facade | Per C-3: `git diff --name-status` against the merge base lists only paths under `backend/` and the **ten** allow-listed files — `routes.clj`, `deps.edn`, `bb.edn`, `prepare-backend/action.yml`, `bin/build.sh`, `backend.yml`, `file-paths.yaml`, `openapi.json`, `.gitignore`, `.clj-kondo/config/modules/config.edn`. **An eleventh path is a failure.** Reported as a relaxation; the verbatim gate is not reported as passed. |
+
+### The REST-parity instrument, in one paragraph
+
+`module-verification/src/test/kotlin/metabase/verification/BookmarkDifferentialResponseTest.kt` builds
+**two** Ring stacks the way `test/metabase/server/test_handler.clj:9-13` builds one — `make-handler`
+over `make-routes` over a one-entry route map — so both legs carry the host's whole middleware onion in
+production order: session resolution and `bind-current-user`, `+auth`, `wrap-json-body` and
+`wrap-streamed-json-response`, `catch-api-exceptions` and `catch-uncaught-exceptions`, the security
+headers, the fallback content type. The **only** difference is the leaf:
+`(api.macros/ns-handler 'metabase.bookmarks.api)` on one side — what `routes.clj:187` mounts under the
+rollback switch — and `RingEntryPoint.ringHandler("/bookmark")` on the other, which is `:188`. A
+transparent probe inside `+auth` records whether the leaf answered, **declined**, or was never reached,
+which is what the unauthenticated and fall-through cases assert. `wrap-json-body` is the reason the
+harness exists: in production it installs a decoded map as `:body`, and every earlier Kotlin test
+hand-composed a `ByteArrayInputStream` instead — a shape the host never produces — so `PUT /ordering`
+had never been exercised as it is actually called. Coverage is 6 `GET`, 31 `POST`, 21 `DELETE`, 17
+`PUT /ordering`, 8 fall-through and 5 scope cases; the comparison treatments and the per-case list are
+in PARITY.md §9.2 and §9.3.
 
 ---
 
@@ -597,12 +836,14 @@ backend/
 ├── gradlew, gradlew.bat         Gradle 9.5.1 wrapper
 ├── README.md                    this file
 ├── clojure-compat/              20 files. Parent classpath. Clojure (compileOnly) + kotlin-stdlib
-│                                only. The facade, the entry point, the scope guard, the Ring
-│                                conversion, the classloader, the app-db DataSource.
+│                                and kotlin-reflect only. The facade, the entry point, the scope
+│                                guard, the Ring conversion, the classloader, the app-db DataSource.
 ├── bookmarks/                   33 files. Shaded and child-loaded. Spring Boot, Exposed, Servlet 6.1
 │                                and Jackson 3 live inside its jar; org.clojure:clojure does not.
-└── module-verification/         4 files. Tests the SHADED artifact through the composed stack, and
-                                 must never see the bookmarks main output.
+└── module-verification/         5 files. Tests the SHADED artifact through the composed stack, and
+                                 must never see the bookmarks main output. The fifth is the
+                                 differential full-response harness of §0.10.2, a path the AAP's
+                                 66-file enumeration does not name — see §12.
 ```
 
 ---
@@ -660,10 +901,18 @@ Quote it.
 Every Gradle and publish command above was run in a Linux development container against this
 checkout — `build`, `check`, `build -x detekt`, the JDK-21-daemon form, `publishToMavenLocal`,
 `--offline`, the `GRADLE_OPTS=-Dmaven.repo.local=…` form, both `./bin/mage backend-publish` and
-`bb backend-publish`, the three `print…` tasks, both `extract…` tasks, `:bookmarks:test`,
-`:module-verification:test`, `:bookmarks:dependencies`, and `check` with the engine properties set.
-The output was confirmed to be JVM 25 bytecode (class-file major version 69) even when the daemon runs
-on JDK 21.
+`bb backend-publish`, both `print…` tasks, both `extract…` tasks, `:bookmarks:test`,
+`:module-verification:test`, `:bookmarks:dependencies`, `:clojure-compat:dependencies`,
+`:clojure-compat:verifyParentClasspathContribution` — including a deliberate perturbation of its
+expected set, to see both the *unexpected artifact* and the *no longer resolves* failures fire — and
+`check` with the engine properties set. The output was confirmed to be JVM 25 bytecode (class-file
+major version 69) even when the daemon runs on JDK 21.
+
+The workflow changes in [`.github/workflows/backend.yml`](../.github/workflows/backend.yml) were
+validated statically, which is all a workflow file admits outside GitHub's runners: `actionlint`
+1.7.7, with and without `-shellcheck`, reports no diagnostic, and the argument vector each
+differential leg builds was simulated per engine to confirm the MySQL URI's `&` arrives as one
+argument rather than backgrounding the command.
 
 These are the exceptions, stated rather than implied:
 
@@ -672,7 +921,9 @@ These are the exceptions, stated rather than implied:
   `docker rm` before creating a container, and the containers on the verification host are shared with
   other work. The engine-matrix invocations were instead verified against already-running PostgreSQL
   and MySQL containers on the documented ports, and against a scratch database rather than the shared
-  default.
+  default. The PostgreSQL and MySQL legs of `be-bookmarks-differential` were therefore **not executed
+  on this host**; they run on GitHub's runners against the service containers that job declares, and
+  what was verified here is the workflow definition and the command each leg builds.
 - **`clojure -M:run` and `bin/test-agent`** — no server was booted and the Clojure suite was not run
   for this document. What was verified is the part that concerns this tree: that a Clojure invocation
   resolves the published facade from the local Maven repository, and that the route value under each

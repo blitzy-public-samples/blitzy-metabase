@@ -56,13 +56,16 @@
  */
 package metabase.bookmarks
 
+import metabase.bookmarks.db.BookmarkCreatedAtOffsetColumnType
 import metabase.bookmarks.db.BookmarkTimestampColumnType
+import metabase.bookmarks.db.BookmarkTimestampConversion
 import metabase.bookmarks.db.Dialect
 import metabase.bookmarks.db.NullsPosition
 import metabase.bookmarks.db.TimestampStorage
 import org.jetbrains.exposed.v1.core.Cast
 import org.jetbrains.exposed.v1.core.IntegerColumnType
 import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.statements.api.RowApi
 import org.jetbrains.exposed.v1.core.vendors.H2Dialect
 import org.jetbrains.exposed.v1.core.vendors.MariaDBDialect
 import org.jetbrains.exposed.v1.core.vendors.MysqlDialect
@@ -75,9 +78,11 @@ import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.sql.Connection
 import java.sql.DatabaseMetaData
+import java.sql.Timestamp
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.time.ZoneOffset
 import javax.sql.DataSource
 import kotlin.test.assertEquals
@@ -196,6 +201,39 @@ class DialectTest {
             "engine must cost one metadata read and nothing more: it may not execute a statement, " +
             "read further metadata, or otherwise touch the database.",
     )
+
+    /**
+     * A [RowApi] that records every read made through it, with the class each typed read requested.
+     *
+     * A dynamic proxy for the same reason as the JDBC stubs above — and here specifically because
+     * `RowApi`'s typed accessors are generic, so a hand-written implementation would have to restate
+     * a variance signature this test has no interest in asserting. The recorded form includes the
+     * arguments because that is the whole subject: which *class* the mapping asks the driver for is
+     * what decides whether an offset survives, and a recorder that kept only the method name would
+     * pass whatever it asked for.
+     *
+     * Every read answers `null`. The conversion is not exercised here — the tests above do that with
+     * real values — so the answer is irrelevant and a real one would only invite the conclusion that
+     * it mattered.
+     */
+    private fun recordingRow(recorder: CallRecorder): RowApi {
+        val handler = InvocationHandler { proxy, method, args ->
+            when (method.name) {
+                "toString" -> "recording RowApi"
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.firstOrNull()
+                else -> {
+                    val rendered = args.orEmpty().joinToString(", ") { argument ->
+                        if (argument is Class<*>) argument.name else argument.toString()
+                    }
+                    recorder.record("${method.name}($rendered)")
+                    null
+                }
+            }
+        }
+        val proxy = Proxy.newProxyInstance(DialectTest::class.java.classLoader, arrayOf(RowApi::class.java), handler)
+        return RowApi::class.java.cast(proxy)
+    }
 
     /** A [DatabaseMetaData] that will answer the product name and refuse everything else. */
     private fun recordingMetaData(productName: String, recorder: CallRecorder): DatabaseMetaData =
@@ -598,15 +636,14 @@ class DialectTest {
     }
 
     @Test
-    @DisplayName("The naive mapping binds a bare wall clock at UTC, matching a column with no zone")
-    fun theNaiveMappingBindsABareWallClockAtUtc() {
-        assertEquals(
-            ZoneOffset.UTC,
-            BookmarkTimestampColumnType.NAIVE_ZONE,
-            "A naive column has no offset of its own, so some zone must be chosen; UTC is the " +
-                "only choice that is both deterministic and independent of the host.",
-        )
-
+    @DisplayName("The naive mapping binds a bare wall clock in the host zone — jdbc_protocols.clj:51-58")
+    fun theNaiveMappingBindsABareWallClockInTheHostZone() {
+        // The zone is NOT UTC. The retained writer converts an OffsetDateTime for MySQL with
+        // `(let [offset (.. (t/zone-id) getRules (getOffset (t/instant t)))] …)`
+        // (src/metabase/app_db/jdbc_protocols.clj:51-58) — the JVM default zone's offset at that
+        // instant — and the retained reader interprets the value back in the same zone
+        // (`:134`). Binding at UTC while reading at the host zone, or the reverse, would move the
+        // instant by the host's offset on every non-UTC instance.
         val bound = Dialect.MYSQL.createdAtColumnType().notNullValueToDB(FIXED_INSTANT)
 
         val localValue = assertIs<LocalDateTime>(
@@ -615,10 +652,154 @@ class DialectTest {
                 "would ask the column to store something it cannot.",
         )
         assertEquals(
+            LocalDateTime.ofInstant(FIXED_INSTANT, BookmarkTimestampConversion.hostZone()),
+            localValue,
+            "The bound wall clock must be the instant expressed in the host zone, which is the " +
+                "zone the retained writer uses and the zone the reader interprets it back in.",
+        )
+        assertEquals(
             FIXED_INSTANT,
-            localValue.toInstant(BookmarkTimestampColumnType.NAIVE_ZONE),
-            "Binding must not move the instant: read back at UTC, the wall clock is the same " +
-                "moment that went in.",
+            localValue.atZone(BookmarkTimestampConversion.hostZone()).toInstant(),
+            "Binding must not move the instant: read back in the same zone, the wall clock is the " +
+                "same moment that went in.",
+        )
+    }
+
+    @Test
+    @DisplayName("A naive reading is interpreted in the host zone, not at UTC — jdbc_protocols.clj:128-136")
+    fun aNaiveReadingIsInterpretedInTheHostZoneRatherThanAtUtc() {
+        // This is the case the gates cannot see. Both the Clojure aliases and the Gradle test tasks
+        // fix `-Duser.timezone=UTC` (backend/gradle.properties:58), so `ZoneId.systemDefault()` is
+        // UTC under CI and interpreting a naive value at UTC looks correct. The zone is therefore
+        // supplied explicitly here — mutating the JVM default would be a global side effect shared
+        // with every other test on this fork.
+        //
+        // Retained arithmetic, for the wall clock 2026-08-23T01:55:00.594648 in Europe/Berlin
+        // (+02:00 in August): `(t/offset-date-time t (t/zone-id))` attaches +02:00, and
+        // `with-offset-same-instant … 0` then yields 2026-08-22T23:55:00.594648Z. The instant is
+        // two hours EARLIER than the wall clock read at face value, which is exactly the error a
+        // UTC interpretation makes.
+        val wallClock = LocalDateTime.parse("2026-08-23T01:55:00.594648")
+
+        val converted = BookmarkTimestampConversion.offsetDateTimeFromDB(
+            wallClock,
+            TimestampStorage.NAIVE,
+            BERLIN,
+        )
+
+        assertEquals(
+            FIXED_INSTANT,
+            converted.toInstant(),
+            "A naive wall clock must be interpreted in the host zone: read at UTC instead, this " +
+                "value would be two hours off on any instance whose JVM is not at UTC.",
+        )
+        assertEquals(
+            ZoneOffset.UTC,
+            converted.offset,
+            "Having interpreted it, the retained conversion shifts to offset 0, so the rendered " +
+                "offset on MySQL is always Z — jdbc_protocols.clj:135.",
+        )
+        assertNotEquals(
+            wallClock.atOffset(ZoneOffset.UTC).toInstant(),
+            converted.toInstant(),
+            "The assertion above must be able to fail: at UTC this value is a different instant, " +
+                "so the test is not passing by coincidence of zone.",
+        )
+    }
+
+    @Test
+    @DisplayName("A zoned reading keeps the offset the driver reported — jdbc_protocols.clj:138-140")
+    fun aZonedReadingKeepsTheOffsetTheDriverReported() {
+        // H2 declares created_at as TIMESTAMP WITH TIME ZONE and stores whatever offset was in
+        // force when its LOCALTIMESTAMP default fired, and the retained reader asks the driver for
+        // an OffsetDateTime and renders that offset verbatim. Normalising to UTC here would keep
+        // the instant right and the response body wrong.
+        val driverValue = OffsetDateTime.parse("2026-08-23T01:55:00.594648+02:00")
+
+        val converted = BookmarkTimestampConversion.offsetDateTimeFromDB(
+            driverValue,
+            TimestampStorage.ZONED,
+            BERLIN,
+        )
+
+        assertEquals(
+            ZoneOffset.ofHours(2),
+            converted.offset,
+            "The driver's offset must survive the mapping; it is the only place it exists.",
+        )
+        assertEquals(
+            FIXED_INSTANT,
+            converted.toInstant(),
+            "Preserving the offset must not move the instant.",
+        )
+        assertEquals(
+            FIXED_INSTANT,
+            BookmarkTimestampConversion.instantFromDB(driverValue, TimestampStorage.ZONED, BERLIN),
+            "The instant-only reduction must agree with the offset-carrying one, since the list " +
+                "query uses the former and the create read-back the latter.",
+        )
+    }
+
+    @Test
+    @DisplayName("The driver is asked for the class the retained reader asks for, per storage class")
+    fun theDriverIsAskedForTheClassTheRetainedReaderAsksFor() {
+        // `read-column` asks for an OffsetDateTime for an offset-carrying column and a
+        // LocalDateTime for a naive one (src/metabase/app_db/jdbc_protocols.clj:122-140). Asking
+        // untyped instead is what loses H2's offset before any later code could recover it, so the
+        // request itself is asserted rather than only its result.
+        val recorder = CallRecorder()
+        val row = recordingRow(recorder)
+
+        BookmarkTimestampConversion.readFromDriver(row, 4, TimestampStorage.ZONED)
+        BookmarkTimestampConversion.readFromDriver(row, 4, TimestampStorage.NAIVE)
+
+        assertEquals(
+            listOf(
+                "getObject(4, ${OffsetDateTime::class.java.name})",
+                "getObject(4, ${LocalDateTime::class.java.name})",
+            ),
+            recorder.recorded(),
+            "A zoned column must be requested as an OffsetDateTime and a naive one as a " +
+                "LocalDateTime, in that order and with no untyped fallback.",
+        )
+    }
+
+    @Test
+    @DisplayName("A JDBC Timestamp reading is interpreted through its wall clock, on both storage classes")
+    fun aJdbcTimestampReadingIsInterpretedThroughItsWallClock() {
+        // Some drivers answer an untyped read with a java.sql.Timestamp. It carries a wall clock
+        // that the driver already interpreted in the JVM default zone, so recovering the wall clock
+        // and re-interpreting it in the supplied zone is the same arithmetic and loses nothing —
+        // and it is what makes the zone argument meaningful for this shape too.
+        val wallClock = LocalDateTime.parse("2026-08-23T01:55:00.594648")
+        val timestamp = Timestamp.valueOf(wallClock)
+
+        assertEquals(
+            FIXED_INSTANT,
+            BookmarkTimestampConversion.instantFromDB(timestamp, TimestampStorage.NAIVE, BERLIN),
+            "A naive Timestamp must yield the instant its wall clock names in the host zone.",
+        )
+        assertEquals(
+            ZoneOffset.ofHours(2),
+            BookmarkTimestampConversion.offsetDateTimeFromDB(timestamp, TimestampStorage.ZONED, BERLIN).offset,
+            "A zoned Timestamp has no offset of its own, so the zone it is interpreted in supplies " +
+                "one rather than the mapping inventing UTC.",
+        )
+    }
+
+    @Test
+    @DisplayName("A naive round trip through a non-UTC host zone is lossless")
+    fun aNaiveRoundTripThroughANonUtcHostZoneIsLossless() {
+        // The read and the write must agree on the zone or a naive column silently shifts the
+        // instant by the host's offset. Both directions are exercised with the same non-UTC zone,
+        // which is the only way to observe the agreement at all.
+        val bound = BookmarkTimestampConversion.driverValueFor(FIXED_INSTANT, TimestampStorage.NAIVE, BERLIN)
+
+        val wallClock = assertIs<LocalDateTime>(bound, "A naive column is bound a zoneless value.")
+        assertEquals(
+            FIXED_INSTANT,
+            BookmarkTimestampConversion.instantFromDB(wallClock, TimestampStorage.NAIVE, BERLIN),
+            "What the write produced the read must return unchanged, on a host that is not at UTC.",
         )
     }
 
@@ -659,9 +840,15 @@ class DialectTest {
     )
     fun theCanonicalCreatedAtKeepsMicrosecondPrecisionAndZuluRendering() {
         // Reducing the parity question to "it parses and falls in a plausible window" would let a
-        // different fractional precision, or an offset spelled `+00:00` instead of `Z`, through
-        // unnoticed. The columns declare microsecond precision and the retained implementation's
-        // responses were observed carrying six digits and a `Z`, so both are asserted.
+        // different fractional precision through unnoticed, so the precision is asserted: the
+        // columns declare microseconds and the observed baseline carries six digits.
+        //
+        // What is asserted here is the *canonical instant*, not the response body. The two are not
+        // the same thing and must not be conflated: `Instant.toString` groups the fraction in
+        // threes, whereas the retained encoder's `:iso-offset-date-time`
+        // (src/metabase/util/date_2.clj:59-67) emits the minimum number of digits, so the two agree
+        // at six digits and diverge at, say, one. The response rendering — including which offset
+        // each engine renders at — belongs to the service and is asserted in BookmarkServiceTest.
         Dialect.entries.forEach { dialect ->
             val columnType = dialect.createdAtColumnType()
             val canonical = columnType.valueFromDB(columnType.notNullValueToDB(FIXED_INSTANT))
@@ -669,8 +856,8 @@ class DialectTest {
             assertEquals(
                 FIXED_INSTANT_RENDERED,
                 canonical.toString(),
-                "On $dialect the canonical timestamp must render with six fractional digits and " +
-                    "a Z, which is the form the fixed consumer of this API already receives.",
+                "On $dialect the canonical instant must keep all six fractional digits; losing " +
+                    "precision here would lose it from the response too.",
             )
         }
     }
@@ -1054,6 +1241,12 @@ class DialectTest {
             Dialect.Companion::class.java,
             BookmarkTimestampColumnType::class.java,
             BookmarkTimestampColumnType.Companion::class.java,
+            // The offset-preserving mapping and the conversion rules it shares with the mapping
+            // above are part of the same surface and are held to the same guarantee: the create
+            // read-back must not become the one path that can reach for a connection.
+            BookmarkCreatedAtOffsetColumnType::class.java,
+            BookmarkCreatedAtOffsetColumnType.Companion::class.java,
+            BookmarkTimestampConversion::class.java,
         ).flatMap { surface -> surface.methods.toList() }
             .filter { method ->
                 method.parameterTypes.any { parameterType -> DataSource::class.java.isAssignableFrom(parameterType) }
@@ -1085,5 +1278,21 @@ class DialectTest {
 
         /** The canonical rendering of [FIXED_INSTANT]. Microsecond precision, `Z`, no offset. */
         private const val FIXED_INSTANT_RENDERED: String = "2026-08-22T23:55:00.594648Z"
+
+        /**
+         * A host zone two hours ahead of UTC, standing in for a JVM that is not at UTC.
+         *
+         * A fixed offset rather than a named zone such as `Europe/Berlin`, for two reasons. It needs
+         * no time-zone database, so the test cannot fail on a JVM with a trimmed one; and it has no
+         * daylight-saving transition, so the expected instants are a subtraction a reader can check
+         * by hand rather than a lookup they have to trust.
+         *
+         * It has to be supplied explicitly because the gates cannot produce it: both the Clojure
+         * aliases and the Gradle test tasks fix `-Duser.timezone=UTC`
+         * (`backend/gradle.properties:58`), so `ZoneId.systemDefault()` is UTC under CI and a zone
+         * defect is invisible there. Mutating the JVM default instead would be a process-wide side
+         * effect shared with every other test on the same fork.
+         */
+        private val BERLIN: ZoneId = ZoneOffset.ofHours(2)
     }
 }

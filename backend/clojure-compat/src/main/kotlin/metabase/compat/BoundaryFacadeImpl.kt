@@ -41,10 +41,12 @@
  *
  * There is no logging in this file, and its absence is deliberate rather than an omission. This
  * module declares no logging dependency (the ported module's logs reach the host's Log4j 2 through
- * SLF4J from inside the child-first classloader; compat has no such binding), and neither
- * `metabase.util.log` nor `metabase.events` is on AAP 0.5.2's production allow-list. The one place
- * that costs something observable is recorded on `checkRead` below, where it is a documented
- * divergence rather than a silent one.
+ * SLF4J from inside the child-first classloader; compat has no such binding), and `metabase.util.log`
+ * is not on AAP 0.5.2's production allow-list. The one line that costs something is
+ * `src/metabase/api/common.clj:342`, and it is recorded as a divergence on `checkRead` below and in
+ * `backend/bookmarks/PARITY.md` section 10.7 rather than left silent. Its *persistent* companion --
+ * the audit event published two lines further down -- IS reproduced; see the surface table below and
+ * `publishReadPermissionFailure`.
  *
  * THE SANCTIONED CLOJURE SURFACE, EXHAUSTIVELY (AAP 0.5.2)
  * -------------------------------------------------------------------------------------------------
@@ -57,9 +59,26 @@
  *   metabase.models.interface                can-write?            invoke, 1-arity
  *   toucan2.core                             select-one            invoke, 3-arity
  *   metabase.collections.models.collection   check-allowed-content invoke, 2-arity
+ *   metabase.events.core                     publish-event!        invoke, 2-arity, read denial only
  *
- * Five vars, four namespaces, and every one of them is on AAP 0.5.2's production allow-list. Two
- * functions on that section's TEST-ONLY list are named nowhere in this file and must stay that way:
+ * Six vars, five namespaces. The first five are on AAP 0.5.2's production allow-list verbatim. The
+ * sixth is an ADDITION to it, and is called out as one rather than slipped in:
+ *
+ *   AAP 0.5.2 enumerated the surface the plan foresaw, and it did not foresee that
+ *   `api/read-check`'s denial path publishes `:event/read-permission-failure`
+ *   (`src/metabase/api/common.clj:343-345`), which
+ *   `src/metabase/view_log/events/view_log.clj:229-240` turns into a `view_log` row for a denied Card
+ *   or Dashboard read. Omitting it satisfied the letter of the allow-list at the cost of AAP 0.9.2's
+ *   MUST-preserve on "permission enforcement ... via the Interop Boundary", since the ported endpoint
+ *   would record less than the retained one on a security-relevant event. Fidelity wins, so the var
+ *   is invoked and the list is one line longer. The addition is minimal in the way that matters: the
+ *   facade forwards a signal, it decides nothing, and no other var was added alongside it.
+ *
+ * Note the namespace. `metabase.events` does not exist in this repository;
+ * `src/metabase/api/common.clj:85` aliases `metabase.events.core` as `events`, and that namespace
+ * re-exports the multimethod from `metabase.events.impl` (`src/metabase/events/core.clj:11-21`).
+ *
+ * Two functions on AAP 0.5.2's TEST-ONLY list are named nowhere in this file and must stay that way:
  * `do-with-current-user` and `with-current-user-fetch-user-for-id`, both in `metabase.request.session`.
  * The reason is on `currentUserId` below -- they reconstruct a principal, and reconstruction is
  * provably lossy.
@@ -73,9 +92,10 @@ package metabase.compat
 
 import clojure.lang.ExceptionInfo
 import clojure.lang.IFn
+import clojure.lang.RT
 
 /**
- * The production [BoundaryFacade]: a thin, stateless translator over five retained Clojure vars.
+ * The production [BoundaryFacade]: a thin, stateless translator over six retained Clojure vars.
  *
  * ## How an instance reaches a ported module
  *
@@ -101,7 +121,7 @@ import clojure.lang.IFn
  *
  * No var is resolved, no namespace is loaded and no keyword is interned until the operation that
  * needs it is first called. Every handle below is a `Lazy`, and that is a correctness requirement
- * rather than a performance one: `src/metabase/api_routes/routes.clj:182` names `RingEntryPoint` on
+ * rather than a performance one: `src/metabase/api_routes/routes.clj:186-188` names `RingEntryPoint` on
  * **both** arms of the `-Dmb.bookmarks.impl=clojure` rollback switch, so this class can be
  * constructed during the release AOT sweep, during `bun run generate-openapi`, and inside
  * `./bin/mage` -- build steps that have no database. Loading `metabase.app-db.connection` eagerly
@@ -185,7 +205,7 @@ import clojure.lang.IFn
 public class BoundaryFacadeImpl : BoundaryFacade {
 
     // ---------------------------------------------------------------------------------------------
-    // Lazily resolved handles -- five vars and the keywords they are invoked with
+    // Lazily resolved handles -- six vars and the keywords they are invoked with
     // ---------------------------------------------------------------------------------------------
     //
     // `Lazy` rather than a plain `val`, for the reason the class documentation gives: construction
@@ -214,6 +234,28 @@ public class BoundaryFacadeImpl : BoundaryFacade {
      */
     private val checkAllowedContentFn: Lazy<IFn> =
         lazy { ClojureRuntime.fn(COLLECTION_NAMESPACE, CHECK_ALLOWED_CONTENT_VAR) }
+
+    /**
+     * `publish-event!` in `metabase.events.core`; invoked 2-arity on the read-denial path only.
+     *
+     * The namespace is `metabase.events.core`, not `metabase.events` -- which does not exist.
+     * `src/metabase/api/common.clj:85` aliases `metabase.events.core` as `events`, and that
+     * namespace re-exports the multimethod from `metabase.events.impl` through `potemkin`
+     * (`src/metabase/events/core.clj:11-21`). Resolving the re-export rather than the implementation
+     * namespace is deliberate: it is the var the retained caller holds, so a future move of the
+     * implementation is invisible here.
+     */
+    private val publishEventFn: Lazy<IFn> =
+        lazy { ClojureRuntime.fn(EVENTS_NAMESPACE, PUBLISH_EVENT_VAR) }
+
+    /** The `:event/read-permission-failure` topic; `src/metabase/view_log/events/view_log.clj:227`. */
+    private val readPermissionFailureTopic: Lazy<Any> =
+        lazy { ClojureRuntime.keyword(EVENT_KEYWORD_NAMESPACE, READ_PERMISSION_FAILURE_EVENT_NAME) }
+
+    /** The three keys of the read-denial event; `src/metabase/api/common.clj:343-345`. */
+    private val userIdKeyword: Lazy<Any> = lazy { ClojureRuntime.keyword(null, USER_ID_KEYWORD_NAME) }
+    private val objectKeyword: Lazy<Any> = lazy { ClojureRuntime.keyword(null, OBJECT_KEYWORD_NAME) }
+    private val hasAccessKeyword: Lazy<Any> = lazy { ClojureRuntime.keyword(null, HAS_ACCESS_KEYWORD_NAME) }
 
     /** The unqualified `:id` keyword, the second argument of the `select-one` call. */
     private val idKeyword: Lazy<Any> = lazy { ClojureRuntime.keyword(null, ID_KEYWORD_NAME) }
@@ -326,36 +368,52 @@ public class BoundaryFacadeImpl : BoundaryFacade {
      * `toucan2.core/select-one`. See [decide] for the ordering, which is observable, and
      * [AccessResult] for why the answer is three-valued.
      *
-     * ### A documented divergence from `api/read-check`
+     * ### The denial path carries `api/read-check`'s audit side effect
      *
-     * The retained entry point does one thing this facade does not. On the denial path
-     * (`src/metabase/api/common.clj:339-346`) it catches the 403 it just threw, logs
+     * The retained entry point does more than throw a 403. On the denial path
+     * (`src/metabase/api/common.clj:339-346`) it catches the `ExceptionInfo` it just threw, logs
      * `"Read permissions failure: %s"`, publishes `:event/read-permission-failure` with
-     * `{:user-id ... :object ... :has-access false}`, and rethrows. This facade **does not publish
-     * that event**, and the omission is deliberate rather than overlooked: `publish-event!` in
-     * `metabase.events` is not on AAP 0.5.2's exhaustive production allow-list, and this file may
-     * reach nothing outside it. The justification the AAP gives is that the 0.10 gate is on the
-     * allow/deny *result*, and the event is an internal audit signal rather than any part of the HTTP
-     * response -- so the wire contract the pilot must preserve is unaffected. A reviewer who wants
-     * that signal restored is looking at a one-line addition to the allow-list, not at a bug; what
-     * must not happen is the omission going unrecorded.
+     * `{:user-id ... :object ... :has-access false}`, and rethrows. The event has a persistent
+     * consequence -- `src/metabase/view_log/events/view_log.clj:229-240` writes a `view_log` row for
+     * a denied `:model/Card` or `:model/Dashboard` read -- so omitting it would make the ported
+     * endpoint quieter than the retained one on a security-relevant signal. It is therefore
+     * published, by [publishReadPermissionFailure], only on the [AccessResult.Denied] outcome and
+     * only from this arity. See that method for the map's construction and for why it carries no
+     * `try`.
      *
-     * The log line is absent for the same reason, compounded by this module declaring no logging
-     * dependency at all (see the file header).
+     * The log line at `:342` is **not** reproduced, and is the one remaining divergence on this path:
+     * this module declares no logging dependency at all (see the file header), and there is no 403
+     * message to log because this facade returns a value instead of throwing. It has no persistent
+     * consequence and is recorded in `backend/bookmarks/PARITY.md` section 10.7.
      *
      * @param target the **item** model to authorize against, never the bookmark model.
      * @param id primary key of the target row; already validated positive by the caller
      *   (`src/metabase/bookmarks/api.clj:50-52`).
      * @return [AccessResult.NotFound], [AccessResult.Denied] or [AccessResult.Allowed].
      */
-    override fun checkRead(target: TargetKind, id: Long): AccessResult = decide(target, id, canReadFn)
+    override fun checkRead(target: TargetKind, id: Long): AccessResult =
+        decide(target, id, canReadFn, ::publishReadPermissionFailure)
 
     /**
      * May the acting principal *write* [target] `id`?
      *
-     * Identical to [checkRead] in every respect except the predicate: `can-write?` in
+     * Identical to [checkRead] in every respect except two: the predicate is `can-write?` in
      * `metabase.models.interface` (`src/metabase/models/interface.clj:632-642`, the same
-     * `{:arglists '([instance] [model pk])}` shape as `can-read?`).
+     * `{:arglists '([instance] [model pk])}` shape as `can-read?`), and **no event is published on
+     * denial**.
+     *
+     * That second difference is a scoped decision, not a symmetry error, and it is worth stating
+     * precisely because the retained code is *not* silent here: `api/write-check` publishes
+     * `:event/write-permission-failure` with `{:user-id ... :object ...}` -- two keys, no
+     * `:has-access` -- at `src/metabase/api/common.clj:361-366`. This arity does not reproduce that,
+     * for three reasons that hold together. Its referent under AAP 0.9.1.1 is the `can-write?`
+     * predicate the request's Interop Boundary names, not the `api/write-check` entry point; no
+     * endpoint calls it and none may start to during this pilot (C-7, below), so the topic is
+     * unreachable in production; and the only caller that exists is the parity matrix, which compares
+     * this method against a **native `can-write?` call** -- publishing here would write audit rows the
+     * comparison leg does not, turning a fidelity test into a source of noise. If a future change
+     * gives this method a caller, that caller's retained counterpart will be `write-check`, and this
+     * decision has to be revisited with it rather than inherited.
      *
      * ### Implemented, asserted, and called by no endpoint -- which is correct
      *
@@ -478,8 +536,19 @@ public class BoundaryFacadeImpl : BoundaryFacade {
      *   [itemModelKeywords] for which model is used and why).
      * @param permission the memoized permission multimethod to dispatch, forced only once a row has
      *   been found.
+     * @param onDenied a side effect to run with the fetched instance when, and only when, the
+     *   predicate refuses -- the audit publication of `api/read-check`'s denial path. It defaults to
+     *   doing nothing so that the write arity, whose retained counterpart publishes no event, opts
+     *   out by omission rather than by passing a no-op it would have to explain. Taking it as a
+     *   parameter rather than branching on the predicate keeps the ordering in one place: whatever
+     *   the caller supplies runs after the predicate has answered and before the result is returned.
      */
-    private fun decide(target: TargetKind, id: Long, permission: Lazy<IFn>): AccessResult {
+    private fun decide(
+        target: TargetKind,
+        id: Long,
+        permission: Lazy<IFn>,
+        onDenied: (Any) -> Unit = {},
+    ): AccessResult {
         // The id is handed over as the `Long` the boundary declares, with no narrowing to `Int`.
         // Narrowing could wrap a large id into a different, existing one -- a wrong-row answer on a
         // permission path -- and JDBC binds a Long against an `integer` column happily on all three
@@ -494,7 +563,80 @@ public class BoundaryFacadeImpl : BoundaryFacade {
             return AccessResult.NotFound
         }
         val verdict: Any? = permission.value.invoke(instance)
-        return if (isClojureTruthy(verdict)) AccessResult.Allowed else AccessResult.Denied
+        return if (isClojureTruthy(verdict)) {
+            AccessResult.Allowed
+        } else {
+            // Ordering is observable and matches `src/metabase/api/common.clj:339-346`: the side
+            // effect runs only once the predicate has answered falsey, so it cannot fire for a row
+            // that does not exist (that path returned above, before the predicate was forced) and
+            // cannot fire for a permitted one. `instance` is the value `can-read?` was dispatched
+            // on, which is what the retained event's `:object` key carries.
+            onDenied(instance!!)
+            AccessResult.Denied
+        }
+    }
+
+    /**
+     * Publishes `:event/read-permission-failure`, the audit side effect of a **read** denial.
+     *
+     * ## What this reproduces, exactly
+     *
+     * `api/read-check` does not merely throw a 403. On the denial path it catches the
+     * `clojure.lang.ExceptionInfo` it has just thrown, logs, publishes
+     * `(events/publish-event! :event/read-permission-failure {:user-id *current-user-id* :object obj
+     * :has-access false})` and rethrows (`src/metabase/api/common.clj:339-346`). That publication is
+     * not decorative: `src/metabase/view_log/events/view_log.clj:229-240` subscribes to the derived
+     * topic and writes a `view_log` row for a `:model/Card` or a `:model/Dashboard`, so a denied read
+     * of either is *recorded*. Dropping it would have made the ported endpoint quieter than the
+     * retained one on a security-relevant event, which is an observable behaviour change even though
+     * nothing about it reaches the HTTP response.
+     *
+     * The map is built with the same three keys, in the same senses:
+     *
+     *  - `:user-id` is the raw `*current-user-id*` value, read through the same deref the retained
+     *    expression performs -- **not** [currentUserId]'s narrowed `Int?`, which would substitute an
+     *    `Integer` for whatever the host actually bound and would raise on a `nil` where the retained
+     *    map simply carries one.
+     *  - `:object` is the instance the predicate was dispatched on, so `t2/model` resolves the model
+     *    keyword the subscriber filters on. An id would make the subscriber's
+     *    `(#{:model/Card :model/Dashboard} (t2/model object))` test fail silently and lose every row.
+     *  - `:has-access` is `false`, unconditionally: this method is only ever called from the denial
+     *    branch.
+     *
+     * ## Why there is no `try` around it
+     *
+     * Deliberate, and the deliberation is the point. The subscriber already swallows its own failures
+     * (`view_log.clj:239-240`), and `publish-event!`'s `:around :default` wraps the dispatch in its
+     * own handler (`src/metabase/events/impl.clj:105-112`). What it does *not* swallow is a bad
+     * topic or a non-map event, which it asserts (`:100-104`) -- and those are programming errors
+     * here, not runtime conditions. Adding a `catch` would make this facade *quieter than the
+     * retained implementation* on exactly those errors: retained lets an exception out of
+     * `read-check`, and so does this. Identical exposure is the fidelity requirement; "safer than
+     * retained" is still a divergence.
+     *
+     * ## Why the log line is still absent
+     *
+     * `src/metabase/api/common.clj:342` also logs `"Read permissions failure: %s"` with the 403's
+     * message. That is not reproduced, and cannot be without adding a logging dependency this module
+     * deliberately does not have (see the file header) -- and there is no 403 message to log, because
+     * this facade returns [AccessResult.Denied] instead of throwing. It remains a recorded divergence
+     * in `backend/bookmarks/PARITY.md` section 10.7; unlike the event, it has no persistent
+     * consequence.
+     *
+     * @param instance the row `can-read?` refused, carried into the event as `:object`.
+     */
+    private fun publishReadPermissionFailure(instance: Any) {
+        publishEventFn.value.invoke(
+            readPermissionFailureTopic.value,
+            RT.mapUniqueKeys(
+                userIdKeyword.value,
+                ClojureRuntime.deref(API_COMMON_NAMESPACE, CURRENT_USER_ID_VAR),
+                objectKeyword.value,
+                instance,
+                hasAccessKeyword.value,
+                false,
+            ),
+        )
     }
 
     /**
@@ -621,6 +763,32 @@ public class BoundaryFacadeImpl : BoundaryFacade {
          * belongs to the retained side rather than to the ported module's Exposed layer.
          */
         const val SELECT_ONE_VAR: String = "select-one"
+
+        /**
+         * Namespace of the event multimethod -- `metabase.events.core`, the `potemkin` re-export.
+         *
+         * Spelled out because the obvious guess, `metabase.events`, is not a namespace in this
+         * repository at all and would fail to load.
+         */
+        const val EVENTS_NAMESPACE: String = "metabase.events.core"
+
+        /** The event publisher; `src/metabase/events/impl.clj:43-84`, re-exported at core `:11-21`. */
+        const val PUBLISH_EVENT_VAR: String = "publish-event!"
+
+        /** Keyword namespace of every event topic, as in `:event/read-permission-failure`. */
+        const val EVENT_KEYWORD_NAMESPACE: String = "event"
+
+        /** The topic the read-denial path publishes; `src/metabase/api/common.clj:343`. */
+        const val READ_PERMISSION_FAILURE_EVENT_NAME: String = "read-permission-failure"
+
+        /** First key of the read-denial event; `src/metabase/api/common.clj:343`. */
+        const val USER_ID_KEYWORD_NAME: String = "user-id"
+
+        /** Second key; `src/metabase/api/common.clj:344`. Carries the instance, not the id. */
+        const val OBJECT_KEYWORD_NAME: String = "object"
+
+        /** Third key; `src/metabase/api/common.clj:345`. Always `false` on this path. */
+        const val HAS_ACCESS_KEYWORD_NAME: String = "has-access"
 
         /** Namespace of the OSS `defenterprise` entry point for the content check. */
         const val COLLECTION_NAMESPACE: String = "metabase.collections.models.collection"
