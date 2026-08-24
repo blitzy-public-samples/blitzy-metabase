@@ -457,11 +457,23 @@ jobs:
       # the background" -- the command then appears to succeed while testing nothing. The database
       # is `mb_test` on the standard published port, which is what the service container above
       # creates; it is NOT the host/port/database the local `./bin/mage start-db` aliases use.
+      # --no-parallel --max-workers=1 is load-bearing on every leg that is NOT H2, and only there.
+      # `backend/gradle.properties` sets org.gradle.parallel=true, so :clojure-compat:test,
+      # :bookmarks:test and :module-verification:test otherwise run as three concurrent test JVMs.
+      # On H2 that is safe -- the :test alias supplies -Dmb.db.in.memory=true, so each JVM gets a
+      # private in-memory application database. Against an external engine all three JVMs share ONE
+      # database and their fixtures collide: observed failures are `duplicate key value violates
+      # unique constraint "permissions_group_id_object_key" Detail: Key (group_id, object)=(1,
+      # /collection/root/) already exists`, a POST that should have been denied returning a created
+      # row, and GET /api/bookmark listing [] for a bookmark another JVM's fixture had just removed.
+      # The failing test names move between runs, which is the signature of the contention rather
+      # than of a defect. Verified on this tree: plain `check` fails on PostgreSQL 14, PostgreSQL 18
+      # and MySQL 8 with 3-8 such failures, and passes 900/900 on all three with these two flags.
       - name: Gradle check (PostgreSQL)
         working-directory: backend
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon check \
+          ./gradlew --no-daemon --no-parallel --max-workers=1 check \
             -Dmb.db.type=postgres \
             -Dmb.db.connection.uri="jdbc:postgresql://localhost:5432/mb_test?user=mb_test"
 
@@ -471,11 +483,13 @@ jobs:
       # under a plain ASC, as against NULLS LAST on PostgreSQL and H2; the expectation lives in the
       # Kotlin tests, and what this job owes them is that all three engines genuinely execute and
       # that a per-engine failure is visible and blocking rather than swallowed.
+      # --no-parallel --max-workers=1 for the same reason as the PostgreSQL leg above: one external
+      # application database cannot serve three concurrent test JVMs' fixtures.
       - name: Gradle check (MySQL)
         working-directory: backend
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon check \
+          ./gradlew --no-daemon --no-parallel --max-workers=1 check \
             -Dmb.db.type=mysql \
             -Dmb.db.connection.uri="jdbc:mysql://localhost:3306/mb_test?user=root&password="
 
