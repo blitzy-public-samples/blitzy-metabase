@@ -415,6 +415,138 @@ jobs:
             exit 1
           fi
 
+      # Regression guard for a failure mode this job is the only place to catch, because every CI
+      # runner starts with the two generated extraction outputs absent: prepare-backend publishes,
+      # it does not extract. `check` was once unable to START in that state -- :module-verification
+      # read the root build's retained-Clojure classpath handle through a provider of its own, which
+      # dropped the handle's `builtBy`, so nothing scheduled :extractClojureClasspath and the build
+      # ended with "Could not determine the dependencies of task ':module-verification:test'" before
+      # a single task ran. The H2 leg below would have caught it too, but only after ~5 minutes of
+      # publishing and compilation, and a `check` that cannot start is worth reporting as its own
+      # step rather than as a confusing failure inside the main gate.
+      #
+      # Scope, stated so nobody reads more into a green tick than it earns: `--dry-run` computes the
+      # whole task graph and executes NOTHING. It proves the extraction tasks are scheduled and that
+      # no provider throws while dependencies are being computed. It runs no test, evaluates no gate
+      # and does not perform the extraction itself -- the three `check` legs below do all of that.
+      # The two files are deleted first because the step is meaningless if either already exists.
+      - name: Gradle cold-graph guard (no generated extraction outputs)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          rm -f build/clojure-classpath.txt build/clojure-jvm-opts.txt
+          ./gradlew --no-daemon --dry-run check
+
+      # The OpenAPI contract this change set owns is the three /api/bookmark paths, and it is the
+      # only part of resources/openapi/openapi.json this job may assert. The committed artifact is
+      # independently stale against master's own Clojure source -- regeneration in a clean checkout
+      # produces 586 path objects against the committed 516 (78 added, 8 removed, 149 modified, 235
+      # in all), and every one of those differences is in a NON-bookmark path, because
+      # .github/workflows/lint.yml generates and lints the spec but never diffs it, so upstream
+      # staleness accumulates without CI noticing. A whole-file gate here would therefore fail on
+      # 235 endpoints this change set does not own and must not rewrite (AAP §0.9.2: "no change to
+      # any endpoint outside /api/bookmark"; §0.10.2: the expected diff is `"exploration"` added to
+      # two enums). What IS gated is that the Kotlin module's own contract regenerates identically:
+      # the three path objects, byte for byte after key-sorting, and the four operationIds. That is
+      # the claim backend/README.md makes, and this is what keeps it true rather than asserted.
+      #
+      # The generator writes the artifact in place, so the committed copy is snapshotted first and
+      # restored afterwards -- the job must not leave a modified tracked file behind.
+      - name: Verify the /api/bookmark OpenAPI paths regenerate identically
+        run: |
+          set -euo pipefail
+
+          committed="$RUNNER_TEMP/openapi.committed.json"
+          regenerated="$RUNNER_TEMP/openapi.regenerated.json"
+          cp resources/openapi/openapi.json "$committed"
+
+          # Same command as `bun run generate-openapi` (package.json), invoked directly so the job
+          # needs no Node toolchain.
+          clojure -M:run:ee generate-openapi-spec
+          cp resources/openapi/openapi.json "$regenerated"
+          cp "$committed" resources/openapi/openapi.json
+
+          # python3 rather than jq: it is on every runner image, it compares the parsed objects
+          # (so JSON member order is not asserted while the key set is), and the same script runs
+          # locally for anyone reproducing this.
+          status=0
+          python3 - "$committed" "$regenerated" <<'PY' || status=$?
+          import json
+          import sys
+          from difflib import unified_diff
+
+          committed_file, regenerated_file = sys.argv[1], sys.argv[2]
+          with open(committed_file, encoding="utf-8") as handle:
+              committed = json.load(handle)
+          with open(regenerated_file, encoding="utf-8") as handle:
+              regenerated = json.load(handle)
+
+          BOOKMARK_PATHS = ("/api/bookmark", "/api/bookmark/ordering", "/api/bookmark/{model}/{id}")
+          EXPECTED_OPERATION_IDS = [
+              "delete-api-bookmark-model-id",
+              "get-api-bookmark",
+              "post-api-bookmark-model-id",
+              "put-api-bookmark-ordering",
+          ]
+
+          failures = 0
+          for path in BOOKMARK_PATHS:
+              generated_definition = regenerated["paths"].get(path)
+              if generated_definition is None:
+                  print(
+                      f'::error file=resources/openapi/openapi.json::Regeneration produced no "{path}" '
+                      "path object. The Kotlin module publishes its OpenAPI descriptors through "
+                      "metabase.compat.RingEntryPoint (handler-with-open-api-spec), so a missing path "
+                      "means the route is mounted without a spec and GET /api/docs/openapi.json would "
+                      "throw."
+                  )
+                  failures += 1
+                  continue
+              committed_text = json.dumps(committed["paths"].get(path), indent=2, sort_keys=True).splitlines()
+              generated_text = json.dumps(generated_definition, indent=2, sort_keys=True).splitlines()
+              if committed_text != generated_text:
+                  print("\n".join(unified_diff(committed_text, generated_text, "committed", "regenerated", lineterm="")))
+                  print(
+                      f'::error file=resources/openapi/openapi.json::The committed "{path}" definition '
+                      "does not match what this source tree generates. Run 'bun run generate-openapi', "
+                      "copy ONLY the /api/bookmark path objects into resources/openapi/openapi.json and "
+                      "commit that -- the rest of the regenerated document is pre-existing upstream drift "
+                      "this change set does not own."
+                  )
+                  failures += 1
+
+          generated_ids = sorted(
+              operation["operationId"]
+              for path, definition in regenerated["paths"].items()
+              if path in BOOKMARK_PATHS
+              for operation in definition.values()
+              if isinstance(operation, dict) and "operationId" in operation
+          )
+          print(f"operationIds generated: {' '.join(generated_ids)}")
+          if generated_ids != EXPECTED_OPERATION_IDS:
+              print(
+                  "::error file=resources/openapi/openapi.json::Expected the four operationIds "
+                  f"{EXPECTED_OPERATION_IDS} under /api/bookmark, generated {generated_ids}. The REST "
+                  "parity gate of AAP §0.10.2 names those four explicitly."
+              )
+              failures += 1
+
+          if failures:
+              sys.exit(1)
+          print(
+              "The three /api/bookmark path objects and the four operationIds regenerate identically; "
+              "drift in the rest of the document is upstream and deliberately not gated here."
+          )
+          PY
+
+          # Whatever happened above, the tracked artifact must be exactly as committed.
+          git diff --quiet -- resources/openapi/openapi.json || {
+            echo "::error file=resources/openapi/openapi.json::The regenerated artifact was not restored."
+            git checkout -- resources/openapi/openapi.json
+            status=1
+          }
+          exit "$status"
+
       # `check` is the whole gate for backend/, and it is reached transitively -- do NOT add
       # duplicate invocations of any of these. It runs :clojure-compat:test, :bookmarks:test and
       # :module-verification:test (the last being the only place the entry point's real job of

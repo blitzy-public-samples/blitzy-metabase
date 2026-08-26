@@ -13,6 +13,13 @@
  *   the two together      -> one synchronous dispatch that calls `respond` exactly once (Phase 3)
  *   a module's OpenAPI Map -> the Clojure data the host's documentation wrapper expects (Phase 4)
  *
+ * plus the map READS and the one map BUILD that `RingEntryPoint`'s route error boundary needs --
+ * [RingTypes.requestUri] and [RingTypes.responseStatus] in Phase 1 and 2, and
+ * [RingTypes.sanitizedErrorResponse] in Phase 2. They live here for the same reason `ScopeGuard`'s
+ * [RingTypes.requestMethod] and [RingTypes.requestPathInfo] do: reading or building a Ring map is
+ * this file's monopoly, and a boundary that looked the keys up itself would be a second place to
+ * audit.
+ *
  * WHY THE EXCLUSIVITY MATTERS
  * -------------------------------------------------------------------------------------
  * AAP 0.4.5 assigns this file a monopoly, and the monopoly is what makes AAP 0.2.4's seam rule
@@ -96,9 +103,11 @@ import java.io.InputStream
  *
  * ## Phase 2 -- [HostResponse] to a Ring response map
  *
- * Exactly `{:status ... :headers ... :body ...}`, with the body handed over as bytes. See
- * [toRingResponse] for the two decisions that carry the most weight -- why the body must not be a
- * Clojure collection, and why header names are re-cased on the way out.
+ * Exactly `{:status ... :headers ... :body ...}`, with the body handed over as an [InputStream] over
+ * the module's own bytes -- or `nil` where the module set none. See [toRingResponse] for the three
+ * decisions that carry the most weight: why the body must not be a Clojure collection, why it must be
+ * a stream rather than a `byte[]` if the host's gzip middleware is to see it at all, and why header
+ * names are re-cased on the way out.
  *
  * ## Phase 3 -- dispatch
  *
@@ -156,8 +165,14 @@ public object RingTypes {
     /** `:body` -- read in Phase 1 and written in Phase 2. */
     private val bodyKeyword: Lazy<Any> = lazy { keyword(KEY_BODY) }
 
-    /** `:status` -- written in Phase 2. */
+    /** `:status` -- written in Phase 2, and read there by [responseStatus]. */
     private val statusKeyword: Lazy<Any> = lazy { keyword(KEY_STATUS) }
+
+    /** `:message` -- the one human-readable key of the sanitized error body of Phase 2. */
+    private val messageKeyword: Lazy<Any> = lazy { keyword(KEY_MESSAGE) }
+
+    /** `:error_id` -- the correlation key of the sanitized error body of Phase 2. */
+    private val errorIdKeyword: Lazy<Any> = lazy { keyword(KEY_ERROR_ID) }
 
     /**
      * The host's JSON encoder, resolved on first use -- the one Var this file names.
@@ -269,6 +284,33 @@ public object RingTypes {
                     "calling a mounted handler, and :uri is mandatory in the Ring specification.",
             )
     }
+
+    /**
+     * The request's absolute `:uri`, or `null` when the map carries none.
+     *
+     * The COMPANION of [requestPathInfo] rather than a duplicate of it. `requestPathInfo` mirrors
+     * the retained accessor `((some-fn :path-info :uri) request)`
+     * (`src/metabase/api/util/handlers.clj:20`) and therefore answers the PREFIX-RELATIVE path once
+     * the route map has rewritten `:path-info` -- `"/card/42"`. This answers the path the client
+     * actually asked for -- `"/api/bookmark/card/42"` -- which is the only form that correlates with
+     * the retained request log, whose line is `GET /api/bookmark 500 16ms ...`
+     * (`src/metabase/server/middleware/log.clj`). A diagnostic that named only the relative path
+     * would be unmatchable against it.
+     *
+     * Exposed for the same reason [requestMethod] and [requestPathInfo] are: reading a Ring map is
+     * this file's monopoly (see the file header), so [RingEntryPoint]'s error boundary asks for the
+     * value instead of looking the key up itself.
+     *
+     * Returns `null` rather than throwing, and that is deliberate: its only caller is building a
+     * diagnostic for a request that has ALREADY failed, and a reader that threw there would replace
+     * the failure being reported with one of its own. `:uri` is mandatory in the Ring specification,
+     * so on any served request this is a `String`; a hand-built map in a test may legitimately omit
+     * it, and a non-string value is reported as absent rather than coerced.
+     *
+     * @param ringRequest the host's request map, or any value at all -- a non-map yields `null`.
+     * @return the absolute request URI, or `null` when the map carries no `:uri` string.
+     */
+    public fun requestUri(ringRequest: Any?): String? = readRingValue(ringRequest, uriKeyword.value) as? String
 
     /**
      * The raw, still-encoded query string, or `null` when the request carried none.
@@ -447,36 +489,60 @@ public object RingTypes {
      * is the status the client receives, and no transport header is invented here (`Content-Length`,
      * `Date` and `Server` belong to the container, and session cookies to the session middleware).
      *
-     * ### The body is BYTES, and never a Clojure collection
+     * ### The body is an [InputStream] over the module's bytes, and never a Clojure collection
      *
-     * This single decision is what keeps an already-serialized response from being serialized twice.
-     * `wrap-streamed-json-response*` re-encodes the body -- and only then attaches a content type --
-     * when, and only when, `(coll? (:body response))` holds
+     * Two independent constraints meet on this one slot, and the body type has to satisfy both.
+     *
+     * *It must not be a Clojure collection.* `wrap-streamed-json-response*` re-encodes the body -- and
+     * only then attaches a content type -- when, and only when, `(coll? (:body response))` holds
      * (`src/metabase/server/middleware/json.clj:62-68`). Handing it a Clojure map or vector would
-     * therefore JSON-encode the module's JSON a second time, producing a quoted string where an
-     * object belongs. A `byte[]` is not a `coll?`, so the bytes travel untouched; `ring.core.protocols`
-     * extends its response-body protocol to `byte[]` and to `nil`, so both are first-class.
+     * therefore JSON-encode the module's JSON a second time, producing a quoted string where an object
+     * belongs. Neither a `byte[]` nor an `InputStream` is a `coll?`, so either travels untouched.
      *
-     * Two consequences worth stating rather than rediscovering:
+     * *It must be a body the host's gzip middleware recognises.* `wrap-gzip` is mounted in the host's
+     * middleware onion (`src/metabase/server/handler.clj:110`, required at `:27`) and its predicate
+     * compresses a `200` response only when the body is a `String` longer than 200 characters, a `seq?`
+     * with a flushable `GZIPOutputStream`, a `java.io.InputStream` -- with **no** size threshold -- or a
+     * `File` (`ring.middleware.gzip/gzip-response` in `amalloy/ring-gzip-middleware` 0.1.4). A `byte[]`
+     * matches none of those four. The retained leg is compressed on every one of these responses,
+     * because the collection body it returns has already become a `PipedInputStream` by the time
+     * `wrap-gzip` sees it (`streamed-json-response`, `json.clj:49-60`), and an `InputStream` is exactly
+     * what the predicate matches.
      *
-     *  - **The module owns `Content-Type`.** Because that middleware does not attach one to a
+     * So the bytes are handed over **wrapped in a [ByteArrayInputStream]**. That is the narrowest body
+     * type that satisfies both constraints at once, and the divergence it removes is not cosmetic: with
+     * a bare `byte[]` a 1,000-row `GET /api/bookmark` went out at 779,023 bytes against the retained
+     * leg's 13,500 gzipped bytes -- 57.7x on H2 and 58.3x on PostgreSQL and MySQL, and 1,620,181 against
+     * 61,963 bytes at 5,000 rows -- for identical decoded JSON. `Content-Encoding` is consequently
+     * inside the header allow-list the differential suite compares, and the two legs are required to
+     * agree on it.
+     *
+     * Three consequences worth stating rather than rediscovering:
+     *
+     *  - **The module owns `Content-Type`.** Because the JSON middleware does not attach one to a
      *    non-collection body, this conversion has to carry the module's header through faithfully --
      *    which is also why the casing below is chosen the way it is.
-     *  - **Bytes are byte-exact.** A `String` body would be re-encoded downstream with the charset
-     *    parsed out of `Content-Type`, falling back to the JVM's default when none is declared,
-     *    whereas the retained streaming writer always forces UTF-8. Passing bytes removes the
-     *    round-trip and with it any dependence on `file.encoding`. The trade is visible in one place
-     *    only: the repository's gzip middleware compresses a String, seq, `InputStream` or `File`
-     *    body and leaves a `byte[]` alone, so a large ported response is sent uncompressed where the
-     *    retained one is sent gzipped. That is transfer encoding rather than wire format -- no client
-     *    observes a semantic difference, and `Content-Encoding` and `Content-Length` are outside the
-     *    header allow-list the differential suite compares (AAP 0.10.2).
+     *  - **The bytes stay byte-exact.** A `String` body would be re-encoded downstream with the charset
+     *    parsed out of `Content-Type`, falling back to the JVM's default when none is declared, whereas
+     *    the retained streaming writer always forces UTF-8. A [ByteArrayInputStream] keeps the module's
+     *    own bytes -- `ring.core.protocols` extends its response-body protocol to `java.io.InputStream`
+     *    (`ring/core/protocols.clj:69-73`), which copies them to the output stream verbatim -- so there
+     *    is no round trip and no dependence on `file.encoding`. Where `wrap-gzip` does compress, it is
+     *    the same transfer encoding the retained leg has always used and it computes its own
+     *    `Content-Length` by dropping the header (`gzipped-response`), which is consistent with this
+     *    conversion inventing no length of its own.
+     *  - **The stream is read exactly once, downstream, and never by this module.** It is over an array
+     *    already in memory, so it needs no thread, no buffer management and no closing here; whoever
+     *    consumes the response -- the servlet writer, or `wrap-gzip`'s compressing thread -- reads it and
+     *    closes it. That is the same single-consumption contract the retained `PipedInputStream` body
+     *    carries, so nothing downstream is being asked for a behaviour it does not already provide.
      *
-     * A `null` [HostResponse.body] becomes `:body nil`. That is the exact shape of
-     * `metabase.api.common/generic-204-no-content` -- `{:status 204, :body nil}`
+     * A `null` [HostResponse.body] becomes `:body nil`, and that is the ONE case that is not a stream.
+     * It is the exact shape of `metabase.api.common/generic-204-no-content` -- `{:status 204, :body nil}`
      * (`src/metabase/api/common.clj:310-312`) -- which both `DELETE /api/bookmark/{model}/{id}` and
-     * `PUT /api/bookmark/ordering` return today. An empty byte array would be a different thing: a
-     * zero-length entity that is present.
+     * `PUT /api/bookmark/ordering` return today. An EMPTY byte array is a different thing -- a
+     * zero-length entity that is present -- and becomes a zero-length [ByteArrayInputStream] rather than
+     * `nil`: collapsing the two would turn a `200` with an empty body into a bodiless response.
      *
      * ### Header names are canonicalised on the way out
      *
@@ -513,7 +579,8 @@ public object RingTypes {
      * and `assoc-in` creates the map when it is absent. A stable three-key shape is easier to reason
      * about than a conditional one, so it is preferred over saving a key.
      *
-     * @param response the module's response; its byte array is handed on by reference, not copied.
+     * @param response the module's response; its byte array is wrapped by reference, not copied, so
+     *   ownership of the array transfers here exactly as [HostResponse] documents.
      * @return the Ring response map, ready for the `respond` continuation.
      * @throws IllegalArgumentException if a header name is blank, if a header maps to an empty list
      *   -- the SPI says an unset header is an absent key -- or if two names collide once canonicalised.
@@ -523,9 +590,22 @@ public object RingTypes {
             listOf(
                 statusKeyword.value to response.status.toLong(),
                 headersKeyword.value to ringHeaders(response.headers),
-                bodyKeyword.value to response.body,
+                bodyKeyword.value to ringBody(response.body),
             ),
         )
+
+    /**
+     * The `:body` value of a Ring response map: a stream over the module's bytes, or `nil`.
+     *
+     * The whole of the decision is in [toRingResponse]'s documentation; this function is where it is
+     * applied, and the two branches are the two cases that section distinguishes. `null` is the
+     * bodiless `204`, and everything else -- INCLUDING a zero-length array -- becomes a stream, because
+     * a zero-length entity that is present is not the same response as no entity at all.
+     *
+     * No copy is made: [ByteArrayInputStream] reads the caller's array in place, which is the ownership
+     * transfer [HostResponse] already specifies.
+     */
+    private fun ringBody(body: ByteArray?): InputStream? = body?.let(::ByteArrayInputStream)
 
     /**
      * The `:headers` value of a Ring response map: canonical names, Ring-shaped values.
@@ -562,6 +642,79 @@ public object RingTypes {
             1 -> values[0]
             else -> clojureVector(values)
         }
+
+    /**
+     * The `:status` of a Ring response map, or `null` when there is none to read.
+     *
+     * Written for [RingEntryPoint]'s error boundary, which has to tell a 5xx a module (or the
+     * retained handler behind the rollback switch) produced from every other answer WITHOUT reading
+     * the map itself -- the monopoly the file header states. It answers `null` in all three
+     * legitimate "no status" cases rather than distinguishing them, because the caller treats them
+     * identically, passing the response through untouched:
+     *
+     *  - `nil`, the response a handler returns to DECLINE a request (`api.macros:773-775`), which
+     *    falls through to the next handler and ultimately to the host's own 404;
+     *  - a value that is not a map at all, which nothing in the retained chain produces and which
+     *    this file must not start rejecting on a failure path;
+     *  - a map with no `:status`, or one whose `:status` is not a number.
+     *
+     * The status is narrowed to [Int] from any [Number], because Clojure writes a `Long` and Kotlin
+     * writes an `Int`: both shapes reach this function -- the retained handlers produce the first and
+     * [toRingResponse] the second -- and a comparison against 500 must not depend on which.
+     *
+     * @param ringResponse a Ring response map, `nil`, or any other value.
+     * @return the numeric `:status`, or `null` when the value carries none.
+     */
+    public fun responseStatus(ringResponse: Any?): Int? =
+        (readRingValue(ringResponse, statusKeyword.value) as? Number)?.toInt()
+
+    /**
+     * The generic error response the route error boundary answers with in place of a leaking one.
+     *
+     * Exactly `{:status <status>, :body {:message <message>, :error_id <errorId>}}` -- two keys, and
+     * a body of exactly two keys. Every decision here is a fidelity decision rather than a taste
+     * one, so each is recorded:
+     *
+     *  - **`:message` and `:error_id`, snake_case, unnamespaced keywords.** `:message` is the key the
+     *    retained `api-exception-response` uses in EVERY branch of its body
+     *    (`src/metabase/server/middleware/exceptions.clj:29-62`), including the `hide-stacktraces`
+     *    branch this response reproduces, so a client that reads `body.message` today reads it after
+     *    this change too. `:error_id` follows Metabase's JSON surface, which is snake_case
+     *    throughout (`user_id`, `item_id`, `created_at` in this module's own responses).
+     *  - **No `:headers` key.** The whole response map is REPLACED rather than updated, so a
+     *    `Content-Length` or a `Content-Type` computed for the leaking body cannot survive alongside
+     *    a shorter one. Nothing is lost by omitting it: `add-security-headers` merges into whatever
+     *    it is given and `(update nil :headers merge ...)` and `(update {} :headers merge ...)` agree,
+     *    `add-content-type` labels the response, and `wrap-streamed-json-response` attaches
+     *    `application/json; charset=utf-8` itself when it serializes a collection body -- which this
+     *    body is, being a Clojure map (`src/metabase/server/middleware/json.clj:62-68`). That last
+     *    point is why the body is built as Clojure DATA and not as bytes: it is the retained JSON
+     *    middleware, not this file, that must serialize and label it, exactly as it does for the
+     *    retained error bodies the differential suite compares against.
+     *  - **The status is widened to `Long`,** for the reason [toRingResponse] records: a Clojure
+     *    integer literal is a `Long`, and retained code is entitled to see what it has always seen.
+     *
+     * @param status the HTTP status to answer with -- the failure's own `:status-code` when it had
+     *   one, else 500. Passed in rather than defaulted here, because choosing it is the boundary's
+     *   classification decision and this function's job is only to render it.
+     * @param message the client-visible text. The boundary passes the literal
+     *   `"Something went wrong"`, which is what the retained `hide-stacktraces` branch produces.
+     * @param errorId the correlation identifier that also appears in the protected ERROR log, so an
+     *   operator can join a user's report to the one log record that carries the stack trace.
+     * @return the Ring response map, ready for the `respond` continuation.
+     */
+    public fun sanitizedErrorResponse(status: Int, message: String, errorId: String): IPersistentMap =
+        clojureMap(
+            listOf(
+                statusKeyword.value to status.toLong(),
+                bodyKeyword.value to clojureMap(
+                    listOf(
+                        messageKeyword.value to message,
+                        errorIdKeyword.value to errorId,
+                    ),
+                ),
+            ),
+        )
 
     // =============================================================================================
     // Phase 3 -- dispatch, and the only invocation of `respond` or `raise` in the whole port
@@ -1076,6 +1229,12 @@ public object RingTypes {
     /** Ring response key: the status code. */
     private const val KEY_STATUS = "status"
 
+    /** Sanitized error body key: the client-visible text, as every retained error body names it. */
+    private const val KEY_MESSAGE = "message"
+
+    /** Sanitized error body key: the identifier shared with the protected ERROR log record. */
+    private const val KEY_ERROR_ID = "error_id"
+
     /** Shared empty body for a request that carries no entity. Zero-length, so sharing is safe. */
     private val EMPTY_BODY = ByteArray(0)
 
@@ -1222,6 +1381,24 @@ public object RingTypes {
                 "Expected a Ring map, got ${describe(ringRequest)}. A mounted handler is called with " +
                     "the request map the host's middleware stack built.",
             )
+        }
+
+    /**
+     * Reads one key out of a value that MAY be a Ring map, answering `null` when it is not one.
+     *
+     * The total counterpart of [ringValue], and the two are deliberately both present. [ringValue]
+     * throws on a non-map because it serves the conversions, where a request that is not a map is a
+     * fault worth naming. This one serves the diagnostic and response-inspection paths --
+     * [requestUri] and [responseStatus] -- which run while something has already gone wrong, or on a
+     * `nil` response a module returned to decline the request. Both must answer rather than throw:
+     * `(update nil :headers f)` is legal Clojure and a declining handler's `nil` reaches this file as
+     * a matter of course.
+     */
+    private fun readRingValue(source: Any?, key: Any): Any? =
+        when (source) {
+            is IPersistentMap -> source.valAt(key)
+            is Map<*, *> -> source[key]
+            else -> null
         }
 
     /**

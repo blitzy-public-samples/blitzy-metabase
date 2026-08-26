@@ -105,6 +105,19 @@
  * it belongs to the differential suite, which is the only leg that can compare it.
  *
  * ---------------------------------------------------------------------------------------------------
+ * Every dynamic case carries its own identity in the JUnit XML
+ * ---------------------------------------------------------------------------------------------------
+ * A `@TestFactory` case is reported as `(classname, name)` where `name` is the DISPLAY NAME of the
+ * dynamic test and the factory method's own name appears nowhere. Three factories here iterate the same
+ * five targets, so naming a case after the target alone gave five identities to fifteen executable
+ * cases: a report consumer could not tell which factory a failure came from, and a per-test-identity
+ * count of this class disagreed with the number of cases that ran. Every dynamic name below therefore
+ * begins with a short phrase naming its FACTORY's purpose -- `duplicate create: card`,
+ * `content validation: card`, `path variables: card` -- and the invariant is checkable rather than
+ * stylistic: group every `TEST-<class>.xml` under each module's `build/test-results/test` directory by
+ * `(classname, name)` and no key may repeat.
+ *
+ * ---------------------------------------------------------------------------------------------------
  * What lives elsewhere
  * ---------------------------------------------------------------------------------------------------
  *  - `api_test.clj:59`, `:76` and `:78` drive another module's endpoint and need the composed stack:
@@ -908,20 +921,31 @@ class BookmarkControllerTest {
      * @param method one of `GET`, `POST`, `PUT` or `DELETE`; every caller below issues a published
      *   operation, since anything else is declined before the dispatcher in production.
      * @param pathInfo already relative to `/api/bookmark`, as `handlers.clj:18-25` rewrites it.
-     * @param jsonBody the request entity; when non-null a JSON content type is sent with it, because
-     *   without one no message converter would be selected.
+     * @param jsonBody the request entity; when non-null a JSON content type is sent with it by
+     *   default, because that is what the retained middleware's re-serialization delivers.
      * @param queryString the raw query string, or null.
+     * @param accept the `Accept` request header, or null to send none. The retained stack never reads
+     *   it (`src/metabase/server/middleware/json.clj:56-68`), so every value must produce the same
+     *   answer; `config/WebConfig.configureContentNegotiation` is what makes that true here, and the
+     *   cases that pass a value are what measure it. Note that a value is sent as a real HTTP header
+     *   rather than through any framework shortcut, since that is the only channel the module has.
+     * @param contentType the `Content-Type` request header. Defaults to JSON when there is a body and
+     *   to none when there is not — which is the production shape — and is set explicitly by the
+     *   cases that exercise the retained `^application/(.+?\+)?json` parse rule
+     *   (`src/metabase/server/middleware/json.clj:93-103`), including passing `null` WITH a body to
+     *   reproduce a request that carried no content type at all.
      */
     private fun dispatch(
         method: String,
         pathInfo: String,
         jsonBody: String? = null,
         queryString: String? = null,
+        accept: String? = null,
+        contentType: String? = if (jsonBody == null) null else REQUEST_JSON_CONTENT_TYPE,
     ): HostResponse {
-        val headers: Map<String, List<String>> = if (jsonBody == null) {
-            emptyMap()
-        } else {
-            mapOf(REQUEST_CONTENT_TYPE_HEADER to listOf(REQUEST_JSON_CONTENT_TYPE))
+        val headers: Map<String, List<String>> = buildMap {
+            contentType?.let { value -> put(REQUEST_CONTENT_TYPE_HEADER, listOf(value)) }
+            accept?.let { value -> put(REQUEST_ACCEPT_HEADER, listOf(value)) }
         }
         val request = HostRequest(
             method,
@@ -1982,7 +2006,7 @@ class BookmarkControllerTest {
     @DisplayName("failure: a duplicate create is 400 'Bookmark already exists' for every one of the five targets")
     fun duplicateCreateIsRejectedForEveryTargetWithTheFrozenBody(): List<DynamicTest> =
         TargetKind.entries.map { target ->
-            DynamicTest.dynamicTest(BookmarkTargets.wireNameOf(target)) {
+            DynamicTest.dynamicTest("duplicate create: " + BookmarkTargets.wireNameOf(target)) {
                 resetCollaborators()
                 val itemId = seedItem(target)
                 seedBookmark(target, itemId)
@@ -2210,7 +2234,7 @@ class BookmarkControllerTest {
     @DisplayName("failure: the collection content validation runs for the collection target and for no other")
     fun theContentValidationRunsForCollectionTargetsOnly(): List<DynamicTest> =
         TargetKind.entries.map { target ->
-            DynamicTest.dynamicTest(BookmarkTargets.wireNameOf(target)) {
+            DynamicTest.dynamicTest("content validation: " + BookmarkTargets.wireNameOf(target)) {
                 resetCollaborators()
                 val itemId = seedItem(target)
 
@@ -2346,8 +2370,20 @@ class BookmarkControllerTest {
         )
     }
 
+    /**
+     * A value of the wrong shape is `invalid type`, and it names the value the CALLER SENT.
+     *
+     * `{"orderings":"nope"}` never binds, so it arrives as `HttpMessageNotReadableException` with no
+     * value attached -- Jackson carries one only on `InvalidFormatException`. The retained
+     * implementation renders `invalid type, received: "nope"` because it validates the decoded body
+     * and prints the value with `pr-str` (`src/metabase/api/macros.clj:400-426`,
+     * `src/metabase/util/malli.cljc:23-27`), so the advice recovers the value from the buffered
+     * request body that `servlet/HostServletRequest` publishes. Reported as `nil` until this
+     * checkpoint; `backend/bookmarks/PARITY.md` §10.5 records the closure and
+     * `BookmarkDifferentialResponseTest` holds the two legs to equality on it.
+     */
     @Test
-    @DisplayName("failure: an orderings value of the wrong type is 400 with the captured invalid-type body")
+    @DisplayName("failure: an orderings value of the wrong type is 400, naming the value the caller sent")
     fun anOrderingsValueOfTheWrongTypeIsTranslatedIntoTheMalliInvalidTypeBody() {
         val response = dispatch(METHOD_PUT, ORDERING_PATH, "{\"orderings\":\"nope\"}")
 
@@ -2355,13 +2391,217 @@ class BookmarkControllerTest {
         val body = jsonObject(response)
         assertEquals(mapOf("orderings" to DESCRIBE_ORDERINGS), objectAt(body, WIRE_KEY_ERRORS))
         assertEquals(
-            mapOf("orderings" to listOf(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "nil")),
+            mapOf("orderings" to listOf(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "\"nope\"")),
             objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
             "A value of the wrong shape is reported as `invalid type` at the same path, which is the one " +
-                "translation path the unreadable-body handler feeds.",
+                "translation path the unreadable-body handler feeds -- and the value is the string that " +
+                "was submitted, quoted as `pr-str` quotes one. This expectation was `nil` until the " +
+                "submitted document became the source of the value (QA F4-3); the retained leg was " +
+                "measured answering `invalid type, received: \"nope\"` all along.",
         )
         assertEquals(0, journal.countOf(EVENT_REPLACE_ORDERING))
     }
+
+    /**
+     * The submitted value and its PRESENCE are reported, for every shape a `PUT /ordering` body can
+     * carry them in.
+     *
+     * ## What this measures
+     *
+     * `mu/humanize-include-value` appends `, received: <pr-str of the value>`
+     * (`src/metabase/util/malli.cljc:23-27`), and the value it prints is the DECODED JSON value at
+     * the failing path -- with keywordized map keys, JSON's own types intact, and an explicit `null`
+     * distinguishable from a key that was never sent. Spring's binder keeps none of that: `@NotNull`
+     * fires identically for an absent key and an explicit `null`, a number sent for a `String` member
+     * arrives coerced, and a container given a scalar or an integer beyond `Long` carries no value at
+     * all. Ten divergences were measured from that (QA F4-3), and each row below is one of them, with
+     * the expectation set to the value measured on the RETAINED leg rather than to what this module
+     * used to answer.
+     *
+     * Two rows are extensions rather than measurements, and are marked as such: the nested container
+     * and the escaped string exercise the renderer's recursion, which no measured case reaches.
+     * Multi-entry objects are deliberately absent -- the retained decoder's map iteration order is an
+     * array-map's insertion order only while a map is small, so a two-entry expectation would pin
+     * something the retained implementation does not guarantee. Every measured case is single-entry.
+     *
+     * ## Why one table
+     *
+     * The ten travel two different translation paths -- three through bean validation, seven through
+     * the unreadable-body handler -- and the point is that the ANSWER does not depend on which. A
+     * table makes that visible and makes a regression on one path impossible to mistake for a
+     * localized failure. All of them run through the production dispatch route, because the presence
+     * and the value are recovered from the request the adapter published and no shortcut carries one.
+     */
+    @Test
+    @DisplayName("failure: the submitted value and its presence are recovered from the body, in every shape")
+    fun theSubmittedValueAndItsPresenceAreRecoveredFromTheSubmittedBody() {
+        val cases: List<Triple<String, String, Map<String, Any?>>> = listOf(
+            // 1. An explicit null container. Present, so the container's own message -- not the
+            //    absent-key text `@NotNull` alone would have produced.
+            Triple(
+                "an explicit null orderings",
+                """{"orderings":null}""",
+                atOrderings(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "nil"),
+            ),
+            // 2. An explicit null member. Present, so the member's own message.
+            Triple(
+                "an explicit null item_id",
+                """{"orderings":[{"type":"card","item_id":null}]}""",
+                atElementMember("item_id", DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + "nil"),
+            ),
+            // 3. The same, one member across.
+            Triple(
+                "an explicit null type",
+                """{"orderings":[{"type":null,"item_id":1}]}""",
+                atElementMember("type", MESSAGE_MODELS_ENUM + RECEIVED_CLAUSE + "nil"),
+            ),
+            // 4-5. A number and a boolean sent for a `String` member. Jackson coerces both into the
+            //      binder, so `getRejectedValue()` reports `"7"` and `"true"`; the document reports
+            //      the JSON types, unquoted, which is what the retained decoder produced.
+            Triple(
+                "a number sent as a type",
+                """{"orderings":[{"type":7,"item_id":1}]}""",
+                atElementMember("type", MESSAGE_MODELS_ENUM + RECEIVED_CLAUSE + "7"),
+            ),
+            Triple(
+                "a boolean sent as a type",
+                """{"orderings":[{"type":true,"item_id":1}]}""",
+                atElementMember("type", MESSAGE_MODELS_ENUM + RECEIVED_CLAUSE + "true"),
+            ),
+            // 6-8. A container given a scalar, then an object. No Jackson exception carries any of
+            //      these values, so all three reported `nil` before the document was consulted.
+            Triple(
+                "a string sent as the orderings container",
+                """{"orderings":"nope"}""",
+                atOrderings(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "\"nope\""),
+            ),
+            Triple(
+                "an empty object sent as the orderings container",
+                """{"orderings":{}}""",
+                atOrderings(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "{}"),
+            ),
+            Triple(
+                "a populated object sent as the orderings container",
+                """{"orderings":{"a":1}}""",
+                atOrderings(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "{:a 1}"),
+            ),
+            // 9. An array where an element map belongs: reported at the ELEMENT's path, so the leaf
+            //    is a message list one array level deep rather than a member map.
+            Triple(
+                "an array sent as an ordering element",
+                """{"orderings":[[1,2]]}""",
+                atElement(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "[1 2]"),
+            ),
+            // 10. Beyond `Long`. The coercion failure carries no value, and the retained rendering is
+            //     BARE digits: the decoder yields `java.math.BigInteger`, which has no `print-method`
+            //     of its own, so Clojure's `N` suffix -- which belongs to `clojure.lang.BigInt` --
+            //     never appears.
+            Triple(
+                "an item_id beyond Long",
+                """{"orderings":[{"type":"card","item_id":99999999999999999999}]}""",
+                atElementMember(
+                    "item_id",
+                    DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + "99999999999999999999",
+                ),
+            ),
+            // Extensions, not measured cases: the renderer's recursion and its escape set. Derived
+            // from `pr-str`'s rules rather than from a captured retained body, and marked so.
+            Triple(
+                "a nested container sent as the orderings container (extension)",
+                """{"orderings":{"a":[1,{"b":null}]}}""",
+                atOrderings(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "{:a [1 {:b nil}]}"),
+            ),
+            Triple(
+                "a string needing escapes sent as the orderings container (extension)",
+                """{"orderings":"x\"y\nz"}""",
+                atOrderings(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + "\"x\\\"y\\nz\""),
+            ),
+        )
+
+        cases.forEach { (label, json, expected) ->
+            val response = dispatch(METHOD_PUT, ORDERING_PATH, json)
+
+            assertEquals(STATUS_BAD_REQUEST, response.status, "$label must be a 400.")
+            assertEquals(
+                expected,
+                objectAt(jsonObject(response), WIRE_KEY_SPECIFIC_ERRORS),
+                "$label: the humanized message must name the value the body carried, at the path it " +
+                    "carried it, and must reserve `missing required key` for a key that is genuinely " +
+                    "absent.",
+            )
+        }
+
+        assertEquals(
+            0,
+            journal.countOf(EVENT_REPLACE_ORDERING),
+            "Not one of these bodies bound, so none of them may have reached the repository.",
+        )
+        assertEquals(
+            emptyList(),
+            db.orderingOf(ACTING_USER_ID.toLong()),
+            "And no ordering row exists afterwards.",
+        )
+    }
+
+    /**
+     * An absent key keeps the absent-key message, at all three levels — the control for the table
+     * above.
+     *
+     * `missing required key` is now reserved for a key the submitted document does not carry, so the
+     * cases that must KEEP it need asserting as explicitly as the ones that had to lose it: a fix
+     * that reported every failure as a wrong value would satisfy all ten rows above and break these
+     * three, which the retained implementation answers with the absent-key text.
+     */
+    @Test
+    @DisplayName("failure: a genuinely absent key keeps the missing-required-key message at every level")
+    fun aGenuinelyAbsentKeyKeepsTheMissingRequiredKeyMessage() {
+        val absent: String = MESSAGE_MISSING_REQUIRED_KEY + RECEIVED_CLAUSE + "nil"
+        val cases: List<Triple<String, String, Map<String, Any?>>> = listOf(
+            Triple("an absent orderings key", "{}", atOrderings(absent)),
+            Triple(
+                "an absent item_id key",
+                """{"orderings":[{"type":"card"}]}""",
+                atElementMember("item_id", absent),
+            ),
+            Triple(
+                "an absent type key",
+                """{"orderings":[{"item_id":1}]}""",
+                atElementMember("type", absent),
+            ),
+        )
+
+        cases.forEach { (label, json, expected) ->
+            val response = dispatch(METHOD_PUT, ORDERING_PATH, json)
+
+            assertEquals(STATUS_BAD_REQUEST, response.status, "$label must be a 400.")
+            assertEquals(
+                expected,
+                objectAt(jsonObject(response), WIRE_KEY_SPECIFIC_ERRORS),
+                "$label must report `missing required key` with a `nil` value: the document was read " +
+                    "and does not carry the key, which is the one condition that message describes.",
+            )
+        }
+
+        assertEquals(0, journal.countOf(EVENT_REPLACE_ORDERING), "No absent-key body may write.")
+    }
+
+    /** `specific-errors` shaped for a failure on the `orderings` container itself. */
+    private fun atOrderings(message: String): Map<String, Any?> =
+        mapOf("orderings" to listOf(message))
+
+    /**
+     * `specific-errors` shaped for a failure on a MEMBER of element 0 — the projection keeps the
+     * index, so the leaf sits inside a per-element map.
+     */
+    private fun atElementMember(member: String, message: String): Map<String, Any?> =
+        mapOf("orderings" to listOf(mapOf(member to listOf(message))))
+
+    /**
+     * `specific-errors` shaped for a failure on element 0 ITSELF — one array level deeper than the
+     * container's own failure, and with no member name, because none was reached.
+     */
+    private fun atElement(message: String): Map<String, Any?> =
+        mapOf("orderings" to listOf(listOf(message)))
 
     @Test
     @DisplayName("failure: an invalid ordering element is reported at its indexed path, through the @Valid cascade")
@@ -2442,9 +2682,9 @@ class BookmarkControllerTest {
             ),
             objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
             "The rejected value is reported, unquoted and as sent. The body travels the unreadable-body " +
-                "translation, and a refused int coercion arrives as an `InvalidFormatException` carrying " +
-                "the value -- the one case that translation can recover -- so the humanized clause reads " +
-                "the same `1.5` a Clojure `Double` would print in the retained body.",
+                "translation, which reads the value out of the submitted document at the path Jackson " +
+                "attributed the failure to, so the humanized clause reads the same `1.5` a Clojure " +
+                "`Double` would print in the retained body.",
         )
         assertEquals(
             0,
@@ -2496,6 +2736,323 @@ class BookmarkControllerTest {
             orderingRepository.calls.last(),
             "Both entries reach the repository, in the order the caller sent them.",
         )
+    }
+
+    // =====================================================================================
+    // Content negotiation -- the request's `Accept` header decides nothing
+    //
+    // The retained stack never reads it. `wrap-streamed-json-response*` serializes any collection
+    // body and labels it JSON without consulting it (`src/metabase/server/middleware/json.clj:56-68`),
+    // and `add-content-type*` labels an unlabelled body (`.../misc.clj:36-41`). Boot's default
+    // negotiation manager DID read it, so a client sending `Accept: text/plain` or
+    // `Accept: application/xml` was answered 406 by `AbstractMessageConverterMethodProcessor` -- and
+    // on `POST` that 406 was raised on the way OUT, after the row had been inserted and committed,
+    // so the caller was told a successful create had failed.
+    // `config/WebConfig.configureContentNegotiation` closes it; these cases measure it at module
+    // level, and the differential suite measures it against the retained leg.
+    // =====================================================================================
+
+    @Test
+    @DisplayName("negotiation: GET answers 200 JSON under every Accept value, including ones no converter writes")
+    fun getIgnoresTheAcceptHeader() {
+        seedCard()
+        seedBookmark(TargetKind.CARD, CARD_ID)
+
+        HOSTILE_ACCEPT_VALUES.forEach { accept ->
+            val response = dispatch(METHOD_GET, LIST_PATH, accept = accept)
+
+            assertEquals(STATUS_OK, response.status, "`Accept: $accept` must not change the status.")
+            assertEquals(
+                listOf(HostServletResponse.JSON_CONTENT_TYPE),
+                contentTypeOf(response),
+                "`Accept: $accept` must not change the response media type: the retained stack labels the " +
+                    "body from what it IS, never from what was asked for.",
+            )
+            assertEquals(
+                listOf(BookmarkTargets.wireNameOf(TargetKind.CARD)),
+                typesOf(response),
+                "`Accept: $accept` must not change the body.",
+            )
+            assertNoNegotiationHeader(response, "GET under `Accept: $accept`")
+        }
+    }
+
+    @Test
+    @DisplayName("negotiation: POST answers 200 with the raw row under every Accept value, and commits once")
+    fun postIgnoresTheAcceptHeaderAndStillCommitsExactlyOneRow() {
+        // One target per `Accept` value, so each create is a first create rather than a duplicate, and
+        // the committed rows can be counted at the end without a delete in between muddying the count.
+        val targets = listOf(TargetKind.CARD, TargetKind.DASHBOARD, TargetKind.COLLECTION, TargetKind.DOCUMENT)
+        assertEquals(
+            HOSTILE_ACCEPT_VALUES.size,
+            targets.size,
+            "Each `Accept` value needs its own target, or a later create becomes a duplicate and this " +
+                "case stops measuring negotiation.",
+        )
+
+        HOSTILE_ACCEPT_VALUES.zip(targets).forEach { (accept, target) ->
+            val itemId = seedItem(target)
+
+            val response = dispatch(METHOD_POST, itemPathOf(target, itemId), accept = accept)
+
+            assertEquals(
+                STATUS_OK,
+                response.status,
+                "`Accept: $accept` on POST must answer 200. A 406 here is raised AFTER the insert has " +
+                    "committed, so the caller is told a successful create failed.",
+            )
+            assertEquals(
+                listOf(HostServletResponse.JSON_CONTENT_TYPE),
+                contentTypeOf(response),
+                "The create response's media type is fixed, not negotiated.",
+            )
+            assertEquals(
+                setOf(WIRE_KEY_ID, WIRE_KEY_USER_ID, itemIdColumnOf(target), WIRE_KEY_CREATED_AT),
+                jsonObject(response).keys,
+                "`Accept: $accept` must not change the raw inserted row's key set.",
+            )
+            assertNoNegotiationHeader(response, "POST under `Accept: $accept`")
+        }
+
+        assertEquals(
+            targets.map { target -> target to itemIdOf(target) },
+            db.bookmarkRows.map { row -> row.target to row.itemId },
+            "Exactly one row per create, and no row from a create that was reported as failing: the " +
+                "state a hostile `Accept` leaves behind is the state a plain one leaves behind.",
+        )
+    }
+
+    @Test
+    @DisplayName("negotiation: both 204 operations answer 204 with no header under every Accept value")
+    fun theTwoNoContentOperationsIgnoreTheAcceptHeader() {
+        seedCard()
+
+        HOSTILE_ACCEPT_VALUES.forEach { accept ->
+            val deleted = dispatch(METHOD_DELETE, itemPathOf(TargetKind.CARD, CARD_ID), accept = accept)
+            val reordered = dispatch(
+                METHOD_PUT,
+                ORDERING_PATH,
+                orderingsBody(BookmarkTargets.wireNameOf(TargetKind.CARD) to CARD_ID),
+                accept = accept,
+            )
+
+            assertEquals(STATUS_NO_CONTENT, deleted.status, "`Accept: $accept` must not change the delete 204.")
+            assertEquals(STATUS_NO_CONTENT, reordered.status, "Nor the reorder 204.")
+            // Held to the empty MAP rather than to "no Content-Type": a `ResponseEntity<Void>` selects no
+            // converter, so negotiation cannot reach this path at all, and any header appearing here would
+            // be one the framework added on the way out.
+            assertEquals(emptyMap(), deleted.headers, "The delete 204 carries no header under `Accept: $accept`.")
+            assertEquals(emptyMap(), reordered.headers, "Nor does the reorder 204.")
+        }
+    }
+
+    @Test
+    @DisplayName("negotiation: the plain-text and JSON error bodies keep their own media type under a hostile Accept")
+    fun errorBodiesKeepTheirExplicitMediaTypeUnderAHostileAccept() {
+        seedCard()
+        seedBookmark(TargetKind.CARD, CARD_ID)
+
+        // Three error paths, one per media-type decision this module makes: an explicit `text/plain`
+        // body, an explicit `application/json` body, and the 404 whose body the service raises.
+        val duplicate = dispatch(METHOD_POST, itemPathOf(TargetKind.CARD, CARD_ID), accept = "text/plain")
+        facade.scriptedRead = AccessResult.NotFound
+        val notFound = dispatch(METHOD_POST, itemPathOf(TargetKind.DASHBOARD, DASHBOARD_ID), accept = "application/xml")
+        facade.scriptedRead = AccessResult.Allowed
+        val invalid = dispatch(METHOD_PUT, ORDERING_PATH, "{}", accept = "application/xml")
+
+        assertEquals(STATUS_BAD_REQUEST, duplicate.status, "The duplicate create is still a 400.")
+        assertEquals(listOf("text/plain"), contentTypeOf(duplicate), "Set explicitly, so unnegotiated.")
+        assertEquals(BODY_DUPLICATE, bodyText(duplicate), "And still unquoted.")
+
+        assertEquals(STATUS_NOT_FOUND, notFound.status, "The absent target is still a 404.")
+        assertEquals(listOf("text/plain"), contentTypeOf(notFound), "Also explicit.")
+        assertEquals(BODY_NOT_FOUND, bodyText(notFound))
+
+        assertEquals(STATUS_BAD_REQUEST, invalid.status, "The rejected body is still a 400.")
+        assertEquals(
+            listOf(HostServletResponse.JSON_CONTENT_TYPE),
+            contentTypeOf(invalid),
+            "The validation body names `application/json` itself, so `Accept: application/xml` cannot " +
+                "turn it into a 406.",
+        )
+        assertEquals(setOf(WIRE_KEY_SPECIFIC_ERRORS, WIRE_KEY_ERRORS), jsonObject(invalid).keys)
+
+        listOf(duplicate, notFound, invalid).forEach { response ->
+            assertNoNegotiationHeader(response, "an error path under a hostile `Accept`")
+        }
+    }
+
+    /**
+     * Asserts that a response carries no `Accept` header of its own.
+     *
+     * Spring's `HttpMediaTypeNotAcceptableException` and `HttpMediaTypeNotSupportedException` handling
+     * puts the supported types into an `Accept` RESPONSE header. The retained stack sets no such
+     * header on any response, and AAP §0.10.2 compares responses against a named header allow-list, so
+     * its presence is a parity failure in its own right — and, more usefully, it is the fingerprint of
+     * a 406 or 415 that should no longer be reachable. Asserting its absence is therefore a check on
+     * the mechanism rather than only on the status.
+     */
+    private fun assertNoNegotiationHeader(response: HostResponse, what: String) {
+        val offending = response.headers.keys.filter { name ->
+            name.equals(REQUEST_ACCEPT_HEADER, ignoreCase = true)
+        }
+        assertEquals(
+            emptyList(),
+            offending,
+            "$what emitted an `Accept` response header, which only Spring's 406 and 415 paths add and " +
+                "which the retained stack never sets. Headers: ${response.headers.keys}.",
+        )
+    }
+
+    // =====================================================================================
+    // Request media types -- the retained parse rule, reproduced at the seam
+    //
+    // `parse-json-or-exc` decodes the entity into `:body` only when the raw `content-type` matches
+    // `^application/(.+?\+)?json` (`src/metabase/server/middleware/json.clj:93-103`). Otherwise the
+    // request passes through undecoded, `request-body` discards the still-unparsed entity
+    // (`src/metabase/api/macros.clj:607-612`), and `decode-and-validate-params` validates
+    // `(or params {})` (`:405`) -- so a refused media type is answered by the SCHEMA, with the same
+    // 400 an empty object gets, and never by a media-type error.
+    //
+    // Spring answered 415 instead, before the handler was entered and with an `Accept` response
+    // header (QA F4-2). `servlet/HostServletRequest.effectiveContentType` closes it by presenting a
+    // refused media type as `application/json` with a zero-length entity.
+    // =====================================================================================
+
+    @Test
+    @DisplayName("media type: a refused request content type is answered exactly as an absent body is")
+    fun aRefusedRequestContentTypeIsAnsweredAsAnAbsentBody() {
+        // The reference answer, taken from the module rather than transcribed: `{}` is the value the
+        // retained validator actually sees for a refused media type, so its response IS the contract
+        // and every case below is held to it whole -- status, key set, `errors` and `specific-errors`.
+        val reference = dispatch(METHOD_PUT, ORDERING_PATH, "{}")
+        assertEquals(STATUS_BAD_REQUEST, reference.status, "The reference case must itself be the 400.")
+        val referenceBody = jsonObject(reference)
+        assertEquals(
+            mapOf("orderings" to listOf(MESSAGE_MISSING_REQUIRED_KEY + RECEIVED_CLAUSE + "nil")),
+            objectAt(referenceBody, WIRE_KEY_SPECIFIC_ERRORS),
+            "The reference is only a reference if it is the measured retained body.",
+        )
+
+        val validBody = orderingsBody("card" to CARD_ID)
+        val refused: List<Pair<String, String?>> =
+            NON_JSON_REQUEST_CONTENT_TYPES.map { "a refused media type" to it } +
+                listOf(
+                    // A body with no media type at all: Spring read it as `application/octet-stream`
+                    // and answered 415, while the retained regex has nothing to match and refuses.
+                    "no media type at all" to null,
+                    // The retained regex carries no case-insensitive flag and is applied to the raw
+                    // header, so the retained leg does NOT decode this body either. Matching
+                    // case-insensitively here would answer 204 where the retained leg answers 400.
+                    "a casing variant of the JSON media type" to "Application/json",
+                    // Refused for the same reason, and additionally the media type whose retained
+                    // handling goes through `wrap-params` rather than `wrap-json-body`.
+                    "a form-encoded media type" to "application/x-www-form-urlencoded",
+                )
+
+        refused.forEach { (label, contentType) ->
+            val response = dispatch(METHOD_PUT, ORDERING_PATH, validBody, contentType = contentType)
+
+            assertEquals(
+                STATUS_BAD_REQUEST,
+                response.status,
+                "$label ($contentType) must answer 400, not 415: the retained stack has no media-type " +
+                    "refusal on this route at all -- it hands the schema an empty parameter map.",
+            )
+            assertEquals(
+                referenceBody,
+                jsonObject(response),
+                "$label ($contentType) must produce the SAME body an absent `orderings` key produces, " +
+                    "because that is literally what the retained endpoint sees.",
+            )
+            assertEquals(
+                listOf(HostServletResponse.JSON_CONTENT_TYPE),
+                contentTypeOf(response),
+                "$label ($contentType): the refusal is a JSON validation body, not a plain-text one.",
+            )
+            assertNoNegotiationHeader(response, "$label ($contentType)")
+        }
+
+        assertEquals(
+            0,
+            journal.countOf(EVENT_REPLACE_ORDERING),
+            "No refused request may reach the ordering repository: the body never bound, so there is " +
+                "nothing to write, and a write here would mean a hostile media type had been parsed.",
+        )
+        assertEquals(
+            emptyList(),
+            db.orderingOf(ACTING_USER_ID.toLong()),
+            "And no ordering row exists afterwards.",
+        )
+    }
+
+    @Test
+    @DisplayName("media type: every content type the retained regex admits still binds the body")
+    fun anAdmittedRequestContentTypeStillBindsTheBody() {
+        seedOrderingFixture()
+        val validBody = orderingsBody("card" to CARD_ID)
+        val admitted: List<Pair<String, String>> =
+            JSON_REQUEST_CONTENT_TYPES.map { "an admitted media type" to it } +
+                listOf(
+                    // The retained regex is anchored only at its start, so this one is admitted and its
+                    // body IS decoded. Spring's Jackson converter cannot read it, which is why
+                    // `effectiveContentType` canonicalizes the token instead of passing it through: a
+                    // verbatim hand-off would answer 415 for a body the retained leg accepts.
+                    "an unanchored suffix the retained regex admits" to "application/jsonx",
+                )
+
+        admitted.forEachIndexed { index, (label, contentType) ->
+            val response = dispatch(METHOD_PUT, ORDERING_PATH, validBody, contentType = contentType)
+
+            assertEquals(
+                STATUS_NO_CONTENT,
+                response.status,
+                "$label ($contentType) must still be accepted and answered 204.",
+            )
+            assertNull(response.body, "$label ($contentType): a 204 carries no body.")
+            assertEquals(
+                index + 1,
+                journal.countOf(EVENT_REPLACE_ORDERING),
+                "$label ($contentType) must reach the ordering repository -- one replacement per " +
+                    "accepted request, so a silently dropped body shows up as a missing call.",
+            )
+            assertEquals(
+                listOf(BookmarkOrderingEntry(BookmarkTargets.wireNameOf(TargetKind.CARD), CARD_ID)),
+                db.orderingOf(ACTING_USER_ID.toLong()),
+                "$label ($contentType): the decoded ordering is the one that was sent.",
+            )
+        }
+    }
+
+    @Test
+    @DisplayName("media type: bodiless GET and DELETE are untouched by the parse rule")
+    fun bodilessOperationsAreUntouchedByTheParseRule() {
+        seedCard()
+        seedBookmark(TargetKind.CARD, CARD_ID)
+
+        // No `Content-Type` and no entity: nothing arrived to describe, so nothing is presented and
+        // nothing changes. Asserted because the normalization deliberately leaves this case alone --
+        // fabricating a media type for a request with no entity would be a claim about nothing.
+        val listed = dispatch(METHOD_GET, LIST_PATH)
+        val deleted = dispatch(METHOD_DELETE, itemPathOf(TargetKind.CARD, CARD_ID))
+
+        assertEquals(STATUS_OK, listed.status, "A bodiless GET is unaffected.")
+        assertEquals(
+            listOf(BookmarkTargets.wireNameOf(TargetKind.CARD)),
+            typesOf(listed),
+            "And still answers with the caller's bookmarks.",
+        )
+        assertEquals(STATUS_NO_CONTENT, deleted.status, "A bodiless DELETE is unaffected.")
+        assertEquals(emptyList(), db.bookmarkRows, "And still removes the row.")
+    }
+
+    /** The item id [seedItem] uses for a target, so a committed row can be identified by it. */
+    private fun itemIdOf(target: TargetKind): Long = when (target) {
+        TargetKind.CARD -> CARD_ID
+        TargetKind.DASHBOARD -> DASHBOARD_ID
+        TargetKind.COLLECTION -> COLLECTION_ID
+        TargetKind.DOCUMENT -> DOCUMENT_ID
+        TargetKind.EXPLORATION -> EXPLORATION_ID
     }
 
     @Test
@@ -2671,7 +3228,7 @@ class BookmarkControllerTest {
     @DisplayName("adapter: both path variables bind from the relative path, for every target")
     fun pathVariablesBindForEveryTargetFromTheRelativePath(): List<DynamicTest> =
         TargetKind.entries.map { target ->
-            DynamicTest.dynamicTest(BookmarkTargets.wireNameOf(target)) {
+            DynamicTest.dynamicTest("path variables: " + BookmarkTargets.wireNameOf(target)) {
                 resetCollaborators()
                 val itemId = seedItem(target)
 
@@ -3012,6 +3569,45 @@ class BookmarkControllerTest {
 
         const val REQUEST_CONTENT_TYPE_HEADER: String = "Content-Type"
         const val REQUEST_JSON_CONTENT_TYPE: String = "application/json"
+        const val REQUEST_ACCEPT_HEADER: String = "Accept"
+
+        /**
+         * Every `Accept` value the retained stack answers identically — which is all of them.
+         *
+         * Four representatives rather than an exhaustive set: a concrete type no Jackson converter
+         * can write (`text/plain`), a concrete type no converter in this context can write at all
+         * (`application/xml`), the wildcard, and the type the module actually emits. The first two
+         * are the values that produced a 406 before
+         * `config/WebConfig.configureContentNegotiation` existed, and the last two are the controls
+         * that prove the fix did not simply break negotiation for everyone.
+         */
+        val HOSTILE_ACCEPT_VALUES: List<String> =
+            listOf("text/plain", "application/xml", "*/*", "application/json")
+
+        /**
+         * Request content types the retained parse rule REFUSES, so the body must not be bound.
+         *
+         * `^application/(.+?\+)?json` is matched against the raw header
+         * (`src/metabase/server/middleware/json.clj:93-103`): `text/plain` fails it outright,
+         * `application/x-www-form-urlencoded` fails it, and a casing variant fails it because the
+         * retained regex carries no case-insensitive flag. Each therefore leaves the retained
+         * endpoint with no body parameter at all.
+         */
+        val NON_JSON_REQUEST_CONTENT_TYPES: List<String> =
+            listOf("text/plain", "text/plain;charset=UTF-8", "application/xml", "application/octet-stream")
+
+        /**
+         * Request content types the retained parse rule ADMITS, so the body must still be bound.
+         *
+         * The `(.+?\+)?` group is what makes a vendor `+json` type parse, and the match is a prefix
+         * search, which is why parameters after the media type are irrelevant to it.
+         */
+        val JSON_REQUEST_CONTENT_TYPES: List<String> = listOf(
+            "application/json",
+            "application/json;charset=UTF-8",
+            "application/vnd.api+json",
+            "application/merge-patch+json",
+        )
 
         /**
          * An `{id}` segment the route pattern admits and no `Long` can hold.

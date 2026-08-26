@@ -117,14 +117,14 @@
  *
  * ## Accepted deviations, recorded in full in `backend/bookmarks/PARITY.md` section 10
  *
- * Four. Each was measured on **both** sides -- the ported body by driving the case through the
- * production dispatch route, the retained body by putting the same input through
+ * **One.** Each entry was measured on **both** sides -- the ported body by driving the case through
+ * the production dispatch route, the retained body by putting the same input through
  * `metabase.api.macros/decode-and-validate-params` against the schemas
  * `src/metabase/bookmarks/api.clj:14-23` and `:84-85` declare -- so every value quoted below is an
  * observation rather than a reading of what either implementation ought to produce. PARITY.md
- * section 10 carries the full side-by-side, including the nine cases the same measurement found
- * identical. A fifth entry that appeared here previously is now **closed** and is listed at the end
- * so it cannot be reintroduced as a limitation.
+ * section 10 carries the full side-by-side, including the cases the same measurement found
+ * identical. Entries that appeared here previously and are now **closed** are listed at the end,
+ * with what closed them, so none can be reintroduced as a limitation.
  *
  *  1. **No localization, on four strings.** The retained values pass through `tru` /
  *     `deferred-tru`; the constants here are plain English, and the module cannot reach an i18n
@@ -144,33 +144,28 @@
  *     ([BookmarkValidationErrors.MESSAGE_MISSING_REQUIRED_KEY],
  *     [BookmarkValidationErrors.MESSAGE_INVALID_TYPE], [BookmarkValidationErrors.MESSAGE_MODELS_ENUM]
  *     and the `errors` describe strings) come from Malli itself, which Metabase does not translate.
- *  2. **Explicit `null` is reported as an absent key** in the `PUT /ordering` body. Observed for
- *     `{"orderings":[{"type":"card","item_id":null}]}`, a `specific-errors` value of
- *     `{"orderings":[{"item_id":["missing required key, received: nil"]}]}` where the retained
- *     implementation answers `value must be an integer greater than zero., received: nil`.
- *     `@NotNull` cannot make the distinction, because a Kotlin non-null constructor parameter is
- *     absent and null alike by the time validation runs. The same collapse was measured at the two
- *     other levels, each against a different retained message: an explicit null `type` earns the
- *     enum message with `received: nil`, and `{"orderings":null}` earns `invalid type, received:
- *     nil`. The corresponding *absent*-key inputs are byte-identical on both sides. Owned by the
- *     DTOs' constraint sets, which are not this file's.
- *  3. **`type: 7` is reported as `received: "7"`.** Observed:
- *     `should be either "card", "dashboard", "collection", "document" or "exploration", received:
- *     "7"`. Jackson coerces the number to a string before validation sees it, where the retained
- *     schema reports `received: 7` unquoted. `true` behaves the same way, arriving as `"true"`.
- *  4. **A value Jackson cannot attribute is reported as `received: nil`,** where the retained
- *     implementation prints the value it holds. Observed for `{"orderings":"nope"}` ->
- *     `invalid type, received: nil` against a retained `invalid type, received: "nope"`, and for
- *     an out-of-range `item_id` -> `value must be an integer greater than zero., received: nil`
- *     against a retained `received: 99999999999999999999N` -- the retained value parses to a Clojure
- *     `BigInt`, which satisfies `int?`, and is printed with `pr-str`'s `N` suffix. Only
- *     `InvalidFormatException` carries the offending value, and the request body has already been
- *     consumed by the time this advice runs. See [BookmarkValidationErrors.translate]. A body that
- *     is not parseable JSON is **not** in this row: `wrap-json-body` parses before dispatch and
- *     answers a `JsonParseException` itself (`src/metabase/server/middleware/json.clj:101-112`), so
- *     no such request reaches this advice on either implementation.
  *
- * **Closed, not a limitation.** `item_id: 1.5` is now *rejected* rather than truncated to `1`:
+ * ## Closed, and not to be reintroduced
+ *
+ * **Explicit `null` reported as an absent key, a coerced `received: "7"`, and an unattributable
+ * `received: nil`** were three separate entries here until QA F4-3 measured all ten of their forms
+ * against the retained leg. All three had one cause: the *bound* value was the only source consulted,
+ * and binding destroys presence (`@NotNull` fires identically for an absent key and an explicit
+ * `null`), type (a number sent for a `String` member arrives as `"7"`) and the value itself (a
+ * container given a scalar, or an integer beyond `Long`, carries none). The submitted document is now
+ * the source: `servlet/HostServletRequest` publishes the entity it presented, [submittedBodyOf]
+ * re-reads it with the context's own mapper, and [BookmarkValidationErrors.submittedValueOf] and
+ * [BookmarkValidationErrors.renderNode] recover presence, type and value from the node at the failing
+ * path. All ten forms are now byte-identical to the retained leg -- an explicit `null` at each of the
+ * three levels, `type: 7` and `type: true`, a string, an empty object and a populated object sent as
+ * the container, an array sent as an element, and an `item_id` beyond `Long`, which renders as BARE
+ * digits because the retained decoder yields `java.math.BigInteger` (see
+ * [BookmarkValidationErrors.renderValue] for why Clojure's `N` suffix does not appear). A body that is
+ * not parseable JSON was never in any of those rows: `wrap-json-body` parses before dispatch and
+ * answers a `JsonParseException` itself (`src/metabase/server/middleware/json.clj:101-112`), so no
+ * such request reaches this advice on either implementation.
+ *
+ * **`item_id: 1.5`** is *rejected* rather than truncated to `1`:
  * `config/JacksonConfig.kt` disables `ACCEPT_FLOAT_AS_INT`, and both implementations answer 400 with
  * the `specific-errors` value
  * `{"orderings":[{"item_id":["value must be an integer greater than zero., received: 1.5"]}]}`
@@ -191,11 +186,13 @@
 
 package metabase.bookmarks.web
 
+import jakarta.servlet.http.HttpServletRequest
 import metabase.bookmarks.service.BookmarkAccessDeniedException
 import metabase.bookmarks.service.BookmarkAlreadyExistsException
 import metabase.bookmarks.service.BookmarkContentRejectedException
 import metabase.bookmarks.service.BookmarkServiceException
 import metabase.bookmarks.service.BookmarkTargetNotFoundException
+import metabase.bookmarks.servlet.SUBMITTED_BODY_ATTRIBUTE
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
@@ -205,7 +202,9 @@ import org.springframework.web.bind.MethodArgumentNotValidException
 import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.RestControllerAdvice
 import tools.jackson.core.JacksonException
+import tools.jackson.databind.JsonNode
 import tools.jackson.databind.exc.InvalidFormatException
+import tools.jackson.databind.json.JsonMapper
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
@@ -619,13 +618,16 @@ internal object BookmarkValidationErrors {
     /**
      * Translates a bean-validation failure on the `PUT /ordering` body.
      *
-     * The message comes from this file, not from the violated constraint. The constraint is consulted
-     * for one thing only -- WHICH KIND of failure it was -- because the retained schema reports an
-     * absent key differently from a present-but-wrong value at the same path
-     * (`missing required key` against the path's own message), and the path alone cannot say which
-     * happened. `@NotNull` is the only constraint that means "absent", and Spring's final message code
-     * for a bean-validation error is the constraint's simple name (see [CODE_NOT_NULL]), so that one
-     * comparison is the whole classification.
+     * The message comes from this file, not from the violated constraint. What has to be decided per
+     * failure is WHICH KIND it was -- the retained schema reports an absent key differently from a
+     * present-but-wrong value at the same path (`missing required key` against the path's own
+     * message), and the path alone cannot say which happened. The **submitted body** answers it:
+     * [submittedValueOf] distinguishes a key the document never carried from one it carried with an
+     * unusable value, including an explicit `null`. Where no body was published the constraint is
+     * consulted instead, as it always was -- `@NotNull` is the only constraint that means "absent",
+     * and Spring's final message code for a bean-validation error is the constraint's simple name
+     * (see [CODE_NOT_NULL]) -- which keeps every previously measured answer intact for a caller that
+     * has no document to offer.
      *
      * Deriving the text here rather than from `FieldError.getDefaultMessage()` is deliberate. The DTOs
      * do carry the humanized prefixes as their constraint messages, and reading them would work
@@ -641,10 +643,16 @@ internal object BookmarkValidationErrors {
      * than reporting nothing.
      *
      * @param exception the failure Spring raised after validating the bound body.
+     * @param submittedBody the request entity as parsed JSON, or `null` when it is unavailable —
+     *   which is the case for a caller that has no request to read, and for a request whose media
+     *   type the retained middleware would not have decoded (`servlet/HostServletRequest`).
      * @return the 400 carrying every field error, ordered by [FIELD_ORDER].
      */
-    internal fun translate(exception: MethodArgumentNotValidException): BookmarkRequestInvalidException =
-        exceptionFor(exception.fieldErrors.map(::failureOf))
+    internal fun translate(
+        exception: MethodArgumentNotValidException,
+        submittedBody: JsonNode? = null,
+    ): BookmarkRequestInvalidException =
+        exceptionFor(exception.fieldErrors.map { fieldError -> failureOf(fieldError, submittedBody) })
 
     /**
      * Translates a body Jackson could not bind at all.
@@ -659,30 +667,47 @@ internal object BookmarkValidationErrors {
      * object already understands -- `orderings`, `orderings[0].item_id` -- so the two origins share
      * one projection. No constraint ran, so the message comes from [PATH_CONTRACTS].
      *
-     * The rejected value is recovered only where Jackson carries it: `InvalidFormatException` exposes
-     * it and covers the realistic scalar mismatch, giving a body identical to the retained one. Where
-     * it does not -- a container given a scalar, an out-of-range number -- the value is unrecoverable
-     * and is reported as `nil` (limitation 5 in the file header). The request body cannot be re-read
-     * to find it: `servlet/HostServletRequest` buffers it once and memoizes a single stream, which
-     * the message converter has already drained.
+     * The rejected value comes from the SUBMITTED DOCUMENT, at the path Jackson reported. Jackson's
+     * own exception is not sufficient and never was: only `InvalidFormatException` carries a value,
+     * it carries a coerced `String` rather than the JSON type -- `7` becomes `"7"` -- and it is
+     * absent altogether for a container given a scalar or an integer beyond `Long`. All three were
+     * measured as divergences (QA F4-3). Reading the node instead recovers the type as well as the
+     * value, which is what `mu/humanize-include-value` prints
+     * (`src/metabase/util/malli.cljc:23-27`). `rejectedValueOf` survives as the fallback for a caller
+     * that published no body; the body itself reaches this object through
+     * [SUBMITTED_BODY_ATTRIBUTE], because the message converter has already drained the stream and
+     * `servlet/HostServletRequest` memoizes it.
      *
      * With no Jackson path at all -- a missing or `null` body -- the failure is reported as an absent
      * `orderings` key, which is exactly what the retained leg answers: an empty body decodes to an
      * empty parameter map, and the schema then reports `missing required key` at `orderings`.
      *
      * @param exception the failure Spring raised while reading the body.
+     * @param submittedBody the request entity as parsed JSON, or `null` when it is unavailable.
      * @return the 400 carrying the single failure Jackson could attribute.
      */
-    internal fun translate(exception: HttpMessageNotReadableException): BookmarkRequestInvalidException {
+    internal fun translate(
+        exception: HttpMessageNotReadableException,
+        submittedBody: JsonNode? = null,
+    ): BookmarkRequestInvalidException {
         val cause: JacksonException? = jacksonCauseOf(exception)
         val segments: List<PathSegment>? = cause?.path?.let(::segmentsOf)
         val failure: BookmarkValidationFailure = if (cause == null || segments == null) {
             missingOrderingsFailure()
         } else {
+            val submitted: SubmittedValue = submittedValueOf(submittedBody, segments)
             BookmarkValidationFailure(
                 propertyPath = propertyPathOf(segments),
-                message = contractFor(segments)?.invalidValueMessage ?: MESSAGE_INVALID_TYPE,
-                rejectedValue = rejectedValueOf(cause),
+                message = if (submitted is SubmittedValue.Absent) {
+                    MESSAGE_MISSING_REQUIRED_KEY
+                } else {
+                    contractFor(segments)?.invalidValueMessage ?: MESSAGE_INVALID_TYPE
+                },
+                rejectedValue = when (submitted) {
+                    is SubmittedValue.Present -> submitted.node
+                    is SubmittedValue.Absent -> null
+                    is SubmittedValue.Unknown -> rejectedValueOf(cause)
+                },
             )
         }
         return exceptionFor(listOf(failure))
@@ -746,8 +771,18 @@ internal object BookmarkValidationErrors {
      *  - a string is DOUBLE-QUOTED, with `pr-str`'s escape set applied -- backslash, double quote,
      *    and the six control characters Clojure names. Every other character, printable or not, is
      *    emitted as-is, which is `pr-str`'s behaviour rather than a JSON escape rule.
-     *  - a `BigInteger` gains Clojure's `N` suffix and a `BigDecimal` its `M` suffix, because those
-     *    are the literals `pr-str` emits for arbitrary-precision values.
+     *  - a `BigInteger` renders as BARE digits, with **no** `N` suffix, and this is the one rule here
+     *    that reads backwards. Clojure suffixes `N` in `print-method` for `clojure.lang.BigInt`
+     *    only; `java.math.BigInteger` has no `print-method` of its own and falls through to
+     *    `print-object`, which emits `(str b)`. The retained JSON decoder produces the Java type, so
+     *    an `item_id` of `99999999999999999999` is measured on the retained leg as
+     *    `received: 99999999999999999999` — captured, not deduced. A `BigDecimal` DOES keep its `M`
+     *    suffix, because Clojure's own decimal literal *is* `java.math.BigDecimal` and
+     *    `print-method` covers it; no JSON body produces one, since the decoder yields `Double` for
+     *    every floating-point value, so the branch exists for completeness rather than for a
+     *    measured case.
+     *  - a [JsonNode] renders through [renderNode], which is what recovers the submitted value's
+     *    own JSON type — see there for why a node rather than a bound value is the authority.
      *  - every other number and a boolean render through `toString`, which agrees with `pr-str`
      *    character for character: `0`, `-5`, `1.5`, `1.0`, `true`.
      *
@@ -760,8 +795,88 @@ internal object BookmarkValidationErrors {
     internal fun renderValue(value: Any?): String = when (value) {
         null -> RENDERED_NIL
         is String -> renderString(value)
-        is BigInteger -> value.toString() + BIG_INTEGER_SUFFIX
+        is JsonNode -> renderNode(value)
+        is BigInteger -> value.toString()
         is BigDecimal -> value.toString() + BIG_DECIMAL_SUFFIX
+        else -> value.toString()
+    }
+
+    /**
+     * Renders a submitted JSON value the way `pr-str` renders what the retained decoder produced
+     * from the same bytes.
+     *
+     * ## Why the node, and not the bound value, is the authority
+     *
+     * `mu/humanize-include-value` prints the value the retained JSON decoder built
+     * (`src/metabase/util/malli.cljc:23-27`), which is a Clojure value with **keywordized map keys**
+     * and JSON's own type distinctions intact. Spring's binder has by then coerced or discarded that
+     * information: an `item_id` of `7` sent for a `String` member arrives as `"7"`, a container given
+     * a scalar carries no value at all, and an out-of-range integer carries none either. Reading the
+     * node restores all three, which is what closes QA finding F4-3.
+     *
+     * ## The rules, each against a measured retained rendering
+     *
+     *  - JSON `null` -> `nil`. A **missing** node also renders `nil`, which cannot arise from
+     *    [submittedValueOf] (it returns [SubmittedValue.Absent] instead) and is answered defensively
+     *    because a response path must not throw over a diagnostic string.
+     *  - a string -> [renderString], so `"nope"` keeps its quotes and its escapes.
+     *  - a boolean -> `true` / `false`, unquoted.
+     *  - an integral number -> its digits, of any magnitude:
+     *    `99999999999999999999` renders bare, for the reason [renderValue] documents.
+     *  - a floating-point number -> Kotlin's `Double.toString`, which matches `pr-str` over the
+     *    `Double` the retained decoder produces: `1.5`, `1.0`, `-0.5`. The three values `Double`
+     *    can hold that Java and Clojure spell differently are spelled Clojure's way
+     *    ([RENDERED_POSITIVE_INFINITY], [RENDERED_NEGATIVE_INFINITY], [RENDERED_NAN]); no bookmark
+     *    request has produced one, and getting them wrong silently would be worse than the three
+     *    lines it costs to get them right.
+     *  - an array -> `[1 2]`: square brackets, elements SPACE-separated. The decoder produces a
+     *    Clojure vector, which is how `pr-str` prints one.
+     *  - an object -> `{}` or `{:a 1}`: keys KEYWORDIZED with a leading colon and entries separated
+     *    by `, `, which is how `pr-str` prints a Clojure map. The colon is prepended verbatim rather
+     *    than validated, matching `(keyword "a b")`, whose `pr-str` is `:a b` — Clojure keywordizes
+     *    every JSON key regardless of whether the result is a readable keyword.
+     *
+     * Recursion is bounded by the parsed document, which Jackson's own read constraints already
+     * limit, so no depth guard is added here.
+     *
+     * @param node the submitted value, exactly as the request's JSON carried it.
+     * @return its `pr-str` rendering.
+     */
+    private fun renderNode(node: JsonNode): String = when {
+        node.isNull || node.isMissingNode -> RENDERED_NIL
+        node.isString -> renderString(node.stringValue())
+        node.isBoolean -> node.booleanValue().toString()
+        node.isIntegralNumber -> node.bigIntegerValue().toString()
+        node.isFloatingPointNumber -> renderDouble(node.doubleValue())
+        node.isArray -> renderSequence(node)
+        node.isObject -> renderMap(node)
+        // Every JSON value is covered above. A binary or embedded-POJO node cannot come from parsed
+        // JSON, so this arm is unreachable for a request body; it renders rather than throws for the
+        // same reason the fallback in `renderValue` does.
+        else -> renderString(node.toString())
+    }
+
+    /** A JSON array as a Clojure vector literal: `[]`, `[1 2]`, `[{:a 1} "b"]`. */
+    private fun renderSequence(node: JsonNode): String =
+        (0 until node.size()).joinToString(
+            separator = SEQUENCE_SEPARATOR,
+            prefix = SEQUENCE_OPEN,
+            postfix = SEQUENCE_CLOSE,
+        ) { index -> renderNode(node.get(index)) }
+
+    /** A JSON object as a Clojure map literal with keywordized keys: `{}`, `{:a 1}`, `{:a 1, :b 2}`. */
+    private fun renderMap(node: JsonNode): String =
+        node.properties().joinToString(
+            separator = MAP_ENTRY_SEPARATOR,
+            prefix = MAP_OPEN,
+            postfix = MAP_CLOSE,
+        ) { (name, value) -> KEYWORD_PREFIX + name + MAP_KEY_SEPARATOR + renderNode(value) }
+
+    /** A `Double` as `pr-str` prints one, including the three values Clojure spells its own way. */
+    private fun renderDouble(value: Double): String = when {
+        value.isNaN() -> RENDERED_NAN
+        value == Double.POSITIVE_INFINITY -> RENDERED_POSITIVE_INFINITY
+        value == Double.NEGATIVE_INFINITY -> RENDERED_NEGATIVE_INFINITY
         else -> value.toString()
     }
 
@@ -782,11 +897,108 @@ internal object BookmarkValidationErrors {
     /** A failure whose path has been parsed, paired with the failure it came from. */
     private class ResolvedFailure(val segments: List<PathSegment>, val failure: BookmarkValidationFailure)
 
-    /** Clojure's arbitrary-precision integer literal suffix. */
-    private const val BIG_INTEGER_SUFFIX: String = "N"
+    /**
+     * What the submitted body says about a failing path — the distinction Spring's binder destroys.
+     *
+     * Three states, not a nullable node, because two of them are answered differently on the wire and
+     * collapsing them is precisely QA finding F4-3. The retained schema reports
+     * `missing required key` for a key the body never carried and the path's own wrong-value message
+     * for a key it carried with an unusable value — including an explicit `null`, which is a
+     * *present* value that happens to be nil. A nullable node cannot say which of those happened, and
+     * `@NotNull` cannot either: by the time it fires, an absent key and an explicit null have both
+     * become `null` on the DTO.
+     */
+    private sealed interface SubmittedValue {
 
-    /** Clojure's arbitrary-precision decimal literal suffix. */
+        /** No trustworthy body to consult, so the pre-existing classification stands. */
+        object Unknown : SubmittedValue
+
+        /** The body was consulted and carries no such member: the absent-key form. */
+        object Absent : SubmittedValue
+
+        /** The body carries this node at the path — possibly a JSON `null`. */
+        class Present(val node: JsonNode) : SubmittedValue
+    }
+
+    /**
+     * Looks a failing path up in the submitted body.
+     *
+     * Traverses the parsed document segment by segment, using the WIRE member names the path already
+     * carries — [parsePropertyPath] and [segmentsOf] both translate through [wireNameOf], so a
+     * bean-validation path naming `itemId` looks up the `item_id` the JSON actually holds.
+     *
+     * The three outcomes, and why the third is [SubmittedValue.Unknown] rather than
+     * [SubmittedValue.Absent]:
+     *
+     *  - a container that carries the member -> `Present`, including when the member is JSON `null`,
+     *    which is the case the whole type exists for.
+     *  - a container that does not carry it -> `Absent`. `get` answers `null` for a missing object
+     *    member and for an out-of-range array index, and a JSON `null` is a `NullNode` rather than a
+     *    Kotlin `null`, so the two are distinguishable here and nowhere else.
+     *  - traversal blocked because an intermediate node is not the container the path implies ->
+     *    `Unknown`. That means the reported path is deeper than the document's shape supports, so
+     *    nothing about the member can be asserted; reporting it as absent would put
+     *    `missing required key` on a path where the retained schema reports a shape failure instead.
+     *
+     * @param body the parsed request entity, or `null` when none was published.
+     * @param segments the failing path, or `null` when it could not be parsed.
+     */
+    private fun submittedValueOf(body: JsonNode?, segments: List<PathSegment>?): SubmittedValue {
+        if (body == null || segments == null) {
+            return SubmittedValue.Unknown
+        }
+        var current: JsonNode = body
+        for (segment in segments) {
+            when (segment) {
+                is PathSegment.Field -> {
+                    if (!current.isObject) {
+                        return SubmittedValue.Unknown
+                    }
+                    current = current.get(segment.name) ?: return SubmittedValue.Absent
+                }
+                is PathSegment.Index -> {
+                    if (!current.isArray) {
+                        return SubmittedValue.Unknown
+                    }
+                    current = current.get(segment.index) ?: return SubmittedValue.Absent
+                }
+            }
+        }
+        return SubmittedValue.Present(current)
+    }
+
+    /**
+     * Clojure's arbitrary-precision decimal literal suffix.
+     *
+     * There is deliberately no integer counterpart: `java.math.BigInteger` prints bare, and
+     * [renderValue] records the asymmetry and the measurement behind it.
+     */
     private const val BIG_DECIMAL_SUFFIX: String = "M"
+
+    /** The colon `pr-str` prints before a keyword, which every decoded JSON map key becomes. */
+    private const val KEYWORD_PREFIX: String = ":"
+
+    /** The single space `pr-str` puts between the elements of a vector and a map's key and value. */
+    private const val SEQUENCE_SEPARATOR: String = " "
+
+    /** The same single space, in the position a map entry's key and value meet. */
+    private const val MAP_KEY_SEPARATOR: String = " "
+
+    /** The comma and space `pr-str` puts between the entries of a map. */
+    private const val MAP_ENTRY_SEPARATOR: String = ", "
+
+    /** Clojure's vector literal delimiters, which is how `pr-str` prints a decoded JSON array. */
+    private const val SEQUENCE_OPEN: String = "["
+    private const val SEQUENCE_CLOSE: String = "]"
+
+    /** Clojure's map literal delimiters, which is how `pr-str` prints a decoded JSON object. */
+    private const val MAP_OPEN: String = "{"
+    private const val MAP_CLOSE: String = "}"
+
+    /** Clojure's reader literals for the three `Double` values Java spells differently. */
+    private const val RENDERED_POSITIVE_INFINITY: String = "##Inf"
+    private const val RENDERED_NEGATIVE_INFINITY: String = "##-Inf"
+    private const val RENDERED_NAN: String = "##NaN"
 
     /**
      * Parses a Jakarta property path into segments, or returns `null` if it is not one.
@@ -1094,27 +1306,54 @@ internal object BookmarkValidationErrors {
     /**
      * Converts one bean-validation field error into a failure.
      *
-     * A `@NotNull` violation is the absent-key form; anything else is the path's own wrong-value
-     * message; and a path [PATH_CONTRACTS] does not know falls back to the constraint's message and
-     * then to `invalid type`, so a failure is never dropped for want of a table entry. See [translate]
-     * for why the table leads and the constraint follows.
+     * ## Which message
      *
-     * `getRejectedValue()` is the value the binder actually held, so a `@Positive` violation on
-     * `item_id` reports the number while a `@NotNull` violation reports `nil` -- which is exactly what
-     * the retained implementation reports for an absent key.
+     * The submitted document decides, and the constraint decides only when there is no document:
+     *
+     *  - the path names a member the body does not carry -> `missing required key`.
+     *  - the path names a member the body DOES carry -> the path's own wrong-value message, whatever
+     *    constraint fired. That is what makes `{"orderings":[{"type":"card","item_id":null}]}` report
+     *    `value must be an integer greater than zero.` rather than the absent-key text: an explicit
+     *    `null` is a present value, and the `@NotNull` that fired for it cannot tell the difference
+     *    (QA F4-3).
+     *  - no document at all -> the pre-existing rule, `@NotNull` meaning absent and anything else
+     *    meaning wrong, so nothing measured before this distinction existed changes.
+     *
+     * A path [PATH_CONTRACTS] does not know falls back to the constraint's message and then to
+     * `invalid type`, so a failure is never dropped for want of a table entry. See [translate] for
+     * why the table leads and the constraint follows.
+     *
+     * ## Which value
+     *
+     * The node the body carries, so the `, received: …` clause shows the submitted JSON type: `7`
+     * unquoted where `getRejectedValue()` would have shown the coerced `"7"`, because `type` is a
+     * `String` member and Jackson stringifies a number into it before validation runs. An absent key
+     * reports `nil`. With no document, `getRejectedValue()` again -- the value the binder held.
+     *
+     * @param fieldError the field error Spring reported.
+     * @param submittedBody the request entity as parsed JSON, or `null` when it is unavailable.
      */
-    private fun failureOf(fieldError: FieldError): BookmarkValidationFailure {
+    private fun failureOf(fieldError: FieldError, submittedBody: JsonNode?): BookmarkValidationFailure {
         val path: String = fieldError.field
-        val contract: PathContract? = parsePropertyPath(path)?.let(::contractFor)
+        val segments: List<PathSegment>? = parsePropertyPath(path)
+        val contract: PathContract? = segments?.let(::contractFor)
+        val submitted: SubmittedValue = submittedValueOf(submittedBody, segments)
+        val wrongValueMessage: String =
+            contract?.invalidValueMessage ?: fieldError.defaultMessage ?: MESSAGE_INVALID_TYPE
         val message: String = when {
+            submitted is SubmittedValue.Absent -> MESSAGE_MISSING_REQUIRED_KEY
+            submitted is SubmittedValue.Present -> wrongValueMessage
             fieldError.code == CODE_NOT_NULL -> MESSAGE_MISSING_REQUIRED_KEY
-            contract != null -> contract.invalidValueMessage
-            else -> fieldError.defaultMessage ?: MESSAGE_INVALID_TYPE
+            else -> wrongValueMessage
         }
         return BookmarkValidationFailure(
             propertyPath = path,
             message = message,
-            rejectedValue = fieldError.rejectedValue,
+            rejectedValue = when (submitted) {
+                is SubmittedValue.Present -> submitted.node
+                is SubmittedValue.Absent -> null
+                is SubmittedValue.Unknown -> fieldError.rejectedValue
+            },
         )
     }
 
@@ -1151,11 +1390,14 @@ internal object BookmarkValidationErrors {
     }
 
     /**
-     * The value [cause] rejected, where Jackson carries it.
+     * The value [cause] rejected, where Jackson carries it — the fallback for a request whose body
+     * was not published.
      *
-     * Only `InvalidFormatException` does, and it covers the scalar mismatch that actually reaches
-     * this module. `null` means either a genuinely null value or one that could not be recovered;
-     * both render as `nil`, so the two need not be distinguished. See limitation 5 in the file header.
+     * Only `InvalidFormatException` carries one, and it carries the value COERCED to the target's
+     * input form, so a JSON `7` sent for a `String` member appears here as `"7"`. That is why it is
+     * no longer the primary source: [translate] reads the submitted document instead, which holds
+     * the JSON type as well as the value. `null` means either a genuinely null value or one that
+     * could not be recovered; both render as `nil`, so the two need not be distinguished.
      */
     private fun rejectedValueOf(cause: JacksonException): Any? =
         if (cause is InvalidFormatException) cause.value else null
@@ -1245,7 +1487,19 @@ internal object BookmarkResponses {
  * `HandlerMethodValidationException`, any catch-all, and the OAuth scope check.
  */
 @RestControllerAdvice
-public class BookmarkExceptionHandler {
+public class BookmarkExceptionHandler(
+    /**
+     * The context's own JSON mapper, used for ONE thing: re-reading a rejected request entity so a
+     * validation message can name the value that was submitted.
+     *
+     * The configured bean rather than a locally built mapper, and not for tidiness. The rendered
+     * value must reflect the node types the BINDER saw, so both readings have to share one parser
+     * configuration: whichever way `config/JacksonConfig` sets the number, precision and read-limit
+     * features, the value reported and the value rejected are then the same value. A second mapper
+     * would agree today and drift silently on the first configuration change.
+     */
+    private val jsonMapper: JsonMapper,
+) {
 
     init {
         verifyFrozenWireContract()
@@ -1304,12 +1558,17 @@ public class BookmarkExceptionHandler {
      * A `PUT /ordering` body that bound but failed bean validation -- **400**, JSON.
      *
      * @param exception the failure Spring raised after validating the bound body.
+     * @param request the request being answered, read only for its published entity. Declared
+     *   nullable because the parameter is resolved by Spring rather than passed by this file, and a
+     *   response path must not depend on a resolver having succeeded.
      * @return the two-key validation body, naming every field error at once.
      */
     @ExceptionHandler(MethodArgumentNotValidException::class)
     public fun handleBeanValidation(
         exception: MethodArgumentNotValidException,
-    ): ResponseEntity<Map<String, Any?>> = validationBody(BookmarkValidationErrors.translate(exception))
+        request: HttpServletRequest?,
+    ): ResponseEntity<Map<String, Any?>> =
+        validationBody(BookmarkValidationErrors.translate(exception, submittedBodyOf(request)))
 
     /**
      * A `PUT /ordering` body Jackson could not bind at all -- **400**, JSON.
@@ -1319,12 +1578,49 @@ public class BookmarkExceptionHandler {
      * [BookmarkValidationErrors.translate] for what is recoverable and what is not.
      *
      * @param exception the failure Spring raised while reading the body.
+     * @param request the request being answered, read only for its published entity.
      * @return the two-key validation body.
      */
     @ExceptionHandler(HttpMessageNotReadableException::class)
     public fun handleUnreadableBody(
         exception: HttpMessageNotReadableException,
-    ): ResponseEntity<Map<String, Any?>> = validationBody(BookmarkValidationErrors.translate(exception))
+        request: HttpServletRequest?,
+    ): ResponseEntity<Map<String, Any?>> =
+        validationBody(BookmarkValidationErrors.translate(exception, submittedBodyOf(request)))
+
+    /**
+     * The request entity as parsed JSON, or `null` when there is none to read.
+     *
+     * `servlet/HostServletRequest` publishes the entity it PRESENTED under
+     * [SUBMITTED_BODY_ATTRIBUTE], and that indirection is what makes this possible at all: by the
+     * time an advice runs, the message converter has drained the stream and the adapter memoizes a
+     * single one, so re-reading the request is not an option (AAP §0.4.5 names these adapters the
+     * highest-risk new code precisely because of this kind of one-shot state).
+     *
+     * Three things it deliberately does not do:
+     *
+     *  - it does not fall back to the arriving bytes. The attribute carries the presented entity, so
+     *    a media type the retained middleware would not have decoded publishes nothing and every
+     *    message reports `nil` — which is the retained answer, and is QA F4-2's contract seen from
+     *    the reporting side.
+     *  - it does not fail. A body that cannot be re-parsed yields `null`, and every translation then
+     *    falls back to what Spring's exception carries. An error response is the wrong place to raise
+     *    a second error, and a diagnostic clause is the wrong reason to turn a 400 into a 500.
+     *  - it does not log. The entity is caller-supplied content, and nothing in this module writes
+     *    request bodies to a log.
+     *
+     * @param request the request being answered, or `null` if Spring resolved no parameter.
+     * @return the parsed entity, or `null` when absent or unparseable.
+     */
+    private fun submittedBodyOf(request: HttpServletRequest?): JsonNode? {
+        val published: Any? = request?.getAttribute(SUBMITTED_BODY_ATTRIBUTE)
+        val bytes: ByteArray = published as? ByteArray ?: return null
+        return try {
+            jsonMapper.readTree(bytes)
+        } catch (_: JacksonException) {
+            null
+        }
+    }
 
     /**
      * A plain-text response, labelled and encoded the way the retained stack labels and encodes one.

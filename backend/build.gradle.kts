@@ -64,6 +64,10 @@
 //                                                built and carrying its task dependency
 //   retainedClojureClasspathFile   Provider<RegularFile>  one absolute path per line
 //   clojureJvmOptsFile             Provider<RegularFile>  one JVM option per line
+//   retainedClojureMachineryTasks  List<TaskProvider<*>>  the two extraction tasks, for
+//                                                ordering only — a consumer that reads any
+//                                                of the three handles above must depend on
+//                                                these, and `dependsOn` takes the list as-is
 //   clojureJvmOptsArgumentProvider (Task) -> CommandLineArgumentProvider factory is not
 //                                                exposed; every `Test` task in the build
 //                                                already receives the options.
@@ -105,6 +109,14 @@ import io.gitlab.arturbosch.detekt.Detekt
 import io.gitlab.arturbosch.detekt.DetektCreateBaselineTask
 import io.gitlab.arturbosch.detekt.extensions.DetektExtension
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.logging.Logging
+import org.gradle.api.publish.maven.MavenArtifact
+import org.gradle.api.publish.maven.internal.publication.MavenPublicationInternal
+import org.gradle.api.publish.maven.tasks.GenerateMavenPom
+import org.gradle.api.publish.maven.tasks.PublishToMavenLocal
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.api.tasks.StopExecutionException
 import org.gradle.process.CommandLineArgumentProvider
 import org.gradle.process.ExecOperations
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
@@ -114,8 +126,18 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
+import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.Files
+import java.nio.file.Paths
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
+import java.util.Arrays
 import java.util.concurrent.Callable
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -572,6 +594,15 @@ listOf(extractClojureClasspath, extractClojureJvmOpts).forEach { extraction ->
  * The retained-Clojure classpath as a lazily built `FileCollection`, carrying its own
  * task dependency. `clojure-compat` and `module-verification` build their test runtime
  * classpaths from this.
+ *
+ * The `builtBy` below travels with the COLLECTION and with anything that keeps the
+ * collection itself — a `files(…)` wrapper, `dependsOn(collection)`,
+ * `inputs.files(collection)`. It is lost the moment a consumer re-wraps the collection's
+ * *value* in a plain `provider { }`, and that loss is silent: Gradle evaluates such a
+ * provider while it computes task dependencies, so the consumer sees the not-yet-produced
+ * state and nothing schedules the producer. That is why the Callable answers "nothing yet"
+ * rather than throwing, and why the ordering contract is ALSO published explicitly as
+ * `retainedClojureMachineryTasks` below.
  */
 val retainedClojureClasspath: FileCollection = files(
     Callable {
@@ -591,6 +622,15 @@ extra["portedModuleNames"] = rootProject.subprojects.map { it.name }.filterNot {
 extra["retainedClojureClasspath"] = retainedClojureClasspath
 extra["retainedClojureClasspathFile"] = extractClojureClasspath.flatMap { it.outputFile }
 extra["clojureJvmOptsFile"] = extractClojureJvmOpts.flatMap { it.outputFile }
+
+// The ORDERING contract, published separately from the three value handles above: these are the two
+// tasks that have to run before any of those handles reads anything. It is a list of `TaskProvider`s,
+// which is exactly what `Task.dependsOn` accepts as-is, and it is deliberately independent of which
+// handle a consumer chose for its value — a consumer reading a value through its own `provider { }`
+// keeps no producer information at all (observed as `check` failing with "Could not determine the
+// dependencies of task ':module-verification:test'" on a build tree where neither output file
+// existed yet), so ordering must be reachable without inspecting a value.
+extra["retainedClojureMachineryTasks"] = listOf(extractClojureClasspath, extractClojureJvmOpts)
 
 
 // =====================================================================================
@@ -872,6 +912,632 @@ abstract class VerifyResolvedClasspath : DefaultTask() {
             )
         }
     }
+}
+
+
+/**
+ * The PUBLICATION shape gate (QA finding #3).
+ *
+ * ### Why a separate gate, when `verifyResolvedClasspathPins` already exists
+ *
+ * The two audits look similar and measure opposite directions. `VerifyResolvedClasspath`
+ * asks what *this build* resolves — an inward question, answered by the dependency graph.
+ * This task asks what *a consumer* is told, which is answered only by the bytes of the
+ * generated POM and Gradle Module Metadata. Those two answers diverged: resolution was
+ * correct while the published POM carried a ten-entry `<dependencyManagement>` block that
+ * AAP §0.6.2 does not commission, because Gradle copies constraints declared on a
+ * publishable bucket into the published model. Nothing in the build measured the published
+ * side, so the leak was invisible until QA parsed the artifact in `~/.m2`.
+ *
+ * ### What it asserts, and why each assertion is here
+ *
+ *  - **The coordinate**, so a version-scheme regression is caught at the artifact rather
+ *    than in `deps.edn`.
+ *  - **The exact `<dependencies>` set**, both directions. An addition is a jar silently
+ *    added to the tools.deps parent classpath (Scope B, AAP §0.6.2); a removal is a
+ *    runtime dependency that consumers will no longer get.
+ *  - **No `<dependencyManagement>` at all.** This is the finding. Dependency management
+ *    contributes no artifact, so it cannot break Scope B — but a POM is a contract with
+ *    every consumer that reads it, and a Maven build depending on this artifact would
+ *    inherit five kotlin-test versions it never asked for.
+ *  - **No `<parent>`**, because a parent POM is the other way managed versions arrive.
+ *  - **No `<optional>` and no `<exclusions>`**, both of which change what a consumer
+ *    resolves without appearing in the dependency list.
+ *  - **The same set in Gradle Module Metadata, with no `dependencyConstraints`.** GMM is
+ *    what Gradle consumers actually read — `deps.edn` does not, but a reviewer checking
+ *    only the POM would have missed that constraints reach the module metadata too, so
+ *    both files are asserted and both are recorded in the report.
+ *  - **Whether GMM should exist at all.** The shaded `bookmarks` publication deliberately
+ *    publishes none (its `generateMetadataFileFor…` task is SKIPPED, because a Shadow
+ *    publication carries no software component), and an artifact that started advertising
+ *    a richer model would be a change in what the host resolves.
+ *
+ * Expected values are stated LITERALLY by the caller, exactly as the two resolution audits
+ * state their versions literally: deriving them from the catalog or from the publication
+ * would make the gate circular — a wrong pin would then audit itself as correct.
+ *
+ * Module metadata is taken as a `FileCollection` rather than an `@InputFile` on purpose:
+ * for a publication that produces none the declared path never materialises, and an
+ * `@InputFile` would fail with "file does not exist" instead of letting this task report
+ * the absence as the expectation it is.
+ */
+abstract class VerifyPublishedPomShape : DefaultTask() {
+
+    @get:Input
+    abstract val publicationDescription: Property<String>
+
+    /** `group:artifact:version` the POM must declare for itself. */
+    @get:Input
+    abstract val expectedCoordinate: Property<String>
+
+    /** The exact `group:artifact:version` set the POM's `<dependencies>` must declare. */
+    @get:Input
+    abstract val expectedDependencies: SetProperty<String>
+
+    /** POM scopes a declared dependency may carry. Anything else is a finding. */
+    @get:Input
+    abstract val allowedScopes: SetProperty<String>
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val pomFile: RegularFileProperty
+
+    /** The generated `module.json`, if the publication produces one. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val moduleMetadataFiles: ConfigurableFileCollection
+
+    /** True when the publication is expected to publish Gradle Module Metadata. */
+    @get:Input
+    abstract val moduleMetadataExpected: Property<Boolean>
+
+    @get:OutputFile
+    abstract val report: RegularFileProperty
+
+    /** Parses a POM with DOCTYPE and external entities refused, closing the XXE surface. */
+    private fun parse(file: File): org.w3c.dom.Document {
+        val factory = DocumentBuilderFactory.newInstance()
+        factory.isNamespaceAware = false
+        runCatching { factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+        runCatching { factory.setFeature("http://xml.org/sax/features/external-general-entities", false) }
+        runCatching { factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        return factory.newDocumentBuilder().parse(file)
+    }
+
+    private fun Element.childText(tag: String): String? =
+        (0 until childNodes.length)
+            .mapNotNull { childNodes.item(it) as? Element }
+            .firstOrNull { it.nodeName == tag }
+            ?.textContent
+            ?.trim()
+
+    private fun Element.childElements(tag: String): List<Element> =
+        (0 until childNodes.length)
+            .mapNotNull { childNodes.item(it) as? Element }
+            .filter { it.nodeName == tag }
+
+    @TaskAction
+    fun verify() {
+        val failures = mutableListOf<String>()
+        val pom = pomFile.get().asFile
+        val document = parse(pom)
+        val project = document.documentElement
+
+        // ---- the coordinate ----------------------------------------------------------
+        val coordinate = listOf("groupId", "artifactId", "version")
+            .map { project.childText(it) ?: "(missing)" }
+            .joinToString(":")
+        if (coordinate != expectedCoordinate.get()) {
+            failures += "the POM declares coordinate '$coordinate' but '${expectedCoordinate.get()}' was expected"
+        }
+
+        // ---- managed versions and inherited models must not appear -------------------
+        // `getElementsByTagName` walks the whole document, which is what is wanted here:
+        // a <dependencyManagement> block anywhere in the model is a finding, whether it
+        // sits under <project> or inside a <profile>.
+        val managementBlocks = document.getElementsByTagName("dependencyManagement").length
+        if (managementBlocks > 0) {
+            val managed = document.getElementsByTagName("dependencyManagement").let { blocks ->
+                (0 until blocks.length)
+                    .mapNotNull { blocks.item(it) as? Element }
+                    .flatMap { block ->
+                        block.getElementsByTagName("dependency").let { entries ->
+                            (0 until entries.length).mapNotNull { entries.item(it) as? Element }
+                        }
+                    }
+                    .map { entry ->
+                        listOf("groupId", "artifactId", "version")
+                            .map { entry.childText(it) ?: "?" }
+                            .joinToString(":")
+                    }
+                    .sorted()
+            }
+            failures += "the POM carries $managementBlocks <dependencyManagement> block(s) with " +
+                "${managed.size} managed version(s) [${managed.joinToString(", ")}]. AAP §0.6.2 commissions a " +
+                "POM that declares this publication's runtime dependencies and nothing more. Gradle writes " +
+                "constraints declared on a PUBLISHABLE bucket (implementation, runtimeOnly, api) into the POM " +
+                "as dependency management and into Gradle Module Metadata as dependencyConstraints; declare " +
+                "them on a dependency-scope bucket the resolvable classpaths extend instead — see " +
+                "`kotlinRuntimePins` in backend/build.gradle.kts"
+        }
+        if (project.childElements("parent").isNotEmpty()) {
+            failures += "the POM declares a <parent>, which imports a managed dependency model into every " +
+                "consumer. AAP §0.6.2 commissions a self-contained POM"
+        }
+
+        // ---- the declared dependency set, exactly ------------------------------------
+        val declared = project.childElements("dependencies")
+            .flatMap { it.childElements("dependency") }
+        val declaredGavs = declared.map { entry ->
+            listOf("groupId", "artifactId", "version")
+                .map { entry.childText(it) ?: "(missing)" }
+                .joinToString(":")
+        }
+        val expected = expectedDependencies.get()
+        (declaredGavs.toSortedSet() - expected).forEach { unexpected ->
+            failures += "unexpected published dependency '$unexpected'; the contracted set is " +
+                (if (expected.isEmpty()) "EMPTY (this publication must declare no dependency at all)"
+                else "exactly [${expected.sorted().joinToString(", ")}]") +
+                ". A published dependency is a jar every consumer resolves, so an addition changes the " +
+                "tools.deps parent classpath (Scope B, AAP §0.6.2)"
+        }
+        (expected - declaredGavs.toSortedSet()).forEach { missing ->
+            failures += "contracted published dependency '$missing' is not declared by the POM; consumers " +
+                "would resolve this publication without it"
+        }
+        val scopes = allowedScopes.get()
+        declared.forEach { entry ->
+            val gav = listOf("groupId", "artifactId", "version")
+                .map { entry.childText(it) ?: "(missing)" }
+                .joinToString(":")
+            val scope = entry.childText("scope") ?: "compile"
+            if (scope !in scopes) {
+                failures += "published dependency '$gav' has scope '$scope'; only " +
+                    "[${scopes.sorted().joinToString(", ")}] put an artifact on a consumer's classpath the way " +
+                    "this publication requires"
+            }
+            if (entry.childText("optional")?.equals("true", ignoreCase = true) == true) {
+                failures += "published dependency '$gav' is <optional>true</optional>, so a consumer silently " +
+                    "resolves this publication without it"
+            }
+            if (entry.childElements("exclusions").isNotEmpty()) {
+                failures += "published dependency '$gav' carries <exclusions>, which changes what a consumer " +
+                    "resolves without appearing in the dependency list"
+            }
+        }
+
+        // ---- Gradle Module Metadata --------------------------------------------------
+        // Parsed as text rather than as JSON: the two assertions are the presence of a
+        // key and the set of `group`/`module`/`requires` triples, both of which a small
+        // regex answers exactly, and the build takes on no JSON dependency for it. The
+        // file is generated by Gradle, so its formatting is not a variable.
+        val metadata = moduleMetadataFiles.files.filter { it.isFile }
+        val metadataLines = mutableListOf<String>()
+        if (moduleMetadataExpected.get()) {
+            if (metadata.isEmpty()) {
+                failures += "no Gradle Module Metadata was generated, but this publication is expected to " +
+                    "publish it: Gradle consumers would silently fall back to the POM"
+            }
+            metadata.forEach { file ->
+                val text = file.readText()
+                if (text.contains("\"dependencyConstraints\"")) {
+                    val constrained = Regex("\"module\"\\s*:\\s*\"([^\"]+)\"")
+                        .findAll(text.substringAfter("\"dependencyConstraints\""))
+                        .map { it.groupValues[1] }
+                        .take(12)
+                        .toList()
+                    failures += "${file.name} carries \"dependencyConstraints\" (first modules: " +
+                        "${constrained.joinToString(", ")}). Gradle Module Metadata is what Gradle consumers " +
+                        "read, so a constraint here is as binding as a published dependency; move the pins to " +
+                        "a dependency-scope bucket (see `kotlinRuntimePins` in backend/build.gradle.kts)"
+                }
+                // Variant dependencies, as `group:module:requires` triples. Object order
+                // inside a GMM dependency entry is fixed by the generator.
+                val metadataGavs = Regex(
+                    "\"group\"\\s*:\\s*\"([^\"]+)\"\\s*,\\s*\"module\"\\s*:\\s*\"([^\"]+)\"\\s*," +
+                        "\\s*\"version\"\\s*:\\s*\\{\\s*\"requires\"\\s*:\\s*\"([^\"]+)\""
+                ).findAll(text).map { "${it.groupValues[1]}:${it.groupValues[2]}:${it.groupValues[3]}" }
+                    .toSortedSet()
+                metadataLines += metadataGavs.map { "${file.name}\t$it" }
+                (metadataGavs - expected).forEach { unexpected ->
+                    failures += "${file.name} declares dependency '$unexpected', which is not in the " +
+                        "contracted set [${expected.sorted().joinToString(", ")}]"
+                }
+                (expected - metadataGavs).forEach { missing ->
+                    failures += "${file.name} does not declare contracted dependency '$missing', so a Gradle " +
+                        "consumer and a Maven consumer of the same artifact would resolve different graphs"
+                }
+            }
+        } else if (metadata.isNotEmpty()) {
+            failures += "Gradle Module Metadata was generated (${metadata.joinToString { it.name }}) for a " +
+                "publication contracted to publish none. The shaded module jar is resolved by coordinate from " +
+                "the local repository and must stay dependency-free in every model it publishes (AAP §0.6.3)"
+        }
+
+        val target = report.get().asFile
+        target.parentFile.mkdirs()
+        target.writeText(
+            buildString {
+                appendLine("# ${publicationDescription.get()}")
+                appendLine("# POM: $pom")
+                appendLine("# coordinate: $coordinate")
+                appendLine("# <dependencyManagement> blocks: $managementBlocks (contract: 0)")
+                appendLine(
+                    "# Gradle Module Metadata: " +
+                        (if (metadata.isEmpty()) "none" else metadata.joinToString { it.name }) +
+                        " (expected: ${if (moduleMetadataExpected.get()) "yes" else "none"})"
+                )
+                appendLine()
+                appendLine("# published dependencies (${declaredGavs.size})")
+                declared.forEach { entry ->
+                    val gav = listOf("groupId", "artifactId", "version")
+                        .map { entry.childText(it) ?: "(missing)" }
+                        .joinToString(":")
+                    appendLine("pom\t$gav\tscope=${entry.childText("scope") ?: "compile"}")
+                }
+                metadataLines.sorted().forEach { appendLine(it) }
+                appendLine()
+                appendLine("# contracted dependencies (${expected.size})")
+                expected.sorted().forEach { appendLine("contract\t$it") }
+                appendLine()
+                if (failures.isEmpty()) {
+                    appendLine("# RESULT: pass")
+                } else {
+                    appendLine("# RESULT: ${failures.size} failure(s)")
+                    failures.forEach { appendLine("# - $it") }
+                }
+            }
+        )
+
+        if (failures.isNotEmpty()) {
+            throw GradleException(
+                buildString {
+                    appendLine("${publicationDescription.get()}: ${failures.size} failure(s).")
+                    failures.forEach { appendLine("  - $it") }
+                    append("Full publication shape report: $target")
+                }
+            )
+        }
+        logger.lifecycle(
+            "{}: {} published dependency/dependencies, no managed versions, no constraints -> {}",
+            publicationDescription.get(),
+            declaredGavs.size,
+            target,
+        )
+    }
+}
+
+
+/**
+ * Serialises every write into the local Maven repository, across processes as well as within this
+ * build (QA finding #9).
+ *
+ * ### The failure this exists to remove
+ *
+ * `publishToMavenLocal` writes each artifact into `~/.m2/repository/<group>/<artifact>/<version>/`
+ * IN PLACE. For a moment the jar there is the length the writer has got to rather than the length
+ * the archive needs, and anything reading it in that moment reads a truncated zip. QA hit exactly
+ * that: two `publishToMavenLocal` runs against one local repository while a locator probe read the
+ * artifact, 20 unusable reads out of 3 129. The reader side is now hardened separately -- see
+ * `ModuleArtifactLocator`, which copies the file privately and reads it end to end before a
+ * classloader sees it -- but hardening the reader alone leaves the window open for every OTHER
+ * reader of that repository: a running Metabase JVM resolving the coordinate through tools.deps,
+ * `clojure -Spath`, a sibling Gradle build. So the writer is made exclusive too.
+ *
+ * ### Why a `BuildService`, and why two locks
+ *
+ * A `BuildService` is the only Gradle construct with a lifetime longer than a task and shorter than
+ * the machine: it is instantiated once per build, shared by every task that declares `usesService`,
+ * and closed when the build finishes -- which is what makes [close] a reliable last-resort release
+ * for a publish that failed while holding the lock.
+ *
+ *  - **The in-process semaphore** guarantees this JVM never asks for the file lock twice.
+ *    `backend/gradle.properties` sets `org.gradle.parallel=true`, so `:clojure-compat` and
+ *    `:bookmarks` do publish concurrently, and a second `FileChannel.tryLock()` from the same JVM
+ *    raises `OverlappingFileLockException` rather than waiting -- the lock is owned by the JVM, not
+ *    by the thread. `maxParallelUsages = 1` on the service registration asks Gradle's scheduler for
+ *    the same thing; the semaphore is what makes it true regardless of how the scheduler behaves.
+ *  - **The file lock** is what reaches other processes: two `./gradlew publishToMavenLocal`
+ *    invocations, or this build and a sibling checkout's build, sharing one `~/.m2`.
+ *
+ * ### Why it cannot deadlock
+ *
+ * There is exactly one lock, it is never acquired while another is held, and no task waits on a
+ * task that needs it. So there is no cycle to deadlock on; the worst case is waiting, and that is
+ * bounded by [Parameters.waitSeconds] and reported with the holder named rather than hanging for
+ * ever. The bound matters because the holder may be a process this build cannot see.
+ */
+abstract class LocalMavenPublicationGuard :
+    BuildService<LocalMavenPublicationGuard.Parameters>, AutoCloseable {
+
+    interface Parameters : BuildServiceParameters {
+        /** Absolute path of the lock file; it lives beside the repository it guards. */
+        val lockFile: Property<String>
+
+        /** How long to wait for the lock before failing with the holder named. */
+        val waitSeconds: Property<Int>
+    }
+
+    private val serviceLogger = Logging.getLogger(LocalMavenPublicationGuard::class.java)
+
+    /** Fair, so a queue of publish tasks is served in order rather than by luck. */
+    private val inProcess = Semaphore(1, true)
+
+    @Volatile
+    private var channel: FileChannel? = null
+
+    @Volatile
+    private var lock: FileLock? = null
+
+    /** Task path of the current holder, for diagnostics and to reject a foreign release. */
+    @Volatile
+    private var holder: String? = null
+
+    /**
+     * Takes the repository lock for [owner], blocking until it is free.
+     *
+     * On any failure the in-process permit is released again, so a timeout does not wedge the rest
+     * of the build: the next publish task gets a clean attempt and its own diagnostic.
+     */
+    fun acquire(owner: String) {
+        val waitSeconds = parameters.waitSeconds.get()
+        if (!inProcess.tryAcquire(waitSeconds.toLong(), TimeUnit.SECONDS)) {
+            throw GradleException(
+                "$owner waited ${waitSeconds}s for the local Maven repository lock held by " +
+                    "${holder ?: "another task in this build"} and gave up. Publication into " +
+                    "${parameters.lockFile.get()}'s repository is serialised so no reader can see a " +
+                    "half-written artifact; a publish that FAILED while holding the lock keeps it " +
+                    "until the build finishes, so check for an earlier publication failure first."
+            )
+        }
+        try {
+            val lockPath = Paths.get(parameters.lockFile.get())
+            lockPath.parent?.let { Files.createDirectories(it) }
+            val opened = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+            try {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(waitSeconds.toLong())
+                var held: FileLock? = null
+                var waitedForAnotherProcess = false
+                while (held == null) {
+                    // `tryLock` returns null when ANOTHER PROCESS holds the lock and raises when this
+                    // JVM already does. The semaphore above rules the second case out; catching it
+                    // anyway keeps a scheduling surprise a wait rather than a build failure.
+                    held = try {
+                        opened.tryLock()
+                    } catch (overlapping: OverlappingFileLockException) {
+                        serviceLogger.info(
+                            "$owner found this JVM already holding ${parameters.lockFile.get()}; waiting",
+                            overlapping,
+                        )
+                        null
+                    }
+                    if (held == null) {
+                        waitedForAnotherProcess = true
+                        if (System.nanoTime() >= deadline) {
+                            throw GradleException(
+                                "$owner waited ${waitSeconds}s for ${parameters.lockFile.get()}, which " +
+                                    "another process holds, and gave up. Another publication into the same " +
+                                    "local Maven repository is in progress; publication is serialised so no " +
+                                    "reader sees a half-written artifact. Wait for it to finish and retry, " +
+                                    "or publish into a private repository with -Dmaven.repo.local=<dir>."
+                            )
+                        }
+                        Thread.sleep(LOCK_POLL_MILLISECONDS)
+                    }
+                }
+                if (waitedForAnotherProcess) {
+                    serviceLogger.lifecycle(
+                        "$owner acquired the local Maven repository lock after waiting for another publisher."
+                    )
+                }
+                channel = opened
+                lock = held
+                holder = owner
+            } catch (failure: Throwable) {
+                opened.close()
+                throw failure
+            }
+        } catch (failure: Throwable) {
+            inProcess.release()
+            throw failure
+        }
+    }
+
+    /**
+     * Releases the lock taken by [owner].
+     *
+     * A release from anything that is not the current holder is logged and ignored rather than
+     * acted on: over-releasing the permit would let two publishers write at once, which is the
+     * defect this class exists to prevent.
+     */
+    fun release(owner: String) {
+        if (holder != owner) {
+            serviceLogger.info(
+                "$owner asked to release the local Maven repository lock, which is held by " +
+                    "${holder ?: "nobody"}; ignored."
+            )
+            return
+        }
+        releaseHeld(owner)
+    }
+
+    private fun releaseHeld(owner: String) {
+        try {
+            lock?.takeIf { it.isValid }?.release()
+        } catch (failure: IOException) {
+            // Reported, never silent: a lock that could not be released is released by the OS when
+            // this JVM exits, so the build's own result stands, but the next publisher may wait.
+            serviceLogger.warn("Could not release the local Maven repository lock held by $owner", failure)
+        }
+        try {
+            channel?.close()
+        } catch (failure: IOException) {
+            serviceLogger.warn("Could not close the local Maven repository lock file after $owner", failure)
+        }
+        lock = null
+        channel = null
+        holder = null
+        inProcess.release()
+    }
+
+    /**
+     * Last-resort release at build finish.
+     *
+     * A `doLast` action does not run when the task's own action threw, and Gradle offers no
+     * per-task `finally`, so a publish that fails mid-write would otherwise leave the lock held for
+     * as long as this JVM lives -- which for a warm daemon is a long time. Closing the service is
+     * the one hook that always runs.
+     */
+    override fun close() {
+        val stranded = holder
+        if (stranded != null) {
+            serviceLogger.warn(
+                "Releasing the local Maven repository lock still held by $stranded at build finish; " +
+                    "that publication must have failed while holding it."
+            )
+            releaseHeld(stranded)
+        }
+    }
+
+    private companion object {
+        /** Poll interval while another PROCESS holds the lock. Short: publishing takes ~1 s. */
+        const val LOCK_POLL_MILLISECONDS: Long = 100L
+    }
+}
+
+/**
+ * The local Maven repository this build publishes into and `ModuleClassLoader` reads from.
+ *
+ * Resolved the same way on both sides -- `maven.repo.local` when set, otherwise
+ * `~/.m2/repository` -- which is also what Gradle's `publishToMavenLocal` does in the absence of a
+ * `settings.xml` naming a different `localRepository`. If one did, Gradle would publish there while
+ * this function named the default: the lock would still serialise correctly, because every build
+ * computes the same lock path from the same property, and the byte comparison below would simply
+ * find nothing to compare and publish. Wrong in the safe direction, by construction.
+ */
+fun localMavenRepositoryRoot(): File {
+    val configured = System.getProperty("maven.repo.local")
+    return if (configured.isNullOrBlank()) {
+        File(System.getProperty("user.home"), ".m2/repository")
+    } else {
+        File(configured)
+    }
+}
+
+/** Maven-local file name of a publication artifact: `<artifact>-<version>[-<classifier>].<ext>`. */
+private fun mavenLocalFileName(artifactId: String, version: String, artifact: MavenArtifact): String =
+    buildString {
+        append(artifactId).append('-').append(version)
+        artifact.classifier?.takeIf { it.isNotEmpty() }?.let { append('-').append(it) }
+        artifact.extension?.takeIf { it.isNotEmpty() }?.let { append('.').append(it) }
+    }
+
+/** True when both files hold exactly the same bytes. Length first, so the common answer is cheap. */
+private fun fileContentsEqual(left: File, right: File): Boolean {
+    if (left.length() != right.length()) {
+        return false
+    }
+    val leftBuffer = ByteArray(CONTENT_COMPARISON_BUFFER_BYTES)
+    val rightBuffer = ByteArray(CONTENT_COMPARISON_BUFFER_BYTES)
+    left.inputStream().buffered().use { leftStream ->
+        right.inputStream().buffered().use { rightStream ->
+            while (true) {
+                val leftRead = leftStream.readNBytes(leftBuffer, 0, leftBuffer.size)
+                val rightRead = rightStream.readNBytes(rightBuffer, 0, rightBuffer.size)
+                if (leftRead != rightRead) {
+                    return false
+                }
+                if (leftRead == 0) {
+                    return true
+                }
+                if (!Arrays.equals(leftBuffer, 0, leftRead, rightBuffer, 0, rightRead)) {
+                    return false
+                }
+            }
+        }
+    }
+}
+
+/** 64 KiB: one pass over the 26 MB shaded jar in a few hundred reads. */
+private val CONTENT_COMPARISON_BUFFER_BYTES: Int = 64 * 1024
+
+/**
+ * True when the local Maven repository already holds byte-identical files for EVERY artifact this
+ * publication would write, so writing them again would only reopen the window a reader can fall
+ * into (QA finding #9).
+ *
+ * ### Why comparing bytes is the right test here, and a marker file is not
+ *
+ * The publication version is a hash of this tree's sources (AAP §0.6.3), so a source change moves
+ * the coordinate and lands in a directory that holds nothing. The case this skips is therefore the
+ * common one: publishing an unchanged tree again, which `bb backend-publish`, `bin/build.sh`, the
+ * CI action and every `check` on a fresh workspace all do. What makes the test safe is that it
+ * compares the bytes that WOULD be written against the bytes that ARE there -- so a jar that
+ * differs for a reason the version cannot see (a different JDK, a different Gradle, a hand-edited
+ * repository) is republished rather than assumed current. A "I published this before" marker would
+ * have skipped exactly that case.
+ *
+ * `maven-metadata-local.xml` is checked separately and only for the version's presence: it carries
+ * `<lastUpdated>` and a `<latest>`, so it is never byte-identical between two publishes and cannot
+ * be part of the comparison. Requiring the version to be listed is what keeps a repository whose
+ * metadata was deleted from being left inconsistent by a skip; its `<latest>` may name a different
+ * version afterwards, which no consumer here reads -- `deps.edn` and `modules.properties` both name
+ * exact versions (AAP §0.6.3).
+ *
+ * Any doubt publishes: a missing source file, an unreadable target, an empty artifact list.
+ */
+private fun localMavenRepositoryAlreadyHolds(
+    repositoryRoot: File,
+    groupId: String,
+    artifactId: String,
+    version: String,
+    artifacts: List<MavenArtifact>,
+    explain: (String) -> Unit,
+): Boolean {
+    if (artifacts.isEmpty()) {
+        explain("the publication declares no artifact, so nothing can be compared")
+        return false
+    }
+    val artifactDirectory = File(repositoryRoot, groupId.replace('.', '/')).resolve(artifactId)
+    val versionDirectory = File(artifactDirectory, version)
+    if (!versionDirectory.isDirectory) {
+        explain("$versionDirectory does not exist yet")
+        return false
+    }
+    artifacts.forEach { artifact ->
+        val source = artifact.file
+        val target = File(versionDirectory, mavenLocalFileName(artifactId, version, artifact))
+        if (!source.isFile) {
+            explain("the artifact to publish, $source, is not a file")
+            return false
+        }
+        if (!target.isFile) {
+            explain("$target is missing")
+            return false
+        }
+        val identical = try {
+            fileContentsEqual(source, target)
+        } catch (unreadable: IOException) {
+            explain("$target could not be compared with $source ($unreadable)")
+            return false
+        }
+        if (!identical) {
+            explain("$target differs from $source (${target.length()} vs ${source.length()} bytes)")
+            return false
+        }
+    }
+    val metadata = File(artifactDirectory, "maven-metadata-local.xml")
+    val listsVersion = try {
+        metadata.isFile && metadata.readText().contains("<version>$version</version>")
+    } catch (unreadable: IOException) {
+        explain("$metadata could not be read ($unreadable)")
+        return false
+    }
+    if (!listsVersion) {
+        explain("$metadata does not list version $version")
+        return false
+    }
+    return true
 }
 
 
@@ -1327,6 +1993,34 @@ allprojects {
     version = backendVersion
 }
 
+// =====================================================================================
+// The local-Maven publication guard (QA finding #9)
+// =====================================================================================
+//
+// One shared service, registered here so every module's `PublishToMavenLocal` task uses the same
+// instance and the same lock file. `maxParallelUsages = 1` asks Gradle's scheduler not to run two
+// of those tasks at once -- `org.gradle.parallel=true` in `gradle.properties` means it otherwise
+// would -- and the service's own semaphore makes that true regardless.
+//
+// The wait bound is generous on purpose: publishing this tree takes a second or two, but the lock
+// is shared with every other process using the same `~/.m2`, so the bound is there to turn a
+// genuinely stuck holder into a diagnosable failure rather than to police normal contention. It is
+// overridable for a constrained machine with `-PbackendPublishLockWaitSeconds=<n>`.
+val publicationLockWaitSeconds: Int =
+    (findProperty("backendPublishLockWaitSeconds") as String?)?.toIntOrNull() ?: 600
+
+val localMavenPublicationGuard: Provider<LocalMavenPublicationGuard> =
+    gradle.sharedServices.registerIfAbsent(
+        "localMavenPublicationGuard",
+        LocalMavenPublicationGuard::class.java,
+    ) {
+        // Beside the repository it guards, so two builds sharing a repository share the lock and a
+        // build pointed at its own `-Dmaven.repo.local` locks only itself.
+        parameters.lockFile.set(File(localMavenRepositoryRoot(), ".metabase-backend-publish.lock").absolutePath)
+        parameters.waitSeconds.set(publicationLockWaitSeconds)
+        maxParallelUsages.set(1)
+    }
+
 subprojects {
     val moduleProject = this
 
@@ -1385,43 +2079,63 @@ subprojects {
         "kotlin-test-junit",
         "kotlin-test-junit5",
     )
-    // The constraints go on the declarable buckets. `implementation` covers `api`
-    // (java-library makes implementation extend api) and, through `testImplementation`,
-    // the test classpaths as well; `compileOnly` and `runtimeOnly` are the two buckets
-    // that do not extend it. Declaring them on the resolvable classpaths instead is not
-    // an option — Gradle 9 rejects it outright with "Dependency constraints can not be
+    // WHERE the constraints go, and why not on the obvious buckets (QA finding #3).
+    //
+    // Declaring them on `implementation`/`runtimeOnly` — which is what this did — pins
+    // resolution correctly and then LEAKS: Gradle copies constraints from a publishable
+    // bucket into the published POM as a <dependencyManagement> block and into Gradle
+    // Module Metadata as `dependencyConstraints`, so the compat POM carried ten managed
+    // Kotlin versions (four stdlib variants, reflect and five kotlin-test artifacts) on top
+    // of its real dependencies. AAP §0.6.2/§0.10.3 commission a compat POM that declares
+    // the Kotlin runtime and nothing more, and a POM is a contract with every consumer that
+    // reads it — a Maven build depending on this artifact would silently inherit five
+    // test-framework versions it never asked for. The measured contract, not the prose one,
+    // is what `verifyPublishedPomShape` (below) now asserts.
+    //
+    // The fix is a bucket that resolution sees and publication does not. `kotlinRuntimePins`
+    // is a dependency-scope configuration — never consumable, never resolvable, so it belongs
+    // to no variant and reaches neither the POM nor the module metadata — and the four
+    // resolvable classpaths extend it. Constraints are inherited through `extendsFrom`, so
+    // `strictly` keeps exactly the force it had: a dependency requesting Boot's managed
+    // 2.3.21 still fails the build with a version-conflict message rather than being
+    // silently downgraded (which is what `resolutionStrategy.force` would have done, and why
+    // it was not used). Declaring the constraints directly on the resolvable classpaths is
+    // not an option either — Gradle 9 rejects that with "Dependency constraints can not be
     // declared against the `compileClasspath` configuration".
     //
-    // Consequence a reviewer should expect: Gradle writes constraints from a publishable
-    // bucket into the published POM as a <dependencyManagement> block, so the compat POM
-    // carries these ten managed versions in addition to its two real dependencies. That
-    // does not contradict AAP §0.10.3 — the POM's <dependencies> element still declares
-    // only kotlin-stdlib and kotlin-reflect, both 2.3.20 (verified on the published
-    // artifact) — and it cannot affect Scope B either, because dependency management
-    // constrains versions without contributing an artifact. The compat publication's own
-    // closure is four jars, not two — itself, those two Kotlin artifacts and
-    // `org.jetbrains:annotations:13.0`, which kotlin-stdlib brings transitively — and that
-    // set is asserted rather than asserted-in-prose. See `verifyParentClasspathContribution`
-    // below, which also records what the *full Metabase basis* does with it.
-    val constraintBuckets = listOf(
-        "implementation",
-        "compileOnly",
-        "runtimeOnly",
-        "testImplementation",
-        "testCompileOnly",
-        "testRuntimeOnly",
+    // The compat publication's own closure is unchanged by this: four jars — itself, the
+    // Kotlin runtime artifacts it declares and `org.jetbrains:annotations`, which
+    // kotlin-stdlib brings transitively. That set is asserted rather than asserted-in-prose;
+    // see `verifyParentClasspathContribution` below, which also records what the *full
+    // Metabase basis* does with it.
+    val kotlinRuntimePins = moduleProject.configurations.dependencyScope("kotlinRuntimePins") {
+        description = "Kotlin runtime version pins (strictly $kotlinRuntimeVersion). A dependency-scope " +
+            "bucket on purpose: the four resolvable classpaths extend it, so the pin binds resolution, " +
+            "while no published variant does, so nothing reaches the POM or the module metadata."
+    }
+    // Exactly the four classpaths the Java/Kotlin plugin creates. `compileClasspath` and
+    // `runtimeClasspath` cover the main source set (and, through `runtimeClasspath`, what the
+    // Shadow plugin folds into the shaded jar); the two test classpaths cover the test source
+    // set. Matched by name rather than by role so this cannot accidentally attach the bucket
+    // to a consumable variant.
+    val pinnedClasspathNames = setOf(
+        "compileClasspath",
+        "runtimeClasspath",
+        "testCompileClasspath",
+        "testRuntimeClasspath",
     )
+    moduleProject.configurations
+        .matching { candidate -> candidate.name in pinnedClasspathNames }
+        .configureEach { extendsFrom(kotlinRuntimePins.get()) }
     dependencies {
         constraints {
-            constraintBuckets.forEach { bucket ->
-                pinnedKotlinArtifacts.forEach { artifactName ->
-                    add(bucket, "org.jetbrains.kotlin:$artifactName") {
-                        version { strictly(kotlinRuntimeVersion) }
-                        because(
-                            "Kotlin is pinned at $kotlinRuntimeVersion by the version catalog; Spring Boot " +
-                                "4.1.0 manages a newer Kotlin and must not win (AAP §0.6.2)."
-                        )
-                    }
+            pinnedKotlinArtifacts.forEach { artifactName ->
+                add(kotlinRuntimePins.name, "org.jetbrains.kotlin:$artifactName") {
+                    version { strictly(kotlinRuntimeVersion) }
+                    because(
+                        "Kotlin is pinned at $kotlinRuntimeVersion by the version catalog; Spring Boot " +
+                            "4.1.0 manages a newer Kotlin and must not win (AAP §0.6.2)."
+                    )
                 }
             }
         }
@@ -1598,6 +2312,150 @@ subprojects {
             }
             logger.lifecycle("Licence inventory for {}: {} third-party artifact(s) -> {}", modulePath, licensed.size, target)
         }
+    }
+
+    // ---- Publication into the local Maven repository: exclusive, and a no-op when current -----
+    //
+    // QA finding #9. `publishToMavenLocal` overwrites the artifact IN PLACE, so for a moment the
+    // jar in `~/.m2` is shorter than its own central directory says -- and QA measured a reader
+    // falling into that window 20 times in 3 129 reads while two publishes raced. Two changes here,
+    // and they cover different halves of the problem:
+    //
+    //   1. Each publish holds an exclusive, cross-process lock on the repository for its whole
+    //      duration, so two publishers can never interleave their writes. This is what protects the
+    //      FIRST write of a coordinate, which nothing else can.
+    //   2. A publish whose artifacts are already there, byte for byte, does not write at all. This
+    //      is what removes the common case entirely: `bb backend-publish`, `bin/build.sh`, the CI
+    //      action and every `check` on a fresh workspace all publish an unchanged tree, and each one
+    //      of those was previously an in-place rewrite that a reader could fall into. Readers that
+    //      know nothing about the lock -- a running Metabase JVM, `clojure -Spath`, a sibling
+    //      checkout's build -- are protected only by this half.
+    //
+    // The comparison happens INSIDE the critical section, after the lock is taken: deciding to skip
+    // and then not holding the lock would mean deciding against bytes another publisher was already
+    // rewriting. `StopExecutionException` is how a `doFirst` skips the publish action itself; it also
+    // skips the `doLast`, which is why the release is issued before the throw, and the service's
+    // `close()` covers the remaining case of a publish that fails while holding the lock.
+    tasks.withType<PublishToMavenLocal>().configureEach {
+        val publishTask = this
+        val taskPath = publishTask.path
+        val guard = localMavenPublicationGuard
+        val repositoryRoot = localMavenRepositoryRoot()
+        usesService(guard)
+
+        doFirst {
+            val taskLogger = logger
+            val service = guard.get()
+            service.acquire(taskPath)
+            val reasons = mutableListOf<String>()
+            val alreadyCurrent = try {
+                val normalised = (publishTask.publication as MavenPublicationInternal).asNormalisedPublication()
+                localMavenRepositoryAlreadyHolds(
+                    repositoryRoot = repositoryRoot,
+                    groupId = normalised.groupId,
+                    artifactId = normalised.artifactId,
+                    version = normalised.version,
+                    artifacts = normalised.allArtifacts.toList(),
+                ) { reason -> reasons += reason }
+            } catch (failure: Exception) {
+                // Publishing is always the safe answer, so a comparison that cannot be made is not
+                // a build failure -- but it is reported, because a comparison that never succeeds
+                // silently turns this optimisation off.
+                taskLogger.info(
+                    "$taskPath could not compare the local Maven repository with what it would " +
+                        "publish; publishing unconditionally.",
+                    failure,
+                )
+                false
+            }
+            if (alreadyCurrent) {
+                service.release(taskPath)
+                taskLogger.lifecycle(
+                    "$taskPath: $repositoryRoot already holds byte-identical artifacts for this " +
+                        "coordinate; not rewriting them (a rewrite is a window a reader can fall into)."
+                )
+                throw StopExecutionException(
+                    "The local Maven repository already holds this publication byte for byte."
+                )
+            }
+            reasons.firstOrNull()?.let { reason ->
+                taskLogger.info("$taskPath is writing to $repositoryRoot because $reason.")
+            }
+        }
+
+        doLast { guard.get().release(taskPath) }
+    }
+
+    // ---- The publication shape gate (QA finding #3) -----------------------------------
+    //
+    // What a consumer is told is a separate measurement from what this build resolves, and
+    // only the second one was gated. The published compat POM carried a ten-entry
+    // <dependencyManagement> block that AAP §0.6.2 does not commission — Gradle had copied
+    // the Kotlin `strictly` constraints out of the publishable buckets they were declared on
+    // — and no task in the tree looked at the published model, so it took QA parsing the
+    // artifact in ~/.m2 to find it. The constraints now live on `kotlinRuntimePins` (see
+    // above) and this gate is what keeps that true: the contract is measured on the
+    // generated POM and module metadata rather than described in a comment.
+    //
+    // Expected values are stated literally, for the same reason the two resolution audits
+    // state their versions literally — deriving them from the catalog or from the
+    // publication itself would make the gate circular.
+    val publicationContract: Triple<String, Set<String>, Boolean>? = when (moduleProject.name) {
+        // AAP §0.6.2: the compat POM declares the Kotlin runtime and nothing else. Both
+        // entries are `api` in the module's own script, which Gradle publishes at POM scope
+        // `compile`. Gradle Module Metadata is expected: compat is an ordinary library and
+        // Gradle consumers should read the richer model.
+        "clojure-compat" -> Triple(
+            "maven",
+            setOf(
+                "org.jetbrains.kotlin:kotlin-stdlib:2.3.20",
+                "org.jetbrains.kotlin:kotlin-reflect:2.3.20",
+            ),
+            true,
+        )
+        // AAP §0.4.4/§0.6.3: the shaded module publishes NO dependency in any model. A
+        // declared dependency here would put Spring and Jakarta Servlet 6.1 on the
+        // tools.deps parent classpath beside Jetty EE9's Servlet 5.0. The Shadow
+        // publication carries no software component, so Gradle skips module metadata
+        // generation entirely — asserted rather than assumed, because an artifact that
+        // started advertising a richer model would change what the host resolves.
+        "bookmarks" -> Triple("shadow", emptySet<String>(), false)
+        else -> null
+    }
+    if (publicationContract != null) {
+        val (publicationName, contractedDependencies, expectsModuleMetadata) = publicationContract
+        val publicationSuffix = publicationName.replaceFirstChar { it.uppercaseChar() }
+        val publicationShapeGate = tasks.register<VerifyPublishedPomShape>("verifyPublishedPomShape") {
+            group = "verification"
+            description = "Asserts the shape of the '$publicationName' publication's generated POM and Gradle " +
+                "module metadata: the contracted dependency set exactly, no managed versions, no constraints."
+            val pomTask = moduleProject.tasks.named<GenerateMavenPom>(
+                "generatePomFileFor${publicationSuffix}Publication"
+            )
+            val metadataTask = moduleProject.tasks.named(
+                "generateMetadataFileFor${publicationSuffix}Publication"
+            )
+            dependsOn(pomTask, metadataTask)
+            publicationDescription.set(
+                "Publication shape of ${moduleProject.path} ('$publicationName')"
+            )
+            expectedCoordinate.set("$backendGroup:${moduleProject.name}:$backendVersion")
+            expectedDependencies.set(contractedDependencies)
+            // `compile` is what Gradle publishes for `api`, `runtime` for `implementation`.
+            // Anything else — `provided`, `test`, `system`, `import` — would mean a consumer
+            // does not get the artifact on the classpath this publication requires.
+            allowedScopes.set(setOf("compile", "runtime"))
+            // Read eagerly from the realised task: `destination` is fixed at configuration
+            // time, and capturing a plain File keeps this task configuration-cache clean
+            // (a provider closing over a Task is not serialisable into the cache entry).
+            pomFile.set(pomTask.get().destination)
+            moduleMetadataFiles.from(metadataTask)
+            moduleMetadataExpected.set(expectsModuleMetadata)
+            report.set(
+                moduleProject.layout.buildDirectory.file("reports/publication/published-pom-shape.txt")
+            )
+        }
+        tasks.named("check") { dependsOn(publicationShapeGate) }
     }
 
     // ---- The three seam checks, plus the Scope A conflict audit -----------------------

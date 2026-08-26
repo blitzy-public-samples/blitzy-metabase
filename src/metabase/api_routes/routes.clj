@@ -184,8 +184,10 @@
    "/api-key"              (+auth 'metabase.api-keys.api)
    "/automagic-dashboards" (+auth metabase.xrays.api/automagic-dashboards-routes)
    "/bookmark"             (+auth (if (= "clojure" (System/getProperty "mb.bookmarks.impl"))
-                                    'metabase.bookmarks.api
-                                    (RingEntryPoint/ringHandler "/bookmark")))
+                                    (RingEntryPoint/errorBoundary (->handler 'metabase.bookmarks.api)
+                                                                  "/bookmark" "clojure")
+                                    (RingEntryPoint/errorBoundary (RingEntryPoint/ringHandler "/bookmark")
+                                                                  "/bookmark" "kotlin")))
    "/bug-reporting"        (+auth 'metabase.bug-reporting.api)
    "/cache"                (+auth 'metabase.cache.api)
    "/card"                 (+auth metabase.queries-rest.api/card-routes)

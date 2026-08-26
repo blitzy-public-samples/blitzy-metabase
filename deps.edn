@@ -99,7 +99,7 @@
   ;; when a backend/ source changes, commit what `cd backend && ./gradlew -q printBackendVersion` prints.
   ;; CI fails when the two disagree (.github/workflows/backend.yml, "Verify the deps.edn backend coordinate
   ;; is not stale").
-  metabase.backend/clojure-compat           {:mvn/version "0.0.0-35bbbbe5c4d3"}
+  metabase.backend/clojure-compat           {:mvn/version "0.0.0-ef10676d3af0"}
   metabase/connection-pool                  {:mvn/version "1.2.0"}              ; simple wrapper around C3P0. JDBC connection pools
   metabase/saml20-clj                       {:mvn/version "4.2.1"
                                              :exclusions [; EE SAML integration TODO: bump version when we release the library

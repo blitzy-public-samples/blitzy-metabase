@@ -30,7 +30,11 @@
  *      `loadClass` delegation alone does not cover Spring's resource loading or the Jakarta
  *      Validation provider lookup (both consult the TCCL);
  *   3. locates the module's shaded jar -- lazily, on first use -- from the module manifest the
- *      compat jar carries.
+ *      compat jar carries;
+ *   4. validates that jar exactly once per JVM before anything loads from it, and takes a private
+ *      copy of it where a concurrent publisher could otherwise replace it mid-read. A jar that is
+ *      present but unreadable is reported as corruption naming the failing entry, rather than being
+ *      left to present as "no provider" three frames later.
  *
  * It does NOT discover module handlers (that is `RingEntryPoint`'s job, through `ServiceLoader`), it
  * never touches Spring, a Metabase namespace or a database, and it holds no static registry of
@@ -57,7 +61,10 @@
  */
 package metabase.compat
 
+import java.io.BufferedInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.net.URISyntaxException
 import java.net.URL
 import java.net.URLClassLoader
 import java.nio.file.Files
@@ -69,6 +76,9 @@ import java.nio.file.StandardOpenOption
 import java.util.Collections
 import java.util.Enumeration
 import java.util.Properties
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 
 // =================================================================================================
 // The delegation table (AAP 0.4.4)
@@ -271,6 +281,44 @@ private val logger: System.Logger by lazy { System.getLogger("metabase.compat.Mo
 class ModuleArtifactNotFoundException(message: String, cause: Throwable? = null) :
     IllegalStateException(message, cause)
 
+/**
+ * Raised when a module's shaded jar IS where it was expected but is not a usable archive.
+ *
+ * ### Why this is a separate type from [ModuleArtifactNotFoundException]
+ *
+ * They are different failures with different remedies, and conflating them cost real diagnostic
+ * time. "Absent" means nothing has been published and the fix is to publish; "present but
+ * unreadable" means something wrote the file badly -- a `publishToMavenLocal` still writing when
+ * this JVM read, a truncated download, a bad-CRC entry that survived being copied out of an
+ * uberjar -- and the fix is to republish that coordinate.
+ *
+ * Before this type existed the second case presented as
+ * `"No metabase.compat.ModuleHandler provider claims route prefix ... the artifact declares no
+ * provider at all"`, because a corrupt jar answers every resource lookup empty and `ServiceLoader`
+ * has no way to distinguish "no descriptor" from "cannot read the archive". That message points at
+ * the module's provider registration, which is exactly the wrong place to look.
+ *
+ * Every message names the coordinate, the location searched, the copy that was validated, the
+ * failing entry where one is known, and the republish command. An `IllegalStateException` subclass
+ * for the same reason as [ModuleArtifactNotFoundException]: an ordinary unchecked-exception handler
+ * on the request path reports it without special-casing.
+ */
+class ModuleArtifactCorruptException(
+    message: String,
+    cause: Throwable? = null,
+    /**
+     * True when the damage is the shape a publication caught in flight produces -- a file whose zip
+     * structure or entry data is incomplete -- rather than a fault that a second read cannot fix.
+     *
+     * `ModuleClassLoader` retries a bounded number of times only when this is set AND the artifact
+     * came from the local Maven repository, which is the one location another process rewrites. A
+     * missing provider descriptor, or damage in the uberjar this JVM is running out of, sets it
+     * false: those will read exactly the same a second later, and retrying would only delay the
+     * diagnosis.
+     */
+    val mayBeAPublishInFlight: Boolean = false,
+) : IllegalStateException(message, cause)
+
 // =================================================================================================
 // Locating the artifact (AAP 0.6.3)
 // =================================================================================================
@@ -292,6 +340,80 @@ private class Coordinate(val group: String, val artifact: String, val version: S
         return directory.resolve(artifact).resolve(version).resolve(jarFileName)
     }
 }
+
+/**
+ * One place the located artifact might be, with everything needed to decide whether the copy this
+ * JVM already validated is still the same file.
+ *
+ * The three shapes are genuinely different in how exposed they are to a concurrent writer, which is
+ * why they are modelled rather than collapsed:
+ *
+ *  - [EmbeddedFileCandidate] -- the embedded copy as an ordinary file on an exploded classpath. Used
+ *    in place: it is a classpath entry the host's own build produced, and copying it would only add
+ *    a copy.
+ *  - [EmbeddedStreamCandidate] -- the embedded copy nested inside the release uberjar. A
+ *    `URLClassLoader` cannot read a jar inside a jar, so it must be extracted; the extraction is
+ *    private to this JVM by construction.
+ *  - [RepositoryCandidate] -- the published coordinate in the local Maven repository. This is the
+ *    only shape a concurrent `publishToMavenLocal` can rewrite underneath a reader, so it is copied
+ *    privately BEFORE it is validated: validating the repository file itself would prove something
+ *    about bytes that another process may replace a millisecond later.
+ *
+ * [identity] answers "is this the same file I validated?" -- path plus size plus modification time
+ * for a real file. It deliberately does NOT hash the content: the point is to skip the expensive
+ * validation when nothing has changed, and to redo it when anything has, so that republishing a
+ * coordinate over a corrupt artifact repairs it inside a live JVM.
+ */
+private sealed interface ArtifactCandidate {
+
+    /** Cache key: the same value means "the same bytes, as far as the filesystem reports". */
+    val identity: String
+
+    /** Where this was found, for diagnostics. */
+    val location: String
+}
+
+/** The embedded copy, already a readable file on disk. */
+private class EmbeddedFileCandidate(val path: Path, resource: URL) : ArtifactCandidate {
+    override val identity: String = "embedded-file:${fileIdentity(path)}"
+    override val location: String = "classpath resource $resource (an ordinary file, used in place)"
+}
+
+/** The embedded copy, nested inside another archive and therefore only readable as a stream. */
+private class EmbeddedStreamCandidate(val resource: URL) : ArtifactCandidate {
+    // The outer archive is the one this JVM is running from, so its bytes do not change under us;
+    // the resource URL is a sufficient identity and stating it keeps the cache key cheap.
+    override val identity: String = "embedded-nested:${resource.toExternalForm()}"
+    override val location: String = "classpath resource $resource (nested in an archive, extracted)"
+}
+
+/** The published coordinate in the local Maven repository. */
+private class RepositoryCandidate(val path: Path) : ArtifactCandidate {
+    override val identity: String = "repository:${fileIdentity(path)}"
+    override val location: String = "local Maven repository $path"
+}
+
+/**
+ * `path:size:modified` for a real file, or a value that can never match a previous one when the
+ * filesystem cannot say.
+ *
+ * The unknown case is deliberately unique per call: an identity that cannot be established must
+ * cause revalidation, never a cache hit on a file whose state is unknown.
+ */
+private fun fileIdentity(path: Path): String =
+    try {
+        "$path:${Files.size(path)}:${Files.getLastModifiedTime(path).to(TimeUnit.MILLISECONDS)}"
+    } catch (unreadable: IOException) {
+        logger.log(
+            System.Logger.Level.DEBUG,
+            "Cannot stat $path for the artifact-validation cache key; it will be revalidated",
+            unreadable,
+        )
+        "$path:unknown:${System.nanoTime()}"
+    }
+
+/** A copy of a module artifact this JVM has already opened and read end to end. */
+private class ValidatedArtifact(val identity: String, val path: Path, val url: URL)
 
 /**
  * Resolves a route prefix to the shaded jar that serves it, using the two mechanisms AAP 0.6.3
@@ -318,8 +440,52 @@ private object ModuleArtifactLocator {
     /** Honoured before `~/.m2/repository`; the verification test task forwards it into the test JVM. */
     const val MAVEN_REPO_LOCAL_PROPERTY: String = "maven.repo.local"
 
+    /**
+     * The provider descriptor every module artifact must declare, and the one entry whose absence
+     * makes an otherwise-readable jar useless to `RingEntryPoint`.
+     *
+     * Derived from the interface rather than written as a literal, so a rename cannot leave this
+     * pointing at a name nothing publishes. Reading it does not make this class a discoverer of
+     * handlers -- it never loads a provider; it checks that the entry exists and can be read.
+     */
+    val PROVIDER_DESCRIPTOR_RESOURCE: String = "META-INF/services/" + ModuleHandler::class.java.name
+
     /** `groupId`, `artifactId`, `version`. */
     private const val COORDINATE_PART_COUNT: Int = 3
+
+    /** Prefix of every private copy, shared by both legs so one glob finds them in diagnostics. */
+    private const val PRIVATE_COPY_PREFIX: String = "metabase-module-"
+
+    /** Drain buffer for the integrity pass. 64 KiB: large enough that 16k entries cost one pass. */
+    private const val DRAIN_BUFFER_BYTES: Int = 64 * 1024
+
+    /** Nanoseconds per millisecond, for the one duration this class logs. */
+    private const val NANOS_PER_MILLISECOND: Long = 1_000_000L
+
+    /**
+     * How many times an artifact from the local Maven repository is read before it is declared
+     * corrupt. Three: one read, and two chances for an in-flight publication to finish.
+     */
+    private const val RETRY_ATTEMPTS: Int = 3
+
+    /**
+     * Pause before each retry. 250 ms then 1 s -- long enough to outlast a 26 MB write (measured at
+     * well under a second on this tree) and short enough that a genuinely broken artifact is reported
+     * inside about a second and a half rather than held for a timeout.
+     */
+    private val RETRY_BACKOFF_MILLISECONDS: LongArray = longArrayOf(250L, 1_000L)
+
+    /**
+     * Guards both the candidate lookup and [validatedArtifacts], so an artifact is copied and read
+     * end to end at most once per JVM even when two request threads reach a cold module together.
+     *
+     * `ModuleClassLoader.resolveArtifactUrl` already holds its own lock across this call; this one
+     * exists because [locateModuleArtifact] is public and is called without that loader.
+     */
+    private val validationLock = Any()
+
+    /** Coordinate -> the copy this JVM validated, keyed so a changed source revalidates. */
+    private val validatedArtifacts = HashMap<String, ValidatedArtifact>()
 
     /**
      * Strips the leading slash from a route prefix to obtain its manifest key.
@@ -374,33 +540,194 @@ private object ModuleArtifactLocator {
     }
 
     /**
-     * Resolves [routePrefix] to a readable jar: the uberjar-embedded copy when present, otherwise the
-     * coordinate in the local Maven repository.
+     * Resolves [routePrefix] to a jar this JVM has opened and read end to end: the uberjar-embedded
+     * copy when present, otherwise the coordinate in the local Maven repository.
+     *
+     * ### Located means validated (QA findings #7 and #9)
+     *
+     * "Present and readable" was the whole of the previous contract, and it was not enough in either
+     * leg. A nested embedded jar was copied out of the uberjar with no integrity check at all, so a
+     * bad-CRC entry survived into the extracted file; and the repository leg handed back the local
+     * Maven path after `isRegularFile && isReadable`, so a jar being rewritten right then by a
+     * concurrent `publishToMavenLocal` -- or one left persistently truncated by a publish that died
+     * mid-write -- went straight to a `URLClassLoader`. Either way the next thing to happen was
+     * `ServiceLoader` finding nothing and `RingEntryPoint` reporting "the artifact declares no
+     * provider at all", a diagnosis that points at the module's provider registration rather than at
+     * the bytes on disk.
+     *
+     * So every located artifact is now, exactly once per JVM per artifact identity:
+     *
+     *  1. made private where it can be rewritten underneath us -- the repository leg is copied to a
+     *     temporary file before anything is read from it, closing the window in which the file that
+     *     was validated and the file that gets loaded are not the same file;
+     *  2. opened as a zip so its central directory is parsed, which is what a `URLClassLoader`
+     *     itself reads and what truncation destroys first;
+     *  3. streamed entry by entry with every byte drained, because that -- not opening the archive --
+     *     is what makes a CRC mismatch surface, and it surfaces here naming the entry;
+     *  4. checked for [PROVIDER_DESCRIPTOR_RESOURCE], so a jar that is readable but declares no SPI
+     *     descriptor is reported as such instead of as an empty `ServiceLoader`.
+     *
+     * A failure is a [ModuleArtifactCorruptException] naming the coordinate, the location searched,
+     * the failing entry and the republish command. Only SUCCESS is cached, and the cache key includes
+     * the source file's size and modification time, so republishing over a corrupt artifact repairs a
+     * live JVM rather than being masked by a remembered verdict.
+     *
+     * ### One bounded retry chain, for the one failure that is genuinely transient
+     *
+     * The publication side is serialised and skips rewriting an artifact the repository already holds
+     * byte for byte, so the only remaining write is the FIRST publication of a coordinate -- and that
+     * one is Gradle's own in-place write, which no lock here can make atomic for a reader that knows
+     * nothing about the lock. Measured on this tree: a raw reader looping over the artifact while a
+     * publication wrote it saw an incomplete file 667 times in 151 817 reads. A reader that arrives in
+     * that window is therefore given up to [RETRY_ATTEMPTS] reads with [RETRY_BACKOFF_MILLISECONDS]
+     * between them, which outlasts the write; anything still unreadable afterwards is reported as
+     * corruption with the attempt count in the message, so a real defect is never read as a blip.
+     * Only structural or entry-level damage from the repository leg is retried -- see
+     * [ModuleArtifactCorruptException.mayBeAPublishInFlight].
+     *
+     * The cost is one full pass over the artifact -- ~0.8 s for the 26 MB, 16 310-entry shaded
+     * bookmarks jar, measured with `unzip -tq` -- paid once, on the first request that mounts the
+     * module, and logged at DEBUG with its duration.
      *
      * @throws ModuleArtifactNotFoundException naming the coordinate, both locations searched and the
      *   manifest key.
+     * @throws ModuleArtifactCorruptException if the artifact is present but cannot be read as a jar,
+     *   or does not declare the provider descriptor.
      */
     fun locate(routePrefix: String): URL {
         val key = moduleKey(routePrefix)
         val coordinate = coordinateFor(key, routePrefix)
-        embeddedArtifact(coordinate)?.let { embedded ->
-            logger.log(System.Logger.Level.DEBUG, "Module \"$key\" resolved to embedded jar $embedded")
-            return embedded
+        synchronized(validationLock) {
+            var attempt = 1
+            val startedAt = System.nanoTime()
+            while (true) {
+                val repositoryRoot = localMavenRepository()
+                val candidate = candidateFor(coordinate, repositoryRoot)
+                    ?: throw ModuleArtifactNotFoundException(
+                        "Cannot locate the jar for module \"$key\" (coordinate ${coordinate.gav}, named by " +
+                            "classpath resource $MODULES_PROPERTIES_RESOURCE under that key). Searched, in " +
+                            "order: (1) classpath resource " +
+                            "$EMBEDDED_MODULE_DIRECTORY${coordinate.jarFileName} " +
+                            "-- the copy bin/build.sh embeds in the release uberjar; (2) local Maven repository " +
+                            "${describeRepositoryLocation(coordinate, repositoryRoot)}. Publish the module with " +
+                            "`bb backend-publish` (./gradlew publishToMavenLocal), or point " +
+                            "-D$MAVEN_REPO_LOCAL_PROPERTY at the repository that holds it."
+                    )
+
+                val remembered = validatedArtifacts[coordinate.gav]
+                if (remembered != null &&
+                    remembered.identity == candidate.identity &&
+                    Files.isReadable(remembered.path)
+                ) {
+                    logger.log(
+                        System.Logger.Level.DEBUG,
+                        "Module \"$key\" resolved to the already-validated copy ${remembered.url}",
+                    )
+                    return remembered.url
+                }
+
+                val usable: Path = when (candidate) {
+                    is EmbeddedFileCandidate -> candidate.path
+                    is EmbeddedStreamCandidate -> privateCopyOfStream(candidate, coordinate)
+                    is RepositoryCandidate -> privateCopyOfFile(candidate, coordinate)
+                }
+                val isPrivateCopy = candidate !is EmbeddedFileCandidate
+                try {
+                    validateArtifact(usable, coordinate, key, candidate.location)
+                } catch (invalid: ModuleArtifactCorruptException) {
+                    // A private copy of an unusable artifact is 26 MB of nothing; the source is left
+                    // untouched either way, because repairing it is a publish and not this class's job.
+                    if (isPrivateCopy) {
+                        deleteQuietly(usable)
+                    }
+                    if (!shouldRetry(invalid, candidate, attempt)) {
+                        throw describeExhaustedRetries(invalid, attempt, startedAt)
+                    }
+                    val pause = RETRY_BACKOFF_MILLISECONDS[attempt - 1]
+                    logger.log(
+                        System.Logger.Level.WARNING,
+                        "Module \"$key\" (${coordinate.gav}) is unreadable in ${candidate.location} on " +
+                            "attempt $attempt of ${RETRY_ATTEMPTS}; a publication may be writing it right " +
+                            "now, so retrying in ${pause} ms. Cause: ${invalid.cause ?: invalid.message}",
+                    )
+                    sleepQuietly(pause)
+                    attempt += 1
+                    continue
+                }
+                val url = usable.toUri().toURL()
+                validatedArtifacts[coordinate.gav] = ValidatedArtifact(candidate.identity, usable, url)
+                if (attempt > 1) {
+                    logger.log(
+                        System.Logger.Level.INFO,
+                        "Module \"$key\" (${coordinate.gav}) validated on attempt $attempt: the earlier " +
+                            "failure was a publication in flight, not a corrupt artifact.",
+                    )
+                }
+                logger.log(
+                    System.Logger.Level.DEBUG,
+                    "Module \"$key\" resolved to $url from ${candidate.location}",
+                )
+                return url
+            }
         }
-        val repositoryRoot = localMavenRepository()
-        repositoryArtifact(coordinate, repositoryRoot)?.let { published ->
-            logger.log(System.Logger.Level.DEBUG, "Module \"$key\" resolved to published jar $published")
-            return published
+    }
+
+    /**
+     * Whether an unreadable artifact is worth reading again.
+     *
+     * Only one situation is genuinely transient, and it is the one QA measured: a reader arriving
+     * while `publishToMavenLocal` is streaming 26 MB into the repository sees a file that is real,
+     * shorter than its own central directory says, and complete a fraction of a second later. The
+     * publication side is serialised and no longer rewrites an artifact it has already published
+     * byte for byte, but the FIRST write of a coordinate is Gradle's own in-place write and no lock
+     * this build holds can make it atomic for a reader that knows nothing about the lock. A bounded
+     * retry is what turns that into a pause rather than a failed mount.
+     *
+     * Everything else is retried zero times, on purpose:
+     *
+     *  - an artifact that declares no provider descriptor is a packaging fault and will still
+     *    declare none in a second;
+     *  - the embedded legs read from the archive this JVM is running out of, which nothing rewrites
+     *    while it runs, so a failure there is a bad uberjar and retrying only delays the diagnosis.
+     */
+    private fun shouldRetry(
+        failure: ModuleArtifactCorruptException,
+        candidate: ArtifactCandidate,
+        attempt: Int,
+    ): Boolean =
+        failure.mayBeAPublishInFlight && candidate is RepositoryCandidate && attempt < RETRY_ATTEMPTS
+
+    /** Restates the failure with the retry history, so a real corruption is not read as a blip. */
+    private fun describeExhaustedRetries(
+        failure: ModuleArtifactCorruptException,
+        attempts: Int,
+        startedAt: Long,
+    ): ModuleArtifactCorruptException {
+        if (attempts <= 1) {
+            return failure
         }
-        throw ModuleArtifactNotFoundException(
-            "Cannot locate the jar for module \"$key\" (coordinate ${coordinate.gav}, named by " +
-                "classpath resource $MODULES_PROPERTIES_RESOURCE under that key). Searched, in " +
-                "order: (1) classpath resource $EMBEDDED_MODULE_DIRECTORY${coordinate.jarFileName} " +
-                "-- the copy bin/build.sh embeds in the release uberjar; (2) local Maven repository " +
-                "${describeRepositoryLocation(coordinate, repositoryRoot)}. Publish the module with " +
-                "`bb backend-publish` (./gradlew publishToMavenLocal), or point " +
-                "-D$MAVEN_REPO_LOCAL_PROPERTY at the repository that holds it."
+        val elapsed = (System.nanoTime() - startedAt) / NANOS_PER_MILLISECOND
+        return ModuleArtifactCorruptException(
+            "${failure.message} This was attempted $attempts times over $elapsed ms, re-reading the " +
+                "artifact each time, so it is not a publication caught in flight: the bytes on disk are " +
+                "genuinely unusable.",
+            failure.cause,
+            mayBeAPublishInFlight = failure.mayBeAPublishInFlight,
         )
+    }
+
+    /** A retry pause is not a cancellation point; an interrupt is preserved rather than swallowed. */
+    private fun sleepQuietly(milliseconds: Long) {
+        try {
+            Thread.sleep(milliseconds)
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "Interrupted while waiting to re-read a module artifact; the interrupt is restored",
+                interrupted,
+            )
+        }
     }
 
     /**
@@ -464,29 +791,88 @@ private object ModuleArtifactLocator {
         return Coordinate(group = parts[0], artifact = parts[1], version = parts[2])
     }
 
-    /** Leg 1: the copy embedded in the release uberjar, extracted once when it is nested in a jar. */
-    private fun embeddedArtifact(coordinate: Coordinate): URL? {
+    /**
+     * Which of AAP 0.6.3's two location legs holds this coordinate, and in which of the three shapes
+     * a located artifact can take. `null` means neither leg has it, which the caller reports naming
+     * both places searched.
+     *
+     * Nothing is copied, opened or validated here: this is the cheap half of resolution, and it is
+     * cheap on purpose so the cache key it produces ([ArtifactCandidate.identity]) can be compared
+     * against the last validated copy before the expensive half runs.
+     */
+    private fun candidateFor(coordinate: Coordinate, repositoryRoot: Path?): ArtifactCandidate? {
         val resourceName = EMBEDDED_MODULE_DIRECTORY + coordinate.jarFileName
-        val resource = ModuleClassLoader.hostClassLoader().getResource(resourceName) ?: return null
-        // An ordinary file on disk -- an exploded classpath directory rather than a jar nested inside
-        // the uberjar -- is read directly by a URLClassLoader, so extracting it would only add a
-        // copy. It is also the shape a test uses to exercise this leg without building an uberjar.
-        return if (resource.protocol.equals("file", ignoreCase = true)) {
-            resource
-        } else {
-            extractEmbedded(resource, coordinate)
+        val resource = ModuleClassLoader.hostClassLoader().getResource(resourceName)
+        if (resource != null) {
+            // An ordinary file on disk -- an exploded classpath directory rather than a jar nested
+            // inside the uberjar -- is read directly by a URLClassLoader, so copying it would only
+            // add a copy. It is also the shape a test uses to exercise this leg without building an
+            // uberjar. Anything else (a `jar:` URL, and every other protocol) is readable only as a
+            // stream and is therefore extracted.
+            if (resource.protocol.equals("file", ignoreCase = true)) {
+                val path = pathOf(resource)
+                if (path != null && Files.isRegularFile(path) && Files.isReadable(path)) {
+                    return EmbeddedFileCandidate(path, resource)
+                }
+            }
+            return EmbeddedStreamCandidate(resource)
         }
+        val jar = repositoryRoot?.let(coordinate::resolveIn) ?: return null
+        // Readability is now only the ENTRY condition, not the contract: this file is the one a
+        // concurrent `publishToMavenLocal` can rewrite, so the caller copies it privately and reads
+        // it end to end before a classloader ever sees it.
+        return if (Files.isRegularFile(jar) && Files.isReadable(jar)) RepositoryCandidate(jar) else null
+    }
+
+    /** A `file:` URL as a filesystem path, or `null` when it does not name one here. */
+    private fun pathOf(resource: URL): Path? =
+        try {
+            Paths.get(resource.toURI())
+        } catch (malformed: URISyntaxException) {
+            notAPath(resource, malformed)
+        } catch (invalid: InvalidPathException) {
+            notAPath(resource, invalid)
+        } catch (foreign: IllegalArgumentException) {
+            notAPath(resource, foreign)
+        }
+
+    /** A `file:` URL that is not a usable path is extracted instead, which is reported, not silent. */
+    private fun notAPath(resource: URL, failure: Exception): Path? {
+        logger.log(
+            System.Logger.Level.DEBUG,
+            "Embedded module resource $resource is not a filesystem path; it will be extracted instead",
+            failure,
+        )
+        return null
     }
 
     /**
-     * Copies a nested embedded jar to a temporary file, because a `URLClassLoader` cannot read a jar
-     * inside another jar.
+     * Copies a nested embedded jar out of the archive that carries it, because a `URLClassLoader`
+     * cannot read a jar inside another jar.
+     */
+    private fun privateCopyOfStream(candidate: EmbeddedStreamCandidate, coordinate: Coordinate): Path =
+        createPrivateCopy(coordinate, candidate.location) { candidate.resource.openStream() }
+
+    /**
+     * Copies the published artifact out of the local Maven repository BEFORE anything reads it.
      *
-     * Done once per resolution and cached by the caller
-     * ([ModuleClassLoader.resolveArtifactUrl] stores the result under a lock), so a live loader
-     * extracts at most once however many classes it goes on to load. The copy is marked
-     * `deleteOnExit`: it is an artefact of this JVM only, and no static registry keeps it alive
-     * beyond the loader that asked for it.
+     * This is the half of QA finding #9 that a validation step alone cannot fix. Validating the
+     * repository file in place proves something about bytes that a concurrent `publishToMavenLocal`
+     * may replace immediately afterwards -- the classic time-of-check/time-of-use gap, and the QA run
+     * hit it 20 times in 3 129 reads while two publishers raced. A private copy makes the file that
+     * was validated and the file that gets loaded the same file, permanently, at the cost of one
+     * 26 MB copy per JVM.
+     */
+    private fun privateCopyOfFile(candidate: RepositoryCandidate, coordinate: Coordinate): Path =
+        createPrivateCopy(coordinate, candidate.location) { Files.newInputStream(candidate.path) }
+
+    /**
+     * A copy of the artifact that belongs to this JVM alone.
+     *
+     * Done once per artifact identity and remembered by [locate], so a live module copies at most
+     * once however many classes it goes on to load. The copy is marked `deleteOnExit`: it is an
+     * artefact of this JVM only, and no static registry keeps it alive beyond the loader that asked
+     * for it.
      *
      * **The write opens the file this method just created, and refuses to create or follow
      * anything else.** `Files.createTempFile` has already created the path atomically, with
@@ -497,26 +883,33 @@ private object ModuleArtifactLocator {
      * a path that has become a symbolic link raises instead of being followed to wherever it now
      * points. Either failure is reported as a [ModuleArtifactNotFoundException] naming the path.
      *
-     * A `Files.copy(..., REPLACE_EXISTING)` — which is what this was — is weaker on both counts:
-     * it would have recreated a deleted path and followed a substituted link, silently, so the
-     * loader would go on to load classes from a jar nobody here wrote. Nothing is known to make that
-     * reachable — the name is unpredictable and the file is created owner-only — which is why this is
-     * hardening rather than a vulnerability; but the strict form costs one line, needs no assumption
-     * about how the platform's temporary directory is protected, and turns a substitution that
-     * should be impossible into a loud failure rather than a followed one.
+     * A `Files.copy(..., REPLACE_EXISTING)` is weaker on both counts: it would have recreated a
+     * deleted path and followed a substituted link, silently, so the loader would go on to load
+     * classes from a jar nobody here wrote. Nothing is known to make that reachable -- the name is
+     * unpredictable and the file is created owner-only -- which is why this is hardening rather than
+     * a vulnerability; but the strict form costs one line, needs no assumption about how the
+     * platform's temporary directory is protected, and turns a substitution that should be impossible
+     * into a loud failure rather than a followed one.
+     *
+     * A short read is NOT an error at this level -- a truncated source copies to a truncated
+     * destination without complaint -- which is exactly why [validateArtifact] runs afterwards.
      */
-    private fun extractEmbedded(resource: URL, coordinate: Coordinate): URL {
+    private fun createPrivateCopy(
+        coordinate: Coordinate,
+        sourceDescription: String,
+        openSource: () -> InputStream,
+    ): Path {
         val temporaryFile: Path = try {
-            Files.createTempFile("metabase-module-${coordinate.artifact}-${coordinate.version}-", ".jar")
+            Files.createTempFile("$PRIVATE_COPY_PREFIX${coordinate.artifact}-${coordinate.version}-", ".jar")
         } catch (failure: IOException) {
             throw ModuleArtifactNotFoundException(
-                "Cannot create a temporary file for the embedded module jar $resource " +
-                    "(coordinate ${coordinate.gav}).",
+                "Cannot create a temporary file for the module jar of coordinate ${coordinate.gav}, " +
+                    "found at $sourceDescription.",
                 failure
             )
         }
         try {
-            resource.openStream().use { input ->
+            openSource().use { input ->
                 Files.newOutputStream(
                     temporaryFile,
                     StandardOpenOption.WRITE,
@@ -527,24 +920,153 @@ private object ModuleArtifactLocator {
         } catch (failure: IOException) {
             deleteQuietly(temporaryFile)
             throw ModuleArtifactNotFoundException(
-                "Cannot extract the embedded module jar $resource (coordinate ${coordinate.gav}) to " +
-                    "$temporaryFile. The temporary file is opened for writing without CREATE and " +
+                "Cannot copy the module jar of coordinate ${coordinate.gav} from $sourceDescription " +
+                    "to $temporaryFile. The temporary file is opened for writing without CREATE and " +
                     "without following links, so this also reports the case where that path stopped " +
                     "being the regular file this method created.",
                 failure
             )
         }
         temporaryFile.toFile().deleteOnExit()
-        return temporaryFile.toUri().toURL()
+        return temporaryFile
     }
 
-    /** Leg 2: the published coordinate in the local Maven repository. */
-    private fun repositoryArtifact(coordinate: Coordinate, repositoryRoot: Path?): URL? {
-        val jar = repositoryRoot?.let(coordinate::resolveIn) ?: return null
-        // Readability, not mere existence: a jar being written by a concurrent `publishToMavenLocal`
-        // is better reported as absent than handed to a classloader half-formed.
-        return if (Files.isRegularFile(jar) && Files.isReadable(jar)) jar.toUri().toURL() else null
+    /**
+     * Reads [jar] end to end and rejects it unless it is a usable module artifact.
+     *
+     * ### Two passes, because one of them cannot see what the other can
+     *
+     *  1. **`ZipFile`** parses the END record and the central directory. That is the structure a
+     *     `URLClassLoader` itself uses to find an entry, and it is the first thing truncation
+     *     destroys -- a file cut short reports "zip END header not found" here, before any entry is
+     *     read. It is also the cheap way to ask whether [PROVIDER_DESCRIPTOR_RESOURCE] is present.
+     *  2. **`ZipInputStream`**, draining every entry. This is the pass that matters for QA finding #7
+     *     and it is not optional: `ZipFile.getInputStream` does not verify CRCs, whereas
+     *     `ZipInputStream.closeEntry` does, so a bad-CRC entry -- precisely what survived being
+     *     copied out of an uberjar -- is invisible to the first pass and fatal in the second. The
+     *     entry being read is tracked so the failure names it.
+     *
+     * ### Why "declares no descriptor" is reported here rather than by `ServiceLoader`
+     *
+     * A jar with no `META-INF/services` entry and a jar whose bytes are rubbish look identical to
+     * `ServiceLoader`: both yield no providers. Separating them here means the message names the one
+     * that actually happened. A missing descriptor is a packaging fault in the module's own build
+     * (its `src/main/resources/META-INF/services/...` file, AAP 0.4.1) rather than a bad write, and
+     * the message says so.
+     *
+     * @throws ModuleArtifactCorruptException naming the coordinate, the location searched, the copy
+     *   read, the failing entry where one is known, and the republish command.
+     */
+    private fun validateArtifact(jar: Path, coordinate: Coordinate, key: String, location: String) {
+        val startedAt = System.nanoTime()
+
+        val declaresDescriptor: Boolean
+        val centralDirectoryEntries: Int
+        try {
+            ZipFile(jar.toFile()).use { archive ->
+                declaresDescriptor = archive.getEntry(PROVIDER_DESCRIPTOR_RESOURCE) != null
+                centralDirectoryEntries = archive.size()
+            }
+        } catch (unreadable: IOException) {
+            throw corruptArtifact(
+                coordinate = coordinate,
+                key = key,
+                location = location,
+                copy = jar,
+                detail = "its zip central directory cannot be read " +
+                    "(${unreadable.javaClass.name}: ${unreadable.message}). A truncated or " +
+                    "partially written file fails here first, because the central directory is " +
+                    "written last",
+                cause = unreadable,
+                // Exactly what a reader sees mid-publish, so this is the one shape worth re-reading.
+                mayBeAPublishInFlight = true,
+            )
+        }
+
+        var currentEntry = "(none read yet)"
+        var entriesRead = 0
+        try {
+            ZipInputStream(BufferedInputStream(Files.newInputStream(jar))).use { stream ->
+                val buffer = ByteArray(DRAIN_BUFFER_BYTES)
+                var entry = stream.nextEntry
+                while (entry != null) {
+                    currentEntry = entry.name
+                    // Drained rather than skipped: `skip` does not inflate, so it does not compute a
+                    // CRC, so it does not detect the corruption this pass exists to detect.
+                    var read = stream.read(buffer)
+                    while (read >= 0) {
+                        read = stream.read(buffer)
+                    }
+                    // The CRC comparison happens here, and nowhere else in the JDK's zip API.
+                    stream.closeEntry()
+                    entriesRead += 1
+                    entry = stream.nextEntry
+                }
+            }
+        } catch (unreadable: IOException) {
+            throw corruptArtifact(
+                coordinate = coordinate,
+                key = key,
+                location = location,
+                copy = jar,
+                detail = "entry \"$currentEntry\" cannot be read " +
+                    "(${unreadable.javaClass.name}: ${unreadable.message}) after $entriesRead of " +
+                    "$centralDirectoryEntries entries. Every entry is inflated so a CRC mismatch " +
+                    "surfaces here, naming the entry, instead of as a class that cannot be found",
+                cause = unreadable,
+                // A half-written entry reads exactly like a bad-CRC one, so this is retried too.
+                mayBeAPublishInFlight = true,
+            )
+        }
+
+        if (!declaresDescriptor) {
+            throw corruptArtifact(
+                coordinate = coordinate,
+                key = key,
+                location = location,
+                copy = jar,
+                detail = "it is a readable jar of $centralDirectoryEntries entries but declares no " +
+                    "$PROVIDER_DESCRIPTOR_RESOURCE, so no module handler can be discovered from it. " +
+                    "That is a packaging fault rather than a bad write: the module's own " +
+                    "src/main/resources/$PROVIDER_DESCRIPTOR_RESOURCE must name its " +
+                    "${ModuleHandler::class.java.simpleName} implementation, one class per line",
+                cause = null,
+                // A packaging fault, not a write in flight: it will declare none a second later too.
+                mayBeAPublishInFlight = false,
+            )
+        }
+
+        logger.log(
+            System.Logger.Level.DEBUG,
+            "Validated module \"$key\" (${coordinate.gav}): $entriesRead entries read from $jar in " +
+                "${(System.nanoTime() - startedAt) / NANOS_PER_MILLISECOND} ms",
+        )
     }
+
+    /** The one corruption message, so every leg reports the same facts in the same order. */
+    private fun corruptArtifact(
+        coordinate: Coordinate,
+        key: String,
+        location: String,
+        copy: Path,
+        detail: String,
+        cause: Throwable?,
+        mayBeAPublishInFlight: Boolean,
+    ): ModuleArtifactCorruptException =
+        ModuleArtifactCorruptException(
+            "The jar for module \"$key\" is present but unusable: $detail. Coordinate: " +
+                "${coordinate.gav}. Location searched: $location. Copy read: $copy. THIS IS A CORRUPT " +
+                "OR PARTIALLY WRITTEN ARTIFACT, NOT A MISSING PROVIDER -- the file was found where it " +
+                "was expected, and reporting it as \"no provider\" would point at the module's " +
+                "provider registration instead of at the bytes on disk. Republish the coordinate: " +
+                "`./bin/mage backend-publish` (cd backend && ./gradlew publishToMavenLocal), then " +
+                "retry. If a publish was running while this JVM read, the republish is also the fix: " +
+                "the version is a content hash, so the coordinate is rewritten with identical bytes. " +
+                "If the artifact came from a release uberjar the uberjar itself is bad and must be " +
+                "rebuilt with bin/build.sh.",
+            cause,
+            mayBeAPublishInFlight,
+        )
 
     /** A failed cleanup must not mask the failure that caused it, but must not be silent either. */
     private fun deleteQuietly(path: Path) {
@@ -899,15 +1421,24 @@ class ModuleClassLoader private constructor(
             ModuleClassLoader::class.java.classLoader ?: ClassLoader.getSystemClassLoader()
 
         /**
-         * Locates the jar serving [routePrefix]: the uberjar-embedded copy first, then the coordinate
-         * in the local Maven repository (`maven.repo.local`, else `~/.m2/repository`).
+         * Locates -- and validates -- the jar serving [routePrefix]: the uberjar-embedded copy first,
+         * then the coordinate in the local Maven repository (`maven.repo.local`, else
+         * `~/.m2/repository`).
          *
-         * Exposed separately from the loader so each leg can be tested on its own. Note that a
-         * NESTED embedded jar is extracted to a temporary file per call; a loader resolves once and
-         * so extracts once, whereas repeated direct calls extract repeatedly.
+         * Exposed separately from the loader so each leg can be tested on its own. The returned URL
+         * is a jar this JVM has opened and read end to end; for the nested-embedded and
+         * local-repository legs it is a private copy rather than the source, so what was validated
+         * and what gets loaded are the same file (QA findings #7 and #9).
+         *
+         * Repeated calls for one coordinate return the SAME copy: validation is cached on the source
+         * file's path, size and modification time, so an unchanged artifact is copied and read once
+         * per JVM while a republished one is revalidated. Before that cache existed each direct call
+         * extracted the nested jar again.
          *
          * @throws ModuleArtifactNotFoundException naming the coordinate, both locations searched and
          *   the manifest key.
+         * @throws ModuleArtifactCorruptException if the artifact is present but is not a readable jar
+         *   declaring the module SPI descriptor.
          */
         @JvmStatic
         fun locateModuleArtifact(routePrefix: String): URL = ModuleArtifactLocator.locate(routePrefix)

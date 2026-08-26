@@ -38,6 +38,28 @@ aliases.
 A JDK-21 installation is additionally useful — not for compiling, but for running Detekt. See
 [§2](#2-build-and-publish).
 
+### Verifying anything in a browser additionally needs the built frontend
+
+Nothing in this pilot depends on the frontend: the Gradle suites, both Clojure legs, `curl` against
+`/api/bookmark` and the OpenAPI gates all pass on a checkout that has never run a JS build. Loading a
+**page**, though, does — `resources/frontend_client/index.html` and `resources/frontend_client/app/dist/`
+are generated output, ignored by [`.gitignore`](../.gitignore), and
+`metabase.server.routes.index/load-template` resolves `index.html` as a classpath resource per request.
+Absent, every HTML route answers **HTTP 500** while `/api/health` and every `/api/*` route keep
+answering normally, which makes the failure easy to misread as a routing or module-loading defect. It
+is neither. Produce the artifacts once per checkout, before any browser or Cypress run:
+
+```bash
+CI=true bun install --frozen-lockfile   # pinned, non-interactive; package.json's own dependency set
+bun run build:cljs                      # shadow-cljs -> target/cljs_dev
+bun run build:js                        # rspack     -> resources/frontend_client/index.html + app/dist/
+```
+
+`build:js` consumes `build:cljs`'s output, so run them in that order. Neither has any relationship to
+`./bin/mage backend-publish` ([§2](#2-build-and-publish)), which produces the Kotlin artifacts and is
+required whether or not you ever load a page. An already-running instance needs no restart: the 500 is
+a failed per-request lookup rather than a cached one, so the next request serves the built entrypoint.
+
 ### Pinned versions
 
 Every third-party version this tree uses is declared once, in
@@ -174,15 +196,50 @@ building its basis — and it does that *before* any CI hook could run. And
 resolve **regardless of which arm of the rollback `if` is taken**; selecting the Clojure
 implementation does not make the artifact optional.
 
-Publication targets the local Maven repository — `~/.m2/repository`, or `maven.repo.local` when that
-system property is set. That is the *only* place the artifacts live, and no `:mvn/repos` entry is
-needed for them: tools.deps always consults the local Maven repository, and
-`metabase.compat.ModuleClassLoader` resolves the shaded bookmarks jar from the same location. Babashka
-consumes `-D` arguments itself, so pass system properties through `GRADLE_OPTS`:
+Publication targets the **local Maven repository**, and on an unconfigured machine that is
+`~/.m2/repository` for both halves of the handoff: tools.deps resolves the `clojure-compat` coordinate
+from there while building a basis — which is why no `:mvn/repos` entry is needed for it — and
+`metabase.compat.ModuleClassLoader` resolves the shaded bookmarks jar from there at runtime. **That
+default is the supported arrangement**, and it needs no flag, no environment variable and no argument.
+
+#### Publishing somewhere other than `~/.m2/repository`
+
+It can be done, but it is **not one switch**, and the switch that looks obvious is the one that does
+not work. Three consumers read three different things, and a custom repository only works when all
+three are set:
+
+| Consumer | What it reads | Command that was verified |
+| --- | --- | --- |
+| Gradle, publishing | the `maven.repo.local` **system property** | `GRADLE_OPTS=-Dmaven.repo.local="$M2" ./bin/mage backend-publish` — Babashka consumes `-D` arguments itself, so pass them through `GRADLE_OPTS` |
+| tools.deps, building a basis | **`:mvn/local-repo` in the deps map** — never a system property | `clojure -Sdeps '{:mvn/local-repo "…"}' -M:run`, or `export CLJ_CONFIG=…` pointing at a directory whose `deps.edn` is `{:mvn/local-repo "…"}` — that form applies to *every* `clojure` invocation, including the ones whose argv you do not control (`bin/test-agent`, `./bin/mage`, `bun run generate-openapi`). `CLJ_CONFIG` relocates the whole user config directory, so a personal `~/.clojure/deps.edn` stops applying; copy across anything you rely on |
+| `ModuleClassLoader`, at runtime | the `maven.repo.local` **system property**, in the server JVM | `clojure -J-Dmaven.repo.local="$M2" -M:run` |
+
+End to end, with `M2` pointing anywhere you like:
 
 ```bash
-GRADLE_OPTS=-Dmaven.repo.local=/tmp/m2 ./bin/mage backend-publish
+export M2=/path/to/m2 CLJ_CONFIG=/path/to/clj-config
+mkdir -p "$M2" "$CLJ_CONFIG" && printf '{:mvn/local-repo "%s"}\n' "$M2" > "$CLJ_CONFIG/deps.edn"
+
+GRADLE_OPTS=-Dmaven.repo.local="$M2" ./bin/mage backend-publish   # publishes into $M2
+clojure -J-Dmaven.repo.local="$M2" -M:run                         # basis from $M2 (CLJ_CONFIG), module from $M2 (-J-D)
 ```
+
+Two things a reader would otherwise assume, and neither holds:
+
+- **A Java system property does not redirect the basis.** `-J-Dmaven.repo.local=…` sets the property
+  *inside* the JVM tools.deps launches; the local repository it resolves *from* is decided before that,
+  and only `:mvn/local-repo` moves it. Point the property at a repository that holds the coordinate
+  while leaving `:mvn/local-repo` alone and resolution goes to Maven Central instead and fails with
+  `Could not find artifact metabase.backend:clojure-compat:jar:… in central`, which names neither the
+  property nor the reason. This was the earlier revision's advice and it was wrong.
+- **An isolated `HOME` is not a substitute.** On Linux the JVM takes `user.home` from the account's
+  passwd entry, not from `$HOME`, so `HOME=/somewhere clojure …` still resolves out of the real
+  `~/.m2/repository` — measured: with `HOME` overridden, `java -XshowSettings:properties` still reported
+  the account's own home and the resulting `-Spath` was rooted there.
+
+Because a fresh repository starts empty, the first project basis built against it re-downloads
+Metabase's entire dependency set. That cost, and the three levers, are why the default is what this
+document uses everywhere else.
 
 `./bin/dev-install` is deliberately **not** the hook: it prompts through `ask_yes_no` and on macOS can
 launch a GUI installer, so it cannot be a build step. CI publishes from
@@ -270,7 +327,10 @@ what produces a test that passes while proving nothing.
 `:clojure-compat:test` carries the boundary-facade parity matrix, the entry-point ABI and the
 classloader delegation table.
 
-The retained-Clojure half of that classpath is read out of `deps.edn` rather than restated:
+The retained-Clojure half of that classpath is read out of `deps.edn` rather than restated, by two
+tasks the build already schedules: `:module-verification:test` and its classpath gate depend on both,
+and every `Test` task in this build depends on the JVM-options one, so `check` runs both. **Neither
+has to be run by hand** — run them only to inspect or refresh their output:
 
 ```bash
 ./gradlew extractClojureClasspath  # -> build/clojure-classpath.txt, from clojure -A:dev:test:ee:ee-dev -Spath
@@ -290,28 +350,90 @@ Engine selection is by **JVM property**, not environment variable, matching the 
 `deps.edn`. Both `-D` and `-P` forms are accepted. With neither property present the tests run on the
 `:test` default, in-memory H2. **MariaDB is treated as MySQL throughout.**
 
+The two server legs below mirror the service containers `be-gradle-check` and
+`be-bookmarks-differential` declare in
+[`.github/workflows/backend.yml`](../.github/workflows/backend.yml) — the same **image pin**, the same
+database name and the same authentication — so a failure reproduces here rather than only on a runner.
+Start them with `docker run`; [`./bin/mage start-db` is deliberately not the recipe](#why-not-binmage-start-db).
+
 ```bash
 # H2 — the default, nothing to start
-./gradlew check
-
-# PostgreSQL
-./bin/mage start-db postgres latest
-cd backend && ./gradlew check \
-  -Dmb.db.type=postgres \
-  -Dmb.db.connection.uri="jdbc:postgresql://localhost:5433/metabase?user=metabase&password=password"
-
-# MySQL
-./bin/mage start-db mysql latest
-cd backend && ./gradlew check \
-  -Dmb.db.type=mysql \
-  -Dmb.db.connection.uri="jdbc:mysql://localhost:3309/metabase_test?user=root&password="
+cd backend && ./gradlew check
 ```
 
-**Quote the connection URI.** It contains `&`, which an unquoted shell reads as "run this in the
-background" — the command then appears to succeed while testing nothing.
+```bash
+# PostgreSQL — postgres:14-alpine, database mb_test, trust authentication: exactly be-gradle-check's service
+PGPORT=5432   # any free host port on your machine; 5432 only if nothing else already has it
+docker run -d --rm --name "mb-appdb-postgres-$USER" -p "$PGPORT:5432" \
+  -e POSTGRES_USER=mb_test -e POSTGRES_DB=mb_test -e POSTGRES_HOST_AUTH_METHOD=trust \
+  postgres:14-alpine
 
-`./bin/mage start-db` recreates its container from scratch: it runs `docker kill` and `docker rm`
-first. On a shared machine, check whether the container is already running before you invoke it.
+cd backend && ./gradlew --no-parallel --max-workers=1 check \
+  -Dmb.db.type=postgres \
+  -Dmb.db.connection.uri="jdbc:postgresql://localhost:$PGPORT/mb_test?user=mb_test"
+
+docker stop "mb-appdb-postgres-$USER"   # `--rm` above means stopping it also removes it
+```
+
+```bash
+# MySQL — mysql:8.0, never mysql:latest
+MYPORT=3306   # any free host port; MariaDB is treated as MySQL, so it needs no leg of its own
+docker run -d --rm --name "mb-appdb-mysql-$USER" -p "$MYPORT:3306" \
+  --tmpfs /var/lib/mysql:rw \
+  -e MYSQL_ALLOW_EMPTY_PASSWORD=true -e MYSQL_DATABASE=mb_test \
+  mysql:8.0
+
+cd backend && ./gradlew --no-parallel --max-workers=1 check \
+  -Dmb.db.type=mysql \
+  -Dmb.db.connection.uri="jdbc:mysql://localhost:$MYPORT/mb_test?user=root&password="
+
+docker stop "mb-appdb-mysql-$USER"
+```
+
+MySQL takes ten to thirty seconds to accept connections after `docker run` returns; `docker logs
+"mb-appdb-mysql-$USER"` ends with *ready for connections* when it is up. The `--tmpfs` is optional
+locally — it is what makes a full migration chain's ~90k fsyncs free, which is why CI uses it — and
+with `--rm` the data is disposable either way.
+
+Four details in those commands are load-bearing:
+
+- **The image tags are pinned — `postgres:14-alpine` and `mysql:8.0` — never `:latest`.** `latest` now
+  resolves to MySQL 26.x, which fails by flooding the log until the job is cancelled; `app-db.yml` had
+  to disable its own `mysql:latest` leg for exactly that, and the comment above `be-gradle-check`'s
+  `services:` block records it. A moving tag also means the engine you reproduce a failure on is not
+  the engine CI saw.
+- **Quote the connection URI.** It contains `&`, which an unquoted shell reads as "run this in the
+  background" — the command then appears to succeed while testing nothing.
+- **`--no-parallel --max-workers=1` on every non-H2 leg, and only there.** `gradle.properties` sets
+  `org.gradle.parallel=true`, so `:clojure-compat:test`, `:bookmarks:test` and
+  `:module-verification:test` otherwise run as three concurrent test JVMs. On H2 that is safe — the
+  `:test` alias supplies `-Dmb.db.in.memory=true`, so each JVM gets a private in-memory application
+  database. Against one external server all three share it and their fixtures collide: a duplicate
+  `permissions_group_id_object_key`, a `POST` that should have been denied returning a created row,
+  `GET /api/bookmark` listing `[]` for a bookmark another JVM had just removed. The failing names move
+  between runs, which is the signature of the contention rather than of a defect. The same two flags
+  are on both server legs of `be-gradle-check` for the same reason.
+- **A per-developer container name and a host port you own, with `--rm`.** Nothing here reuses a fixed
+  shared name, so no command in this section can take down a database somebody else is using, and the
+  container removes itself on `docker stop` rather than being left for the next run to collide with.
+  Only the port in `-p` and the port in the URI have to agree.
+
+#### Why not `./bin/mage start-db`?
+
+It exists — `./bin/mage start-db postgres latest`, `./bin/mage start-db mysql latest` — and it is
+deliberately **not** what this section uses, for two independent reasons:
+
+- **It is version-floating.** For an application database, `latest` is passed through as the literal
+  Docker tag, so it starts `postgres:latest` and `mysql:latest` — the exact tag the pinned CI services
+  avoid, and the one that now resolves to a MySQL major this repository has already had to disable.
+- **It is destructive.** It runs `docker kill` and `docker rm` against a **fixed** container name
+  (`mb-<engine>-<version>`) before starting, with no prompt. On a shared machine that removes whatever
+  is already running under that name, including another person's database mid-test.
+
+Its containers also differ from CI's in port, database and credentials — PostgreSQL on 5433 as
+`metabase`/`metabase`/`password`, MySQL on 3309 as `metabase_test`/`root` with an empty password — so a
+URI copied between the two recipes will not connect. It remains useful for exploratory work against a
+`deps.edn` `:db/*` alias; for reproducing a CI leg, use the commands above.
 
 ### The one Clojure file in this tree, and which Clojure gates reach it
 
@@ -344,16 +466,51 @@ under a module's `src` tree it is a **version-hash input**, so a reformat moves 
 coordinate and `deps.edn` has to be re-pinned
 ([§3](#3-versioning-and-the-depsedn-coordinate)).
 
-What kondo would say if it did lint the file is known rather than guessed. Run it yourself:
+What kondo would say if it did lint the file is known rather than guessed. Run it yourself — through
+`./bin/mage kondo` **with the path given explicitly**, which is the form that works from a clean
+checkout. That is not the gate: the gate form is `./bin/mage kondo` with no arguments, which walks
+`:kondo/all` and still never visits this file.
 
 ```bash
-clojure -M:kondo --lint backend/clojure-compat/src/test/resources/metabase/compat/test_bridge.clj
+./bin/mage kondo backend/clojure-compat/src/test/resources/metabase/compat/test_bridge.clj
 ```
 
-It reports **14 warnings, 0 errors** — every one the same `:metabase/modules … :uses` module-boundary
-warning, at lines 131–144, for requiring `api-keys`, `app-db`, `collections`,
-`initialization-status`, `permissions`, `premium-features`, `request`, `server`, `test` (four times)
-and `util` (twice) from a `metabase.compat.*` namespace. Those warnings are **correct and expected,
+It reports **14 warnings and 0 errors**, and exits **2** — clj-kondo's warnings-only status, not a
+failure:
+
+```text
+…/test_bridge.clj:131:5: warning: Module api-keys should not be used in the compat module. [:metabase/modules compat :uses]
+…
+…/test_bridge.clj:144:5: warning: Module util should not be used in the compat module. [:metabase/modules compat :uses]
+linting took 1182ms, errors: 0, warnings: 14
+```
+
+**A bare `clojure -M:kondo --lint …` on a clean checkout reports 14 *errors* as well**, and they say
+nothing about this file:
+
+```text
+…/test_bridge.clj:452:5: error: Error while loading hook for metabase.test/with-temp: Could not find namespace: hooks.toucan2.tools.with-temp.
+…/test_bridge.clj:452:34: error: Unresolved symbol: _
+linting took 2032ms, errors: 14, warnings: 14
+```
+
+with exit status 3. clj-kondo cannot expand `mt/with-temp` until the **hook configuration its
+dependencies ship** — here Toucan 2's `with-temp` hook — has been copied into `.clj-kondo/`. Without
+it each of the file's seven `mt/with-temp` forms yields two diagnostics: the hook fails to load, and
+the one symbol that form's binding vector introduces is then unresolved. Seven times two is the
+fourteen. `./bin/mage kondo` performs that copy as a side effect — `clojure -M:kondo --copy-configs
+--dependencies --lint "$(clojure -A:dev -Spath)" --skip-lint --parallel` — and remembers it by writing
+an md5 of `deps.edn` to `.clj-kondo/.deps.edn.md5sum`, so it costs about a minute the first time and
+nothing afterwards until `deps.edn` changes. Once it has run *once*, on any path, the bare
+`clojure -M:kondo --lint <file>` form gives the same 0 errors and 14 warnings. `.clj-kondo/` is
+git-ignored, so every fresh clone starts without the copied configs — which is why the same file can
+lint clean for one person and report fourteen errors for the next, and why the `mage` form is the one
+documented here.
+
+The 14 warnings themselves are every one the same `:metabase/modules … :uses` module-boundary warning,
+at lines 131–144, for requiring `api-keys`, `app-db`, `collections`, `initialization-status`,
+`permissions`, `premium-features`, `request`, `server`, `test` (four times) and `util` (twice) from a
+`metabase.compat.*` namespace. They are **correct and expected,
 not defects**: the module-boundary linter's whole purpose is to stop production code reaching across
 module lines, and this file's purpose is to reach across them — it composes the real
 `wrap-current-user-info` and `bind-current-user` middleware and the real permission-grant helpers so
@@ -392,9 +549,10 @@ than only in the Kotlin suite, because the engines differ exactly where the comp
 plain `ASC` the ordering join emits there. **Rollback is therefore verified on every build, on every
 engine, rather than assumed.**
 
-Under both settings the route resolves behind the same `+auth` wrapper and reports the same three
-paths and the same four operationIds — `get-api-bookmark`, `put-api-bookmark-ordering`,
-`post-api-bookmark-model-id` and `delete-api-bookmark-model-id`.
+Under both settings the route resolves behind the same `+auth` wrapper, passes through the same
+[route error boundary](#the-route-error-boundary), and reports the same three paths and the same four
+operationIds — `get-api-bookmark`, `put-api-bookmark-ordering`, `post-api-bookmark-model-id` and
+`delete-api-bookmark-model-id`.
 
 ---
 
@@ -409,6 +567,7 @@ pool.
 Jetty 12 + Ring stack  ->  session middleware (binds *current-user-id*)
                        ->  api_routes/routes.clj route-map
                        ->  +auth
+                       ->  RingEntryPoint.errorBoundary   (both implementations)
                        ->  RingEntryPoint      (clojure-compat, parent classpath)
                        ->  ScopeGuard          (per matched operation)
                        ->  Ring map -> HostRequest
@@ -416,6 +575,79 @@ Jetty 12 + Ring stack  ->  session middleware (binds *current-user-id*)
                        ->  BookmarkController -> BookmarkService -> Exposed repositories
                                                                \-> BoundaryFacade -> retained Clojure
 ```
+
+### The route error boundary
+
+`RingEntryPoint.errorBoundary` wraps **both** implementations, immediately inside `+auth`, on both
+arms of the rollback switch:
+
+```clojure
+"/bookmark" (+auth (if (= "clojure" (System/getProperty "mb.bookmarks.impl"))
+                     (RingEntryPoint/errorBoundary (->handler 'metabase.bookmarks.api) "/bookmark" "clojure")
+                     (RingEntryPoint/errorBoundary (RingEntryPoint/ringHandler "/bookmark") "/bookmark" "kotlin")))
+```
+
+It exists because an *unhandled* failure on this route disclosed too much to the client and too little
+to the operator. The retained `mw.exceptions/api-exception-response` falls to its last branch —
+`Throwable->map` merged with the whole ex-data — for any throwable that carries no `:status-code`, and
+`server.settings/hide-stacktraces` is off by default; measured on this route, that produced a
+19.5 KB body from the Kotlin implementation (stack trace, `via`, `cause`, the table name, the Exposed
+and PostgreSQL class names, the `jakarta.servlet` wrapper) and a 72 KB body from the retained one (the
+same, plus Toucan's `sql`, `args` and `uncompiled` and the `SQLException` chain). Meanwhile nothing
+logged the throwable at all: `mw.log/log-api-call` wraps only `respond` and sits *outside*
+`catch-api-exceptions`, so by the time it runs the throwable is already a response map.
+
+The retained middleware is the error path of every endpoint in the product and is deliberately
+untouched, so the boundary is scoped to this one route instead.
+
+**What it changes, and only this.** A 5xx entity is replaced; every response the endpoints' contract
+defines passes through byte-identical:
+
+| Outcome | What the boundary does |
+|---|---|
+| A raise or a synchronous throw carrying no `:status-code` | 500 with the generic entity below |
+| …carrying `:status-code 500` | the same |
+| …carrying a non-500 `:status-code` and no other ex-data | **passed through untouched** — the retained plain-text 400/403/404 |
+| …carrying a `:status-code` and a truthy `:errors` | **passed through untouched** — the retained validation envelope |
+| …carrying `org.eclipse.jetty.io.EofException` anywhere in its cause chain | **passed through untouched** — a client disconnect, which the retained middleware logs at INFO and answers 204 |
+| A response whose `:status` is ≥ 500 | the whole map replaced by the generic entity, keeping that status, so no header computed for the old entity survives |
+| Any other response, including `nil` | **passed through untouched** |
+
+The generic entity is exactly:
+
+```json
+{"message": "Something went wrong", "error_id": "3f6c1b2e-…"}
+```
+
+`"Something went wrong"` is verbatim the text the retained `hide-stacktraces` branch produces, so a
+client reading `body.message` reads it unchanged. `error_id` is a fresh UUID per failure and is the
+join key to the log.
+
+**What an operator greps for.** One ERROR record per failure, at logger
+**`metabase.compat.error-boundary`**, emitted through the host's own SLF4J/Log4j 2 provider (no second
+logging binding is introduced). It names the route prefix, the implementation (`clojure` or `kotlin`),
+the request method, the URI, the prefix-relative operation, the failure stage (`module-dispatch` for a
+raise or throw, `module-response` for a returned 5xx, `module-dispatch-after-response` for a failure
+that arrived too late to answer) and the same `error_id` the client was given, and it carries the
+original throwable so the stack trace is in the log and nowhere else. Deliberately absent: the query
+string, headers, the request body, the session key and any credential.
+
+```bash
+# everything the boundary refused to tell a client, for one reported error_id
+grep 'metabase.compat.error-boundary' metabase.log | grep 'error_id=<the id from the response>'
+```
+
+Two consequences are worth knowing. The sanitized message is not localized — `tru` is a macro Kotlin
+cannot invoke, and the one English string is the same one the retained suppressed branch emits. And
+because the boundary answers through `respond`, the retained
+`analytics/inc! :metabase-api/unhandled-errors` counter no longer fires for this route; the
+`middleware.log` request line still reports the 500 exactly as before.
+
+Coverage: `RingEntryPointTest` section 7 (classification, entity, logging, exactly-once, OpenAPI
+delegation) and `BookmarkDifferentialResponseTest` Region 16, which drives a real
+application-database failure and two differently disclosing injected failures through the full
+retained stack on both legs and requires one identical sanitized response and one protected record
+each.
 
 ### Why a child-first classloader
 
@@ -782,7 +1014,7 @@ reading rather than inferring it.
 | --- | --- | --- |
 | **C-3** — the "0 modifications outside `src/metabase/bookmarks/` and the new facade" gate | Read as **zero modifications to retained Clojure *behaviour*** outside those paths, measured against a ten-file allow-list, and reported as a **relaxation** rather than as the verbatim gate passing | The request itself mandates a new Kotlin tree, a Gradle build, CI green and a Spring-served route prefix — none achievable without touching files outside those paths. A contrary instruction would mean abandoning either the Gradle build or the CI-green requirement. |
 | **C-8** — a third boundary operation, against "exposing exactly" two | **Expose `checkAllowedContent`** | `check-allowed-content` runs on collection-bookmark create and surfaces a 400 *with a message*, so it cannot be folded into a Boolean permission result. Omitting it would silently drop an enterprise validation the current code enforces. |
-| **C-10** — the runtime accepts five `model` values, the committed OpenAPI artifact exposes four | **The Clojure source is the behavioural authority**: regeneration adds `"exploration"`, and the diff ships as a deliberate contract correction, **not** counted as a parity pass | The alternative is hand-editing a generated file so it disagrees with the code it describes. |
+| **C-10** — the runtime accepts five `model` values, the committed OpenAPI artifact exposed four | **The Clojure source is the behavioural authority**: regeneration adds `"exploration"`, and the diff ships as a deliberate contract correction, **not** counted as a parity pass. The committed artifact now carries the five-member enums, and the three `/api/bookmark` path objects regenerate byte-identically ([§15](#15-verification-status-of-the-commands-in-this-document)) | The alternative is hand-editing a generated file so it disagrees with the code it describes. |
 
 Two further decisions are recorded rather than left to be inferred. The **registry** requirement is
 read as governing the module's compile and runtime dependency graph, which is Maven Central only; the
@@ -854,14 +1086,25 @@ backend/
 You did not publish. Run `./bin/mage backend-publish`. The class is named in an `(:import …)` form in
 `routes.clj`, so it must resolve even when the rollback property selects the Clojure implementation.
 
-**`The retained-Clojure classpath resolved to zero entries`, from
-`Could not determine the dependencies of task ':module-verification:test'`**
-On a cold build tree the module reads the root task's output file while Gradle is still computing that
-task's dependencies. Produce it first, then re-run:
+**`The retained-Clojure classpath resolved to zero entries`**
+There is **no preparatory task to run by hand**: `cd backend && ./gradlew check`,
+`:module-verification:test` and `:module-verification:verifyTestRuntimeClasspath` all schedule the root
+`extractClojureClasspath` (and `extractClojureJvmOpts`) themselves, on a cold tree and on a cold project
+cache. `verifyRetainedClojureWiring` fails the build if that wiring is ever lost again, and the CI job
+carries a `--dry-run` cold-graph step against the same regression.
 
-```bash
-cd backend && ./gradlew extractClojureClasspath && ./gradlew check
-```
+So if you see this message, the extraction ran and produced an **empty** file. Look at
+`build/clojure-classpath.txt` and at what `clojure -A:dev:test:ee:ee-dev -Spath` prints from the
+repository root; the usual cause is an unpublished or stale `metabase.backend/clojure-compat`
+coordinate in `deps.edn`, which makes every `clojure` invocation fail (see the next entry).
+
+The message is a task-**execution** failure, from `:module-verification:verifyTestRuntimeClasspath` or
+from `:module-verification:test`. If you instead see it prefixed by `Could not determine the
+dependencies of task ':module-verification:test'`, the build script is older than this document: that
+form was a defect in which reading the classpath handle through a plain `provider { }` dropped the
+handle's `builtBy`, so nothing scheduled the extraction and the build could not start. Producing the
+file explicitly (`./gradlew extractClojureClasspath`) will unblock you in the meantime, but the wiring
+regression is what should be reported.
 
 **A `deps.edn` coordinate mismatch, or a CI hash-check failure**
 A `backend/` source changed, so the content hash moved. Re-publish and commit the rewritten
@@ -894,6 +1137,15 @@ and the `-x detekt` alternative.
 The connection URI was probably unquoted, so the shell split it at `&` and backgrounded the command.
 Quote it.
 
+**Every HTML route returns HTTP 500 `Failed to load template 'frontend_client/index.html'. Did you
+remember to build the Metabase frontend?`, while `/api/health` returns 200**
+The frontend was never built in this checkout. Neither symptom has anything to do with the bookmarks
+port: the message comes from `metabase.server.routes.index/load-template`, the missing resource is generated
+output that [`.gitignore`](../.gitignore) excludes, and `/api/bookmark` is unaffected — the split
+between a failing page and a healthy API is the signature of this and not of a route or classloader
+problem. Build the frontend as [§1](#1-prerequisites) sets out; the running instance serves the
+entrypoint on the next request, so no restart is needed.
+
 ---
 
 ## 15. Verification status of the commands in this document
@@ -908,22 +1160,48 @@ expected set, to see both the *unexpected artifact* and the *no longer resolves*
 `check` with the engine properties set. The output was confirmed to be JVM 25 bytecode (class-file
 major version 69) even when the daemon runs on JDK 21.
 
+The custom-local-repository form of [§2](#publishing-somewhere-other-than-m2repository) was measured
+rather than reasoned, because an earlier revision of this section stated a mechanism that does not
+work. All three levers were exercised against a repository outside `~/.m2`, using a probe coordinate
+published *only* there so the default repository could not rescue the experiment: the `GRADLE_OPTS`
+publish landed both artifacts in it; `-Sdeps '{:mvn/local-repo …}'` and a `$CLJ_CONFIG/deps.edn`
+carrying the same key each returned a `-Spath` rooted entirely in it, while the identical command
+without them failed with `Could not find artifact … in central`; `-J-Dmaven.repo.local` alone failed
+the same way, which is the claim that has been removed; and
+`ModuleClassLoader.locateModuleArtifact("/bookmark")` under `-Dmaven.repo.local` returned the shaded
+jar's `file:` URL from that repository, and under an empty one threw
+`ModuleArtifactNotFoundException` naming both search locations. The isolated-`HOME` alternative was
+tested and does **not** work: with `HOME` overridden the JVM still reported the account's real
+`user.home`, and resolution still came out of the real `~/.m2/repository`.
+
 The workflow changes in [`.github/workflows/backend.yml`](../.github/workflows/backend.yml) were
 validated statically, which is all a workflow file admits outside GitHub's runners: `actionlint`
 1.7.7, with and without `-shellcheck`, reports no diagnostic, and the argument vector each
 differential leg builds was simulated per engine to confirm the MySQL URI's `&` arrives as one
-argument rather than backgrounding the command.
+argument rather than backgrounding the command. The later *cold-graph guard* step is the one workflow
+command that was also run verbatim on this host: `rm -f build/clojure-classpath.txt
+build/clojure-jvm-opts.txt && ./gradlew --no-daemon --dry-run check` resolves the graph and schedules
+both extraction tasks, and the same command against the pre-fix build scripts fails, so the guard is
+known to bite rather than assumed to. `actionlint` 1.7.12 reports no diagnostic on the edited file.
 
 These are the exceptions, stated rather than implied:
 
 - **`gradlew.bat`** — committed for Windows parity and **not exercised here**; this host is Linux.
-- **`./bin/mage start-db postgres|mysql latest`** — **not run**. It executes `docker kill` and
-  `docker rm` before creating a container, and the containers on the verification host are shared with
-  other work. The engine-matrix invocations were instead verified against already-running PostgreSQL
-  and MySQL containers on the documented ports, and against a scratch database rather than the shared
-  default. The PostgreSQL and MySQL legs of `be-bookmarks-differential` were therefore **not executed
-  on this host**; they run on GitHub's runners against the service containers that job declares, and
-  what was verified here is the workflow definition and the command each leg builds.
+- **`./bin/mage start-db postgres|mysql latest`** — **not run**, for the reason
+  [§4](#why-not-binmage-start-db) now gives: it `docker kill`s and `docker rm`s a fixed container name
+  before starting, and the containers on the verification host are shared with other work. What was
+  run instead is the recipe §4 actually documents. Both `docker run` forms were executed verbatim
+  under a private container name on a private host port and then `docker stop`ped, and each was
+  confirmed to accept a connection **through the documented URI**, using the JDBC drivers this
+  repository already resolves: `postgres:14-alpine` answered as PostgreSQL 14.24 over
+  `jdbc:postgresql://localhost:<port>/mb_test?user=mb_test` (PostgreSQL JDBC 42.7.12), and `mysql:8.0`
+  answered as MySQL 8.0.46 over `jdbc:mysql://localhost:<port>/mb_test?user=root&password=` (MariaDB
+  Connector/J 2.7.10, which is what serves a `jdbc:mysql:` URI here). Both containers were removed
+  afterwards and no shared container was touched. `./gradlew check` with the two engine properties
+  pointed at *those* containers was not re-run for this revision, so the server legs of
+  `be-gradle-check` and `be-bookmarks-differential` remain verified as workflow definitions and as the
+  argument vector each leg builds, executed on GitHub's runners against the service containers those
+  jobs declare.
 - **`clojure -M:run` and `bin/test-agent`** — no server was booted and the Clojure suite was not run
   for this document. What was verified is the part that concerns this tree: that a Clojure invocation
   resolves the published facade from the local Maven repository, and that the route value under each
@@ -931,7 +1209,22 @@ These are the exceptions, stated rather than implied:
   paths and four operationIds.
 - **`bin/build.sh`** and the `META-INF/metabase-modules/` uberjar embedding — the release path is
   described from the design; a full release build was **not** run for this document.
-- **`bun run generate-openapi`** — **not run** here, because the committed artifact is independently
-  stale and regenerating it produces a large diff unrelated to this tree. The three paths and four
-  operationIds were verified directly instead, from the route value under both settings of the
-  rollback property.
+- **`bun run generate-openapi`** — run, and the diff **measured** rather than described, because the
+  committed artifact is stale for reasons that have nothing to do with this tree. Regeneration in this
+  checkout produces **586** path objects against the committed **516**: **78 added, 8 removed and 149
+  modified** — 235 path objects in all, and **every one of them is a non-bookmark path**. All three
+  `/api/bookmark` path objects regenerate **byte-identically** to what is committed, the
+  five-member `model` enum and the `orderings[].type` enum included, so the C-10 correction is already
+  in the committed file and no further bookmark change is pending.
+
+  The staleness is upstream and pre-existing: `.github/workflows/lint.yml` generates the spec and lints
+  it, but never diffs it against the committed copy, so drift accumulates without CI noticing. This
+  change set deliberately does **not** rewrite 235 other endpoints' documented contract to fix that —
+  it is not this pilot's artifact to move, and doing it here would bury the bookmark change in an
+  unreviewable diff. What this pilot does own is asserted instead: a step in
+  [`.github/workflows/backend.yml`](../.github/workflows/backend.yml) regenerates the spec and requires
+  the three `/api/bookmark` path objects to come back identical, so a change to the Kotlin route surface
+  that silently altered the published contract fails the build even while the rest of the artifact
+  stays as it is. Regeneration writes `resources/openapi/openapi.json` in place, so run it on a clean
+  working tree and expect those 235 unrelated path objects to appear in `git diff`; discard them unless
+  updating that artifact is the point of your change.

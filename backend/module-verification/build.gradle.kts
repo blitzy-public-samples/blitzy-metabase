@@ -357,23 +357,44 @@ dependencies {
 //    CLI call instead of breaking configuration of the whole `backend/` build; when the root handle
 //    is present the CLI is never invoked from here.
 //
-//    Everything below is LAZY: no value is computed while the build is being configured. The
-//    providers are queried at task execution time only.
+//    Everything below is LAZY: no value is computed while the build is being configured. That is not
+//    the same as "computed only at execution time", and the difference is what a cold `check` turns
+//    on. Gradle evaluates a plain `provider { }` while it computes the dependencies of the tasks that
+//    consume it -- it has to, to discover whether the value is itself buildable -- and at that moment
+//    no root-build task has run, so neither handle has been produced. The two consequences are
+//    honoured throughout this section: every coercion answers "nothing yet" instead of throwing, and
+//    both non-empty gates are asserted at EXECUTION time (in `verifyTestRuntimeClasspath`'s action
+//    and in `test`'s `doFirst`) rather than in a provider chain. `rootMachineryTasks` is what makes
+//    the execution-time value trustworthy: it carries the producing tasks of whatever handle shape
+//    the root publishes into both consumers.
 // ==================================================================================================
 
 /**
- * Asserts that a handle the root build exposes as a produced file actually exists by the time it is
- * read. Without this the failure is a bare `FileNotFoundException` with no indication that the real
- * problem is a missing task dependency.
+ * A handle the root build exposes as a produced file, or `null` when it has not been written yet.
+ *
+ * TOLERANT ON PURPOSE, and this is the correction of QA finding #1. Gradle materialises the file
+ * collections that make up `Test.classpath` while it is COMPUTING THAT TASK'S DEPENDENCIES, which is
+ * necessarily before the task that writes this file has run. A `require` here therefore aborted a
+ * cold `check`/`build` during configuration -- "Could not determine the dependencies of task
+ * ':module-verification:test'" -- with a message about an empty classpath rather than about the
+ * ordering that produced it, and the only way past it was to run `:extractClojureClasspath` by hand.
+ *
+ * So the shape assertions live at EXECUTION time instead (see `assertRetainedClojureHost`, called
+ * from `test`'s `doFirst` and from `verifyTestRuntimeClasspath`'s `doLast`): a legitimately cold tree
+ * configures cleanly, and a genuinely broken classpath still fails loudly with the same diagnostic.
+ * The absence is logged at INFO rather than swallowed, so `--info` shows which read came early.
  */
-fun requireProducedFile(file: File?, source: Any): File {
-    require(file != null && file.isFile) {
-        "The root build's retained-Clojure handle '$source' has not produced its output file yet " +
-            "(resolved to: $file). Whatever task writes it must run first; :module-verification wires " +
-            "every discovered root-machinery task into both `test` and `verifyTestRuntimeClasspath`, so " +
-            "a handle reached from anywhere else needs its own dependency."
-    }
-    return file
+fun producedFileOrNull(file: File?, source: Any): File? {
+    if (file != null && file.isFile) return file
+    logger.info(
+        "module-verification: the root build's retained-Clojure handle '{}' has not produced its " +
+            "output file yet (resolved to: {}). Treated as empty here; `test` and " +
+            "verifyTestRuntimeClasspath both depend on the producing task and assert the result at " +
+            "execution time.",
+        source,
+        file,
+    )
+    return null
 }
 
 /** Splits a `-Spath` style classpath string, resolving relative entries against the repository root. */
@@ -393,11 +414,22 @@ fun toFileList(handle: Any?): List<File> = when (handle) {
     null -> emptyList()
     // A TaskProvider is a Provider, so it arrives here as the Task it resolves to.
     is Provider<*> -> toFileList(handle.orNull)
-    is Task -> splitClasspath(requireProducedFile(handle.outputs.files.files.firstOrNull(), handle.path).readText())
+    is Task -> producedFileOrNull(handle.outputs.files.files.firstOrNull(), handle.path)
+        ?.let { produced -> splitClasspath(produced.readText()) }
+        ?: emptyList()
     is FileCollection -> handle.files.toList()
     is Directory -> listOf(handle.asFile)
-    is RegularFile -> splitClasspath(handle.asFile.readText())
-    is File -> if (handle.isFile) splitClasspath(handle.readText()) else listOf(handle)
+    is RegularFile -> toFileList(handle.asFile)
+    // A file whose CONTENT is the path-separator list, a directory that IS a classpath entry, or a
+    // path that does not exist yet -- which is an unwritten task output, never a classpath entry, so
+    // it must not be offered as one. Returning `listOf(handle)` for it (as this did) put the
+    // *classpath manifest file* on the classpath and hid the missing dependency behind a plausible
+    // single-entry result.
+    is File -> when {
+        handle.isFile -> splitClasspath(handle.readText())
+        handle.isDirectory -> listOf(handle)
+        else -> producedFileOrNull(handle, handle).let { emptyList() }
+    }
     is CharSequence -> splitClasspath(handle.toString())
     is Iterable<*> -> handle.flatMap { toFileList(it) }
     else -> splitClasspath(handle.toString())
@@ -412,9 +444,10 @@ fun toFileList(handle: Any?): List<File> = when (handle) {
 fun toStringList(handle: Any?): List<String> = when (handle) {
     null -> emptyList()
     is Provider<*> -> toStringList(handle.orNull)
-    is Task -> toStringList(requireProducedFile(handle.outputs.files.files.firstOrNull(), handle.path))
+    is Task -> toStringList(producedFileOrNull(handle.outputs.files.files.firstOrNull(), handle.path))
     is RegularFile -> toStringList(handle.asFile)
-    is File -> toStringList(requireProducedFile(handle, handle).readText())
+    is File -> producedFileOrNull(handle, handle)?.let { produced -> toStringList(produced.readText()) }
+        ?: emptyList()
     is FileCollection -> handle.files.flatMap { toStringList(it) }
     is Iterable<*> -> handle.flatMap { toStringList(it) }
     is CharSequence -> handle.lines().map(String::trim).filter(String::isNotEmpty)
@@ -422,23 +455,43 @@ fun toStringList(handle: Any?): List<String> = when (handle) {
     else -> listOf(handle.toString())
 }
 
-/** Root-build handles are looked up under these names, in order, before any fallback is considered. */
+/**
+ * Root-build handles are looked up under these names, in order, before any fallback is considered.
+ *
+ * The FIRST TWO names in each list are the ones `backend/build.gradle.kts` actually publishes
+ * (`retainedClojureClasspath`, a `FileCollection`; `retainedClojureClasspathFile` and
+ * `clojureJvmOptsFile`, both `Provider<RegularFile>`), and the `…File` spellings were missing from
+ * these lists -- which is the second half of QA finding #1: the JVM options silently took the
+ * Clojure-CLI-cache fallback below instead of the root task's output, so the same list was resolved
+ * twice per build by two different mechanisms. The remaining names are kept as tolerated synonyms,
+ * because the point of the discovery is that a naming difference degrades to a duplicated (still
+ * lazy, still cached) CLI call rather than breaking configuration of the whole `backend/` build.
+ */
 val classpathHandleNames = listOf(
-    "retainedClojureClasspath", "retainedClojureTestClasspath", "clojureTestClasspath",
-    "clojureClasspath", "mbRetainedClojureClasspath", "metabaseClojureClasspath",
+    "retainedClojureClasspath", "retainedClojureClasspathFile", "retainedClojureTestClasspath",
+    "clojureTestClasspath", "clojureClasspath", "mbRetainedClojureClasspath",
+    "metabaseClojureClasspath",
 )
 val classpathTaskNames = listOf(
-    "retainedClojureClasspath", "clojureTestClasspath", "clojureClasspath",
+    "extractClojureClasspath", "retainedClojureClasspath", "clojureTestClasspath", "clojureClasspath",
     "writeClojureClasspath", "generateClojureClasspath",
 )
 val jvmOptionHandleNames = listOf(
-    "retainedClojureJvmOptions", "retainedClojureJvmOpts", "clojureJvmOptions",
-    "clojureJvmOpts", "mbRetainedClojureJvmOpts", "metabaseClojureJvmOpts",
+    "clojureJvmOptsFile", "retainedClojureJvmOptionsFile", "retainedClojureJvmOptions",
+    "retainedClojureJvmOpts", "clojureJvmOptions", "clojureJvmOpts", "mbRetainedClojureJvmOpts",
+    "metabaseClojureJvmOpts",
 )
 val jvmOptionTaskNames = listOf(
-    "retainedClojureJvmOptions", "clojureJvmOptions", "clojureJvmOpts",
+    "extractClojureJvmOpts", "retainedClojureJvmOptions", "clojureJvmOptions", "clojureJvmOpts",
     "writeClojureJvmOptions", "generateClojureJvmOptions",
 )
+
+/**
+ * Handles the root build publishes for ORDERING ONLY: a producing task, or a list of them. They are
+ * consulted independently of which handle supplied a value, because a value handle does not always
+ * carry its producer -- and when it does not, nothing else would schedule the extraction.
+ */
+val machineryTaskHandleNames = listOf("retainedClojureMachineryTasks", "clojureExtractionTasks")
 
 fun rootExtraHandle(names: List<String>): Any? {
     val extra = rootProject.extensions.extraProperties
@@ -449,19 +502,99 @@ fun rootExtraHandle(names: List<String>): Any? {
 fun rootTaskHandle(names: List<String>): Task? = names.firstNotNullOfOrNull { rootProject.tasks.findByName(it) }
 
 /**
- * Tasks the root build owns that must run before anything here queries a retained-Clojure handle.
+ * Which classpath handle the root published and what type it is, as one printable string.
+ *
+ * Recorded because the type is load-bearing: a `FileCollection` carries its producing task with it
+ * and any other shape does not (QA finding #1). Read by section 9b's wiring guard and written into
+ * its report, so a future regression says which shape it saw rather than only that an edge is gone.
+ */
+val rootExtractionHandleShape: String = run {
+    val extra = rootProject.extensions.extraProperties
+    val name = classpathHandleNames.firstOrNull { extra.has(it) && extra.get(it) != null }
+    val handle = name?.let { extra.get(it) }
+    when {
+        handle == null -> "(no extra-property handle: a root task or the Clojure CLI fallback supplies it)"
+        handle is FileCollection -> "$name -> ${handle.javaClass.name} (FileCollection: carries its producer)"
+        else -> "$name -> ${handle.javaClass.name} (not a FileCollection: ordered by task path instead)"
+    }
+}
+
+/**
+ * The root-build tasks that WRITE the retained-Clojure handles, named by TASK PATH.
+ *
+ * This is the primary half of the QA finding #1 fix, and it is deliberately independent of the
+ * handles themselves. `backend/build.gradle.kts` publishes `retainedClojureClasspath` as a
+ * `FileCollection` carrying `.builtBy(extractClojureClasspath)`; that dependency survives only while
+ * the value stays a `FileCollection` (see `retainedClojureClasspathFiles` below, which keeps it as
+ * one for exactly that reason), and it never existed at all for the `Provider<RegularFile>` handles.
+ * Wiring by path means the ordering holds however the root chooses to expose the value -- a
+ * `FileCollection`, a `Provider`, a `String` or nothing at all.
+ *
+ * A path is used only when the root actually declares that task, so a rename degrades to the
+ * handle-derived dependency plus the CLI fallback instead of failing the build with
+ * "Task with path ':extractClojureClasspath' not found". The root project is fully evaluated before
+ * any subproject script runs, so this lookup is complete.
+ */
+val rootExtractionTaskPaths: List<String> =
+    (classpathTaskNames + jvmOptionTaskNames)
+        .distinct()
+        .filter { name -> rootProject.tasks.findByName(name) != null }
+        .map { name -> "${rootProject.path.removeSuffix(":")}:$name" }
+        .also { paths ->
+            if (paths.isEmpty()) {
+                logger.info(
+                    "module-verification: the root build declares none of {} / {}, so the " +
+                        "retained-Clojure host will be resolved through the Clojure CLI fallback.",
+                    classpathTaskNames,
+                    jvmOptionTaskNames,
+                )
+            } else {
+                logger.info("module-verification: retained-Clojure machinery wired by task path: {}", paths)
+            }
+        }
+
+/**
+ * Additional tasks discovered THROUGH a handle, when the handle is itself a task or a task provider.
  * Wired into BOTH `test` and `verifyTestRuntimeClasspath`, because the gate reads the classpath too.
  * Holds `Task` or `TaskProvider` values, both of which `dependsOn` accepts.
+ *
+ * Kept alongside [rootExtractionTaskPaths] rather than replaced by it: the two cover different
+ * shapes, and a handle whose producing task is NOT one of the names above still has to be ordered.
  */
 val rootMachineryTasks = mutableListOf<Any>()
 
-/** Records a task dependency when a discovered handle is (or resolves to) a task. */
+/**
+ * Records the producing-task dependency a discovered handle carries.
+ *
+ * Every shape the root build can publish has to be covered here, and this is the fix for the defect
+ * that stopped a cold `check`: the root publishes its classpath as a `FileCollection` built by
+ * `extractClojureClasspath`, that shape fell through to `else -> Unit`, so the `builtBy(…)` was
+ * dropped and NOTHING in this project's graph scheduled the extraction.
+ *   - `TaskProvider`/`Task`  -- `dependsOn` accepts both directly.
+ *   - `FileCollection`       -- a `Buildable`; `dependsOn` visits its build dependencies, which is
+ *                               where a `builtBy(…)` lives, and never reads its contents.
+ *   - any other `Provider`   -- a task-output provider (e.g. `task.flatMap { it.outputFile }`)
+ *                               carries its producer, and `files(…)` is what preserves it as a
+ *                               `Buildable` without evaluating the provider.
+ *   - `Iterable`             -- the ordering-only handle of `machineryTaskHandleNames` is a list.
+ */
 fun recordHandleDependency(handle: Any?) {
     when (handle) {
         is TaskProvider<*> -> rootMachineryTasks += handle
         is Task -> rootMachineryTasks += handle
+        // `add(…)`, not `+=`: a FileCollection is an Iterable<File>, so `+=` would resolve to
+        // `plus(Iterable)` and try to reassign a `val` with the collection's ENTRIES.
+        is FileCollection -> rootMachineryTasks.add(handle)
+        is Provider<*> -> rootMachineryTasks.add(files(handle))
+        is Iterable<*> -> handle.forEach { recordHandleDependency(it) }
         else -> Unit
     }
+}
+
+/** Every ordering constraint this project needs before a retained-Clojure handle is read. */
+fun Task.dependOnRetainedClojureMachinery() {
+    rootExtractionTaskPaths.forEach { path -> dependsOn(path) }
+    rootMachineryTasks.forEach { task -> dependsOn(task) }
 }
 
 val clojureExecutable: String = providers.gradleProperty("mb.backend.clojureExecutable").getOrElse("clojure")
@@ -477,6 +610,11 @@ fun clojureStdout(vararg cliArgs: String): Provider<String> =
         commandLine(listOf(clojureExecutable) + cliArgs)
     }.standardOutput.asText
 
+// Ordering first, and independently of any value: whatever the root publishes as its producing
+// tasks is recorded before a single handle is discovered, so BOTH extractions are scheduled even
+// when a value ends up coming from a differently named handle or from a fallback.
+recordHandleDependency(rootExtraHandle(machineryTaskHandleNames))
+
 val classpathFallbackOutput: Provider<String> = clojureStdout("-A:$retainedClojureAliases", "-Spath")
 val jvmOptionsLocatorOutput: Provider<String> = clojureStdout("-A:$jvmOptionAliases", "-Sverbose", "-Spath")
 val jvmOptionsForcedOutput: Provider<String> = clojureStdout("-Sforce", "-A:$jvmOptionAliases", "-Spath")
@@ -487,35 +625,86 @@ val jvmOptionsForcedOutput: Provider<String> = clojureStdout("-Sforce", "-A:$jvm
  * Supplies Clojure 1.12.3, Toucan 2, HoneySQL, next.jdbc, Liquibase, the Metabase `src`, `test`,
  * `test_config`, `test_resources` and enterprise trees, and the JDBC drivers -- every one at the
  * version `deps.edn` pins, without restating a single coordinate (AAP §0.2.4 "Additive build").
+ *
+ * ### A `FileCollection` where the root offers one -- the QA finding #1 fix
+ *
+ * `backend/build.gradle.kts` publishes this handle as `files(Callable).builtBy(extractClojureClasspath)`.
+ * That `builtBy` is a real task dependency, and it survives being composed into
+ * `files(…, retainedClojureClasspathFiles)` on `Test.classpath` -- but ONLY while the value is still
+ * a `FileCollection`. Wrapping it in `provider { toFileList(handle) }`, as this did, threw the
+ * dependency away and left Gradle resolving the provider (and its `require`) while it computed
+ * `:module-verification:test`'s dependencies, i.e. before anything could have written the file.
+ *
+ * So the root's collection is used AS a collection, the two other shapes are wrapped in a
+ * deliberately tolerant provider (empty until produced, never an exception), and the ordering is
+ * additionally guaranteed by task path in [rootExtractionTaskPaths]. Emptiness is asserted at
+ * execution time by [assertRetainedClojureHost].
  */
-val retainedClojureClasspath: Provider<List<File>> = run {
+val retainedClojureClasspathFiles: FileCollection = run {
     val extraHandle = rootExtraHandle(classpathHandleNames)
     val taskHandle = if (extraHandle == null) rootTaskHandle(classpathTaskNames) else null
     recordHandleDependency(extraHandle)
     if (taskHandle != null) rootMachineryTasks += taskHandle
     when {
-        extraHandle != null -> provider {
-            toFileList(extraHandle).also {
-                logger.info("module-verification: retained-Clojure classpath from the root build's extra property.")
+        // The shape the root actually publishes: keep it, so `.builtBy` reaches `Test.classpath`.
+        extraHandle is FileCollection -> extraHandle
+        extraHandle != null -> files(
+            provider {
+                toFileList(extraHandle).also {
+                    logger.info(
+                        "module-verification: retained-Clojure classpath from the root build's extra property."
+                    )
+                }
             }
-        }
-        taskHandle != null -> provider { toFileList(taskHandle.outputs.files.files.firstOrNull()) }
-        else -> provider {
-            logger.lifecycle(
-                "module-verification: the root build published no retained-Clojure classpath handle " +
-                    "(looked for extra properties $classpathHandleNames and tasks $classpathTaskNames); " +
-                    "invoking 'clojure -A:$retainedClojureAliases -Spath' directly."
-            )
-            splitClasspath(classpathFallbackOutput.get())
-        }
-    }.map { entries ->
-        require(entries.isNotEmpty()) {
-            "The retained-Clojure classpath resolved to zero entries. Element 1 of AAP §0.4.1 " +
-                "('the retained-Clojure classpath') is missing, so the Metabase test harness cannot load."
-        }
-        entries
+        )
+        taskHandle != null -> files(provider { toFileList(taskHandle.outputs.files.files.firstOrNull()) })
+        else -> files(
+            provider {
+                logger.lifecycle(
+                    "module-verification: the root build published no retained-Clojure classpath handle " +
+                        "(looked for extra properties $classpathHandleNames and tasks $classpathTaskNames); " +
+                        "invoking 'clojure -A:$retainedClojureAliases -Spath' directly."
+                )
+                splitClasspath(classpathFallbackOutput.get())
+            }
+        )
     }
 }
+
+/** The same element as an ordered list, for the report and the execution-time assertions. */
+val retainedClojureClasspath: Provider<List<File>> = provider { retainedClojureClasspathFiles.files.toList() }
+
+/**
+ * The AAP §0.4.1 gate on element 1, as a message rather than as a `.map { require(…) }` on the
+ * provider above.
+ *
+ * The gate itself is legitimate and is asserted twice below -- in `verifyTestRuntimeClasspath`'s
+ * action and in `test`'s `doFirst`. What it must NOT do is assert while Gradle computes the task
+ * graph, which is what a `require` inside the provider chain did: `Test.classpath` is built from
+ * this provider, Gradle evaluates the provider to work out that task's dependencies, and the
+ * extraction has by definition not run at that point. The build then failed with "Could not
+ * determine the dependencies of task ':module-verification:test'" and no task ever ran -- a cold
+ * `check` could not start. Asserting at execution time keeps the gate and loses the deadlock.
+ */
+val retainedClasspathMissingMessage =
+    "The retained-Clojure classpath resolved to zero entries. Element 1 of AAP §0.4.1 " +
+        "('the retained-Clojure classpath') is missing, so the Metabase test harness cannot load. " +
+        "The root build writes it with `extractClojureClasspath`; :module-verification wires every " +
+        "discovered root-machinery task into both `test` and `verifyTestRuntimeClasspath`, so an empty " +
+        "result here means the extraction produced nothing rather than that it was not scheduled."
+
+/**
+ * The AAP §0.9.1.2 gate on the JVM options, kept as a value beside the classpath message above and
+ * asserted at execution time for the same reason: a handle read while dependencies are being
+ * computed has not been produced yet, so a throw there stops the build before any task can produce
+ * it.
+ */
+val retainedJvmOptionsMissingMessage =
+    "The retained-Clojure :jvm-opts resolved to an empty list. AAP §0.9.1.2 requires the " +
+        "combined ':dev' then ':test' options be applied verbatim -- timezone, encoding and locale " +
+        "are exactly what the timestamp and error-body parity of AAP §0.10.2 measures. The root build " +
+        "writes them with `extractClojureJvmOpts`, which is one of the root-machinery tasks this " +
+        "project depends on, so an empty result means the extraction produced nothing."
 
 /**
  * The combined `:dev` then `:test` `:jvm-opts`, verbatim and in alias order.
@@ -564,14 +753,45 @@ val retainedClojureJvmOptions: Provider<List<String>> = run {
             }
             toStringList(jvmFile)
         }
-    }.map { options ->
-        require(options.isNotEmpty()) {
-            "The retained-Clojure :jvm-opts resolved to an empty list. AAP §0.9.1.2 requires the " +
-                "combined ':dev' then ':test' options be applied verbatim -- timezone, encoding and locale " +
-                "are exactly what the timestamp and error-body parity of AAP §0.10.2 measures."
-        }
-        options
     }
+}
+
+/**
+ * The execution-time shape assertions for the retained-Clojure test host.
+ *
+ * These are the checks that used to sit inside the providers above, where they aborted a cold
+ * `check`/`build` during dependency computation (QA finding #1). Moved here they run once the
+ * producing tasks have -- `test`'s `doFirst` and `verifyTestRuntimeClasspath`'s `doLast` both call
+ * this -- so an unprepared workspace bootstraps itself while a genuinely broken classpath still
+ * fails, with the same diagnostics and one added line naming the ordering that should have prevented
+ * it.
+ */
+fun assertRetainedClojureHost(context: String) {
+    val wiring = if (rootExtractionTaskPaths.isEmpty()) {
+        "No root extraction task was discovered, so the Clojure CLI fallback in this script produced " +
+            "it; check that 'clojure' is on PATH and that the backend artifacts are published " +
+            "(./gradlew publishToMavenLocal, or ./bin/mage backend-publish)."
+    } else {
+        "$context depends on ${rootExtractionTaskPaths.joinToString()}, which must have run first."
+    }
+    val entries = retainedClojureClasspathFiles.files
+    check(entries.isNotEmpty()) {
+        "The retained-Clojure classpath resolved to zero entries. Element 1 of AAP §0.4.1 " +
+            "('the retained-Clojure classpath') is missing, so the Metabase test harness cannot load. " +
+            wiring
+    }
+    val options = retainedClojureJvmOptions.get()
+    check(options.isNotEmpty()) {
+        "The retained-Clojure :jvm-opts resolved to an empty list. AAP §0.9.1.2 requires the " +
+            "combined ':dev' then ':test' options be applied verbatim -- timezone, encoding and locale " +
+            "are exactly what the timestamp and error-body parity of AAP §0.10.2 measures. " + wiring
+    }
+    logger.info(
+        "module-verification: {} sees {} retained-Clojure classpath entries and {} JVM option(s).",
+        context,
+        entries.size,
+        options.size,
+    )
 }
 
 /**
@@ -742,18 +962,32 @@ val verifyTestRuntimeClasspath = tasks.register("verifyTestRuntimeClasspath") {
 
     val gradleManagedClasspath: FileCollection = configurations.getByName("testRuntimeClasspath")
     val retainedEntries = retainedClojureClasspath
+    val retainedClasspathMissing = retainedClasspathMissingMessage
     val bridgeRoot = testBridgeResourceRoot.asFile
     val bridgeFile = testBridgeFile
     val reportFile = classpathReportFile
 
     inputs.files(gradleManagedClasspath).withPropertyName("gradleManagedTestRuntimeClasspath")
+    // The retained-Clojure classpath is an input too -- as its PATH LIST, not as its contents. It has
+    // to be one, or this gate reports UP-TO-DATE while the thing it gates has changed, and the
+    // element-1 assertion below is never reached (observed: emptying build/clojure-classpath.txt left
+    // the task up-to-date and the build green). `inputs.files(…)` would instead snapshot the whole
+    // retained tree -- Metabase's `src`, `test`, `test_resources` and enterprise DIRECTORIES are
+    // entries on this classpath -- for no gain: every assertion here is about which entries are
+    // present, never about what is inside them.
+    inputs.property("retainedClojureClasspath", retainedEntries.map { entries -> entries.map(File::getAbsolutePath) })
     outputs.file(reportFile)
 
     // The gate reads the retained-Clojure classpath for its report and its positive assertions, so it
-    // needs the same root-build machinery the test task does.
-    rootMachineryTasks.forEach { dependsOn(it) }
+    // needs the same root-build machinery the test task does -- by task PATH first (QA finding #1),
+    // so the ordering does not depend on the runtime type of whatever handle the root published.
+    dependOnRetainedClojureMachinery()
 
     doLast {
+        // Execution-time, because a cold tree has not written the classpath file at configuration
+        // time and must not be required to (QA finding #1).
+        assertRetainedClojureHost("verifyTestRuntimeClasspath")
+
         val gradleManaged = gradleManagedClasspath.files.toList()
         val retained = retainedEntries.get()
 
@@ -806,6 +1040,12 @@ val verifyTestRuntimeClasspath = tasks.register("verifyTestRuntimeClasspath") {
         }
 
         // ---- positive assertions: the three elements that MUST be present ----
+        // Element 1's non-empty gate lives HERE (and in `test`'s doFirst), not in the provider that
+        // supplies it -- see `retainedClasspathMissingMessage`. This task runs before `test`, so it
+        // is the first place a genuinely empty extraction is reported.
+        if (retained.isEmpty()) {
+            violations += "[empty retained-Clojure classpath] \n    $retainedClasspathMissing"
+        }
         if (gradleManaged.none { it.path.contains("clojure-compat") }) {
             violations += "[missing clojure-compat] \n    " +
                 "AAP §0.4.4 requires `metabase.compat.**` to be parent-visible so both loaders resolve " +
@@ -874,8 +1114,18 @@ tasks.named<Test>("test") {
     dependsOn(shadowJarTaskPath)
     dependsOn("$bookmarksProjectPath:publishToMavenLocal")
     dependsOn(":clojure-compat:publishToMavenLocal")
-    // Whatever root-build task produced the retained-Clojure handles, if any.
-    rootMachineryTasks.forEach { dependsOn(it) }
+    // The retained-Clojure machinery: the root extraction tasks by PATH, plus whatever task a
+    // discovered handle resolves to. Wiring by path is the primary fix for QA finding #1 -- the
+    // `FileCollection` handle's own `.builtBy` is preserved as well (section 6), but the ordering
+    // must not depend on which shape the root chose to publish.
+    dependOnRetainedClojureMachinery()
+
+    // Both gates of section 6, asserted at execution time. Captured as locals so the task action
+    // holds the values and the messages rather than the script.
+    val retainedEntriesForGate = retainedClojureClasspath
+    val retainedJvmOptionsForGate = retainedClojureJvmOptions
+    val retainedClasspathMissing = retainedClasspathMissingMessage
+    val retainedJvmOptionsMissing = retainedJvmOptionsMissingMessage
 
     // ---------------------------------------------------------------------------------------------
     // The composed classpath, in this order and for these reasons:
@@ -892,7 +1142,10 @@ tasks.named<Test>("test") {
         sourceSetContainer.getByName("test").output,
         configurations.getByName("testRuntimeClasspath"),
         testBridgeResourceRoot,
-        retainedClojureClasspath,
+        // The root build's `FileCollection`, kept as one so its `.builtBy(extractClojureClasspath)`
+        // reaches this task's dependency graph instead of being flattened into a plain list of files
+        // (QA finding #1).
+        retainedClojureClasspathFiles,
     )
 
     // The test JVM runs from the REPOSITORY ROOT, exactly as `clojure -X:dev:test` does, and not from
@@ -962,6 +1215,15 @@ tasks.named<Test>("test") {
     }
 
     doFirst {
+        // The shape assertions for element 1 and for the JVM options, at EXECUTION time -- the
+        // producing tasks are dependencies of this one, so by here they have run (QA finding #1).
+        assertRetainedClojureHost("the :module-verification:test task")
+        // The same two gates stated directly on the values this task captured. A test JVM started
+        // with an empty harness classpath, or without deps.edn's timezone, encoding and locale
+        // settings, would not fail -- it would report a green run over a harness that never loaded,
+        // which is the outcome these gates exist to stop.
+        require(retainedEntriesForGate.get().isNotEmpty()) { retainedClasspathMissing }
+        require(retainedJvmOptionsForGate.get().isNotEmpty()) { retainedJvmOptionsMissing }
         verificationArtifactsDir.get().asFile.mkdirs()
         logger.lifecycle(
             "module-verification: shaded artifact : " + shadedBookmarksJar.get().absolutePath + "\n" +
@@ -971,6 +1233,122 @@ tasks.named<Test>("test") {
         )
     }
 }
+
+// ==================================================================================================
+// 9b. The wiring guard for QA finding #1: assert the DEPENDENCY GRAPH, not a second build.
+//
+//     The defect this guards against is not a wrong value -- it is a missing edge. Cold `check`
+//     aborted because `Test.classpath` carried the retained-Clojure entries WITHOUT carrying a
+//     dependency on the task that writes them, so Gradle resolved the value while computing that
+//     task's dependencies and got nothing.
+//
+//     A Gradle TestKit harness would catch it by running a whole nested build inside `check` -- a
+//     second Gradle invocation, a second daemon and a second dependency download on a 4-core CI
+//     runner, to re-discover something the graph already states. CI's runner is always cold, so
+//     `be-gradle-check`'s bare `./gradlew --no-daemon check` IS the fresh-workspace test; this task
+//     is the cheap unit that says WHICH edge is missing when that one goes red, and it costs a few
+//     milliseconds.
+//
+//     Everything asserted is captured at configuration time as plain strings, so the task action
+//     touches no `Task` object and the build stays configuration-cache clean.
+// ==================================================================================================
+
+/** The declared `dependsOn` entries of a task, as paths where they name one. */
+fun declaredDependencyPaths(task: Task): List<String> =
+    task.dependsOn.map { declared ->
+        when (declared) {
+            is Task -> declared.path
+            is TaskProvider<*> -> "${project.path}:${declared.name}"
+            else -> declared.toString()
+        }
+    }
+
+/** The tasks a file collection says must run before its contents are correct. */
+fun buildDependencyPaths(collection: FileCollection?): List<String> =
+    collection?.buildDependencies?.getDependencies(null)?.map { it.path }?.sorted().orEmpty()
+
+val wiringReportFile = layout.buildDirectory.file("reports/module-verification/retained-clojure-wiring.txt")
+
+val verifyRetainedClojureWiring = tasks.register("verifyRetainedClojureWiring") {
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    description = "Asserts that `test` and `verifyTestRuntimeClasspath` depend on the root build's " +
+        "retained-Clojure extraction tasks, and that Test.classpath carries that dependency, so a " +
+        "cold `check` cannot regress into resolving the classpath before it is written."
+
+    // ---- captured at configuration time, as data ----
+    val expectedPaths = rootExtractionTaskPaths
+    val classpathHandleShape = rootExtractionHandleShape
+    val handleBuildDependencies = buildDependencyPaths(rootExtraHandle(classpathHandleNames) as? FileCollection)
+    val testTask = tasks.named<Test>("test").get()
+    val testDeclared = declaredDependencyPaths(testTask)
+    val testClasspathDependencies = buildDependencyPaths(testTask.classpath)
+    val gateDeclared = declaredDependencyPaths(verifyTestRuntimeClasspath.get())
+    val reportFile = wiringReportFile
+
+    outputs.file(reportFile)
+
+    doLast {
+        val report = buildString {
+            appendLine("# :module-verification retained-Clojure wiring (QA finding #1)")
+            appendLine("root extraction tasks discovered : ${expectedPaths.ifEmpty { listOf("(none)") }}")
+            appendLine("root classpath handle shape      : $classpathHandleShape")
+            appendLine("handle build dependencies        : ${handleBuildDependencies.ifEmpty { listOf("(none)") }}")
+            appendLine("test dependsOn                   : $testDeclared")
+            appendLine("test classpath build dependencies: $testClasspathDependencies")
+            appendLine("gate dependsOn                   : $gateDeclared")
+        }
+        reportFile.get().asFile.also { it.parentFile.mkdirs() }.writeText(report)
+
+        if (expectedPaths.isEmpty()) {
+            // A legitimate configuration: this project then resolves the host through the Clojure
+            // CLI fallback in section 6, which needs no ordering because it shells out itself.
+            logger.warn(
+                "module-verification: the root build declares no retained-Clojure extraction task, so " +
+                    "the CLI fallback is in use and there is no ordering edge to assert. Report: " +
+                    "${reportFile.get().asFile}"
+            )
+            return@doLast
+        }
+
+        val missing = mutableListOf<String>()
+        expectedPaths.forEach { path ->
+            if (path !in testDeclared) missing += "`test` does not depend on $path"
+            if (path !in gateDeclared) missing += "`verifyTestRuntimeClasspath` does not depend on $path"
+        }
+        // The edge that actually broke: the classpath's own build dependency. `Test.classpath` is an
+        // @InputFiles property, so Gradle materialises it while computing this task's dependencies --
+        // if the collection does not declare its producer, that resolution happens before the file
+        // exists and the build fails during configuration with a message about an empty classpath.
+        if (testClasspathDependencies.none { it in expectedPaths }) {
+            missing += "Test.classpath declares none of $expectedPaths as a build dependency " +
+                "(it declares: ${testClasspathDependencies.ifEmpty { listOf("(none)") }}). The root " +
+                "publishes the classpath as a FileCollection carrying `.builtBy`; keep it a " +
+                "FileCollection when composing it into `files(...)` -- flattening it to a list of " +
+                "Files throws that dependency away, which is exactly QA finding #1."
+        }
+
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                buildString {
+                    appendLine(
+                        "The retained-Clojure test host is not ordered after the task that produces it, so a " +
+                            "cold `./gradlew check` in a fresh checkout will fail during configuration " +
+                            "(\"Could not determine the dependencies of task ':module-verification:test'\")."
+                    )
+                    appendLine("Wiring report: ${reportFile.get().asFile}")
+                    appendLine()
+                    missing.forEach { appendLine("  - $it") }
+                }
+            )
+        }
+        logger.lifecycle(
+            "module-verification: retained-Clojure wiring verified -- test and verifyTestRuntimeClasspath " +
+                "both depend on ${expectedPaths.joinToString()}, and Test.classpath carries it."
+        )
+    }
+}
+
+tasks.named(LifecycleBasePlugin.CHECK_TASK_NAME) { dependsOn(verifyRetainedClojureWiring) }
 
 // ==================================================================================================
 // 10. The harness contract this module ENABLES. Nothing here is work for this file -- it is recorded

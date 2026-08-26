@@ -118,6 +118,29 @@ dependencies {
     // it holds the seam invariants that actually matter unchanged: no Spring, no servlet API, no
     // Jackson and no Exposed reach the parent classpath.
     //
+    // MEASURED, not predicted. QA finding #3 asked whether AAP 0.6.5's stdlib-only contribution is
+    // achievable, so the dependency was removed, republished and booted rather than argued about:
+    //
+    //   clojure -Sdeps '{:deps {metabase.backend/clojure-compat {:mvn/version "<no-reflect>"}}}' -M:run
+    //   -> POST /api/setup 200, then GET /api/bookmark -> HTTP 500, and in the server log
+    //      "Exception encountered during context initialization - cancelling refresh attempt:
+    //       kotlin.jvm.KotlinReflectionNotSupportedError", thrown at
+    //         kotlin.jvm.internal.ClassReference.getMembers            <- PARENT loader
+    //         metabase-module:/bookmark//kotlin.reflect.full.KClasses.getFunctions
+    //         metabase-module:/bookmark//org.springframework.core.MethodParameter$KotlinDelegate
+    //           .getGenericReturnType
+    //         ... OnBeanCondition -> ConfigurationClassPostProcessor -> context refresh
+    //
+    // The frame prefixes are the proof of the mechanism described above: `KClasses` resolves in the
+    // CHILD (`metabase-module:/bookmark//`) out of the shaded jar, while `ClassReference` -- the
+    // stdlib type that decides whether reflection is available -- is the PARENT's, and it is the
+    // parent's answer that governs. Restoring this line and republishing turns the same request into
+    // HTTP 200: `GET /api/bookmark` returns `[]`, `POST /api/bookmark/collection/2` returns the raw
+    // inserted row `{"id":1,"user_id":1,"collection_id":2,"created_at":"..."}` and the following GET
+    // returns the normalised `{"id":"collection-2","type":"collection",...}`, i.e. the Kotlin path.
+    // So this is a DOCUMENTED DIVERGENCE from AAP 0.6.5's two-jar expectation with runtime evidence
+    // behind it, not an unexamined extra dependency.
+    //
     // This publication's closure is consequently FOUR jars, not the two AAP 0.6.5 anticipated:
     // this one, kotlin-stdlib 2.3.20, kotlin-reflect 2.3.20, and `org.jetbrains:annotations:13.0`
     // -- kotlin-stdlib's own single transitive dependency, a `@NotNull`/`@Nullable` annotation jar
@@ -297,8 +320,13 @@ sourceSets.named("main") {
 //     `org.jetbrains.kotlin:kotlin-reflect:2.3.20` -- the two `api` declarations above, and nothing
 //     else (verified on the published artifact: `compileOnly` Clojure is absent, and the Kotlin
 //     plugin's own implicit stdlib does not produce a second, runtime-scoped entry). That is the
-//     AAP 0.6.2 pin evidence. The `<dependencyManagement>` block the root build's `strictly`
-//     constraints add alongside it manages versions without contributing an artifact;
+//     AAP 0.6.2 pin evidence. It carries NO `<dependencyManagement>` block and no dependency
+//     constraints in its Gradle Module Metadata either: the root build's Kotlin `strictly` pins
+//     live on the `kotlinRuntimePins` dependency-scope bucket that only the four resolvable
+//     classpaths extend, so they bind resolution without entering any published variant, and
+//     `verifyPublishedPomShape` measures that on the generated POM and `module.json` rather than
+//     trusting this comment (QA finding #3: the pins previously sat on publishable buckets, and
+//     Gradle copied all ten of them into the published POM as managed versions);
 //   * it carries a licence block. `bin/build/src/build.clj`'s `build-licenses!` creates its basis
 //     from the BARE `deps.edn` with no aliases, runs `license/generate`, and reports every artifact
 //     that lands in `without-license` as an error; AAP 0.10.3 requires that neither internal GAV

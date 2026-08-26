@@ -57,18 +57,48 @@
  * the delegate and is not `AutoCloseable`: the pool belongs to the host, which created it
  * and will dispose of it.
  *
- * The borrowed-connection wrapper below is not an exception to any of that. It holds
- * nothing across calls, is created fresh per acquisition, and exists to *decline* the seven
- * lifecycle calls that would disturb a transaction the host owns -- which is the opposite of
- * managing one.
+ * The two connection wrappers below are not exceptions to any of that. Both are created
+ * fresh per acquisition and neither survives it. The borrowed-connection wrapper exists to
+ * *decline* the seven lifecycle calls that would disturb a transaction the host owns --
+ * which is the opposite of managing one. The call-counting wrapper exists to *report* each
+ * statement execution to the counter the host's request log already maintains, and changes
+ * no behaviour at all: it forwards every member, adds no state to the connection, and its
+ * only effect outside itself is one increment of a Clojure atom the host owns.
+ *
+ * WHY A CONNECTION THIS THIN COUNTS STATEMENTS AT ALL
+ * -------------------------------------------------------------------------------------
+ * Because otherwise nobody does, and the host's own operational log says so out loud.
+ * `metabase.server.middleware.log/log-api-call` wraps every API request in
+ * `toucan2.execute/with-call-count` (`src/metabase/server/middleware/log.clj:217-238`,
+ * mounted at `src/metabase/server/handler.clj:86`) and prints
+ * `"%.0fms (%s DB calls)"` for it (`:49-55`). The count comes from a dynamic Var --
+ * `*call-count-thunk*` in `toucan2.pipeline`, bound per request to a 0-arity function that
+ * increments an atom (`toucan2/execute.clj:104-112`) -- which toucan invokes once per query
+ * from its own execution pipeline (`toucan2/pipeline.clj:57-62`). A ported module issues its
+ * statements through Exposed and never enters that pipeline, so before this wrapper existed
+ * the host logged `GET /api/bookmark 200 3ms (0 DB calls)` for a request that had just run a
+ * five-branch union -- and `(0 DB calls)` for a 1,000-row ordering replacement against the
+ * retained implementation's 1,001. That is an operational regression rather than a cosmetic
+ * one: the number is what an incident responder reads to tell a slow query from a slow
+ * request, and a zero that means "not measured" is worse than no number at all.
+ *
+ * The wrapper therefore invokes the SAME thunk toucan invokes, on the SAME request thread,
+ * at the same granularity: once per statement execution, and once per batch entry for a
+ * batch. It does not maintain a counter of its own, expose one, or log anything -- it feeds
+ * the host's counter and nothing else, so one request's `(N DB calls)` is the sum of the
+ * retained work and the ported work exactly as it would be if the ported work were retained.
  */
 
 package metabase.compat
 
 import java.io.PrintWriter
+import java.sql.CallableStatement
 import java.sql.Connection
+import java.sql.PreparedStatement
+import java.sql.ResultSet
 import java.sql.SQLException
 import java.sql.SQLFeatureNotSupportedException
+import java.sql.Statement
 import java.util.logging.Logger
 import javax.sql.DataSource
 
@@ -159,6 +189,18 @@ import javax.sql.DataSource
  * first principles because this module has no Spring on its classpath and must not acquire
  * one. The guarantee is about the calls a borrower makes on a connection it believes it owns
  * -- it is not a security boundary, and `unwrap` delegates like every other member.
+ *
+ * ### Every connection is also counted, and that is the host's number, not this class's
+ *
+ * Both branches hand the connection out inside a [CallCountingConnection], which invokes the
+ * host's own per-request DB-call thunk once for each statement executed on it -- and once per
+ * batch entry for a batch. The file header records why: the host's request log prints
+ * `(N DB calls)` from a counter toucan maintains, and a ported module that never enters
+ * toucan's pipeline reported `0` for every statement it ran. Nothing about the connection's
+ * behaviour changes; the wrapper forwards every member, keeps no counter of its own, and
+ * reports into a Var it resolves lazily, per statement, exactly as this class resolves the
+ * application database itself. See [CallCountingConnection] for the mechanism and
+ * [reportExecutions] for the resolution and failure rules.
  *
  * ### Why the dynamic Var, and not the host's `data-source` accessor
  *
@@ -255,6 +297,14 @@ public class AppDbDataSource : DataSource {
      * branch resolves the Var, casts, and delegates; that delegate takes the host's read
      * lock, so the call blocks for as long as anything holds the corresponding write lock.
      *
+     * Whichever branch answers, the connection is handed out inside a
+     * [CallCountingConnection] so the statements run on it reach the host's per-request
+     * DB-call counter (see the class documentation). The counting layer is OUTERMOST rather
+     * than innermost, which is the only ordering that counts both branches with one wrap: on
+     * the ambient branch it forwards through [ParticipatingConnection], whose seven inert
+     * members stay inert because forwarding a `commit()` to a wrapper that declines it
+     * declines it.
+     *
      * @return a live connection. On the fallback branch it is the caller's to close, which
      *   returns it to the host's pool; on the ambient branch closing it is a no-op, because
      *   the connection belongs to the host code that opened it.
@@ -263,8 +313,10 @@ public class AppDbDataSource : DataSource {
      *   or -- unwrapped and unaltered -- if the host's own acquisition fails.
      */
     override fun getConnection(): Connection =
-        ambientConnection()?.let(::ParticipatingConnection)
-            ?: resolveApplicationDb().getConnection()
+        CallCountingConnection(
+            ambientConnection()?.let(::ParticipatingConnection)
+                ?: resolveApplicationDb().getConnection(),
+        )
 
     /**
      * Credentialed arity, present because the delegate implements it
@@ -284,6 +336,12 @@ public class AppDbDataSource : DataSource {
      * is the worse failure of the two, so this arity always goes to the host's application
      * database.
      *
+     * The call-counting wrapper DOES apply here. A statement is a statement whichever arity
+     * obtained the connection, and a `DataSource` that reported the work done on one of its
+     * two acquisitions and silently omitted the other would make the host's `(N DB calls)`
+     * depend on which method a caller happened to use -- a worse defect than no count at all,
+     * because it looks like a measurement.
+     *
      * @param username database user, forwarded verbatim; `null` is permitted and is the
      *   delegate's business to interpret.
      * @param password database password, forwarded verbatim and never retained.
@@ -291,7 +349,7 @@ public class AppDbDataSource : DataSource {
      * @throws SQLException as for [getConnection].
      */
     override fun getConnection(username: String?, password: String?): Connection =
-        resolveApplicationDb().getConnection(username, password)
+        CallCountingConnection(resolveApplicationDb().getConnection(username, password))
 
     // ---------------------------------------------------------------------------------
     // The two host contacts
@@ -413,8 +471,11 @@ public class AppDbDataSource : DataSource {
      *
      * *Not a lifecycle owner.* This wrapper is created per acquisition, holds no state of
      * its own, and is discarded when the borrower drops it. It never closes [owner], never
-     * marks it, and never counts anything: the host code that opened the connection closes
-     * it, on its own schedule, and nothing here can bring that forward or hold it up.
+     * marks it, and keeps no reference count or use count of its own: the host code that
+     * opened the connection closes it, on its own schedule, and nothing here can bring that
+     * forward or hold it up. Statement-execution telemetry is a separate concern and lives in
+     * a separate wrapper outside this one ([CallCountingConnection]); nothing in this class
+     * observes, records or reports what the borrower does.
      *
      * @property owner the host's connection. Borrowed, never adopted.
      */
@@ -511,6 +572,584 @@ public class AppDbDataSource : DataSource {
          * a borrowed connection follows the same rule.
          */
         override fun toString(): String = "ParticipatingConnection(borrowed ${owner.javaClass.name})"
+    }
+
+    // ---------------------------------------------------------------------------------
+    // The counting connection, and the three statement wrappers that make it mean anything
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * A [Connection] that reports every statement execution to the host's per-request DB-call
+     * counter, and changes nothing else whatsoever.
+     *
+     * The class documentation explains why the count is needed at all. This is how it is taken.
+     *
+     * ### Wrapping the connection alone would count nothing
+     *
+     * A `Connection` executes no SQL. Every execution goes through a `Statement`, a
+     * `PreparedStatement` or a `CallableStatement` obtained from it, so the only three members
+     * overridden here are the three factories -- `createStatement`, `prepareStatement` and
+     * `prepareCall`, in ALL of their overloads -- each returning the corresponding counting
+     * wrapper. Everything else on the interface, from `commit` to `getMetaData` to `unwrap`,
+     * reaches [owner] untouched by Kotlin's interface delegation. Omitting even one overload
+     * would leave a silent hole: Exposed selects `prepareStatement(sql, columnNames)` when it
+     * needs generated keys and `prepareStatement(sql)` when it does not, so a wrapper that
+     * covered only the common arity would count reads and lose every insert.
+     *
+     * ### The statements it hands out point back at this wrapper
+     *
+     * `Statement.getConnection()` is overridden on all three wrappers to return this instance
+     * rather than [owner]. That closes the one route by which uncounted statements could be
+     * created from a counted connection -- a caller that reached the raw connection through a
+     * statement it had just been given.
+     *
+     * ### It is not `AutoCloseable`-aware, and holds nothing
+     *
+     * No field beyond [owner]; nothing cached; nothing to close. `close()` delegates, so on the
+     * ambient branch it reaches [ParticipatingConnection] and is correctly inert, and on the
+     * pool branch it returns the connection to the pool exactly as before.
+     *
+     * @property owner the connection whose work is being counted. Forwarded, never adopted.
+     */
+    private class CallCountingConnection(private val owner: Connection) : Connection by owner {
+
+        override fun createStatement(): Statement =
+            CountingStatement(owner.createStatement(), this)
+
+        override fun createStatement(resultSetType: Int, resultSetConcurrency: Int): Statement =
+            CountingStatement(owner.createStatement(resultSetType, resultSetConcurrency), this)
+
+        override fun createStatement(
+            resultSetType: Int,
+            resultSetConcurrency: Int,
+            resultSetHoldability: Int,
+        ): Statement =
+            CountingStatement(
+                owner.createStatement(resultSetType, resultSetConcurrency, resultSetHoldability),
+                this,
+            )
+
+        override fun prepareStatement(sql: String?): PreparedStatement =
+            CountingPreparedStatement(owner.prepareStatement(sql), this)
+
+        override fun prepareStatement(sql: String?, autoGeneratedKeys: Int): PreparedStatement =
+            CountingPreparedStatement(owner.prepareStatement(sql, autoGeneratedKeys), this)
+
+        override fun prepareStatement(sql: String?, columnIndexes: IntArray?): PreparedStatement =
+            CountingPreparedStatement(owner.prepareStatement(sql, columnIndexes), this)
+
+        override fun prepareStatement(sql: String?, columnNames: Array<out String>?): PreparedStatement =
+            CountingPreparedStatement(owner.prepareStatement(sql, columnNames), this)
+
+        override fun prepareStatement(
+            sql: String?,
+            resultSetType: Int,
+            resultSetConcurrency: Int,
+        ): PreparedStatement =
+            CountingPreparedStatement(
+                owner.prepareStatement(sql, resultSetType, resultSetConcurrency),
+                this,
+            )
+
+        override fun prepareStatement(
+            sql: String?,
+            resultSetType: Int,
+            resultSetConcurrency: Int,
+            resultSetHoldability: Int,
+        ): PreparedStatement =
+            CountingPreparedStatement(
+                owner.prepareStatement(sql, resultSetType, resultSetConcurrency, resultSetHoldability),
+                this,
+            )
+
+        override fun prepareCall(sql: String?): CallableStatement =
+            CountingCallableStatement(owner.prepareCall(sql), this)
+
+        override fun prepareCall(
+            sql: String?,
+            resultSetType: Int,
+            resultSetConcurrency: Int,
+        ): CallableStatement =
+            CountingCallableStatement(owner.prepareCall(sql, resultSetType, resultSetConcurrency), this)
+
+        override fun prepareCall(
+            sql: String?,
+            resultSetType: Int,
+            resultSetConcurrency: Int,
+            resultSetHoldability: Int,
+        ): CallableStatement =
+            CountingCallableStatement(
+                owner.prepareCall(sql, resultSetType, resultSetConcurrency, resultSetHoldability),
+                this,
+            )
+
+        /**
+         * Names the delegate's class and the Var the count reaches, never the delegate itself.
+         *
+         * Same rule as [ParticipatingConnection.toString] and for the same reason: a
+         * connection's own `toString` can carry a JDBC URL, and a JDBC URL can carry
+         * credentials.
+         */
+        override fun toString(): String =
+            "CallCountingConnection(${owner.javaClass.name} -> $QUALIFIED_CALL_COUNT_THUNK_VAR)"
+    }
+
+    /**
+     * Per-statement execution counter: the shared half of the three statement wrappers.
+     *
+     * One instance per statement, held by the wrapper and by nothing else. It owns the pending
+     * batch size, which is the only piece of state anywhere in this file -- and it is the
+     * minimum needed to make a batch report the number of rows it actually sends, which is what
+     * makes a ported ordering replacement comparable with the retained implementation's count
+     * for the same request.
+     *
+     * *Deliberately not synchronized, and not because it was overlooked.* A `java.sql.Statement`
+     * is not thread-safe and the JDBC contract does not permit concurrent use of one, so the
+     * only thread that can call [noteBatchEntry] is the only thread that can call
+     * [countBatchExecution]. Adding a lock would guard against a caller that is already broken,
+     * and an `AtomicInteger` would imply a concurrency this class does not have and cannot fix.
+     * AAP 0.7.3 additionally fixes ported dispatch as synchronous on the request thread, so
+     * there is no executor anywhere for a statement to escape onto.
+     */
+    private class ExecutionCounter {
+
+        /** `addBatch` calls since the last execution or `clearBatch`. */
+        private var pendingBatchEntries: Int = 0
+
+        /** One more row queued for the next batch execution. */
+        fun noteBatchEntry() {
+            pendingBatchEntries++
+        }
+
+        /** The batch was discarded without being sent, so nothing is owed. */
+        fun forgetBatch() {
+            pendingBatchEntries = 0
+        }
+
+        /**
+         * One ordinary execution: exactly one increment, matching toucan's own `:before` method,
+         * which fires once per query regardless of how many rows the query touches
+         * (`toucan2/pipeline.clj:57-62`).
+         *
+         * The pending batch is forgotten as well. JDBC leaves the interaction between a batch
+         * and a direct execution on the same statement to the driver, and a count is owed only
+         * for rows that were actually sent -- so entries queued and then bypassed are dropped
+         * rather than attributed to a statement that did not send them.
+         */
+        fun countExecution() {
+            pendingBatchEntries = 0
+            reportExecutions(1)
+        }
+
+        /**
+         * A batch execution: one increment PER ENTRY, so a 1,000-row batch reports 1,000.
+         *
+         * This is the granularity that makes the number comparable rather than merely present.
+         * The retained implementation's 1,000-entry `PUT /api/bookmark/ordering` logs 1,001 DB
+         * calls -- one delete and one per row -- so a ported batch that reported `1` would be
+         * accurate about statements and useless for the comparison the log exists to support.
+         *
+         * The pending count is consumed, because JDBC clears the batch on execution.
+         */
+        fun countBatchExecution() {
+            val entries = pendingBatchEntries
+            pendingBatchEntries = 0
+            reportExecutions(entries)
+        }
+    }
+
+    /**
+     * A [Statement] that reports each execution and otherwise forwards everything.
+     *
+     * The four overloads of `execute`, the one `executeQuery`, the four of `executeUpdate` and
+     * the four of `executeLargeUpdate` each count once; `executeBatch` and `executeLargeBatch`
+     * count once per queued entry; `addBatch` and `clearBatch` maintain that queue. The count is
+     * taken BEFORE the call reaches [owner], which is where toucan takes it too -- its counting
+     * method is a `:before` (`toucan2/pipeline.clj:57-62`) -- so a statement that fails is
+     * counted on both sides and the two remain comparable.
+     *
+     * `executeLargeUpdate` and `executeLargeBatch` are `default` members that throw
+     * `SQLFeatureNotSupportedException` unless a driver implements them. They are overridden
+     * anyway: Kotlin's delegation forwards them to [owner], so a driver that DOES implement them
+     * would otherwise execute uncounted SQL through this wrapper.
+     *
+     * @property owner the real statement.
+     * @property connection the counting connection that produced this statement, returned from
+     *   [getConnection] so no uncounted statement can be created from a counted one.
+     */
+    @Suppress("TooManyFunctions")
+    private class CountingStatement(
+        private val owner: Statement,
+        private val connection: Connection,
+    ) : Statement by owner {
+
+        private val counter = ExecutionCounter()
+
+        override fun getConnection(): Connection = connection
+
+        override fun addBatch(sql: String?) {
+            owner.addBatch(sql)
+            counter.noteBatchEntry()
+        }
+
+        override fun clearBatch() {
+            owner.clearBatch()
+            counter.forgetBatch()
+        }
+
+        override fun execute(sql: String?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql)
+        }
+
+        override fun execute(sql: String?, autoGeneratedKeys: Int): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, autoGeneratedKeys)
+        }
+
+        override fun execute(sql: String?, columnIndexes: IntArray?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, columnIndexes)
+        }
+
+        override fun execute(sql: String?, columnNames: Array<out String>?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, columnNames)
+        }
+
+        override fun executeQuery(sql: String?): ResultSet {
+            counter.countExecution()
+            return owner.executeQuery(sql)
+        }
+
+        override fun executeUpdate(sql: String?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql)
+        }
+
+        override fun executeUpdate(sql: String?, autoGeneratedKeys: Int): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, autoGeneratedKeys)
+        }
+
+        override fun executeUpdate(sql: String?, columnIndexes: IntArray?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, columnIndexes)
+        }
+
+        override fun executeUpdate(sql: String?, columnNames: Array<out String>?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, columnNames)
+        }
+
+        override fun executeLargeUpdate(sql: String?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql)
+        }
+
+        override fun executeLargeUpdate(sql: String?, autoGeneratedKeys: Int): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, autoGeneratedKeys)
+        }
+
+        override fun executeLargeUpdate(sql: String?, columnIndexes: IntArray?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, columnIndexes)
+        }
+
+        override fun executeLargeUpdate(sql: String?, columnNames: Array<out String>?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, columnNames)
+        }
+
+        override fun executeBatch(): IntArray {
+            counter.countBatchExecution()
+            return owner.executeBatch()
+        }
+
+        override fun executeLargeBatch(): LongArray {
+            counter.countBatchExecution()
+            return owner.executeLargeBatch()
+        }
+
+        override fun toString(): String = "CountingStatement(${owner.javaClass.name})"
+    }
+
+    /**
+     * A [PreparedStatement] that reports each execution and otherwise forwards everything.
+     *
+     * Separate from [CountingStatement] rather than derived from it, because Kotlin's interface
+     * delegation is per-interface: a subclass could inherit `Statement`'s counted overrides but
+     * would still have to delegate every one of `PreparedStatement`'s forty-odd parameter setters
+     * by hand. Two wrappers with one shared [ExecutionCounter] is the smaller construction, and
+     * the parameterless `execute` family below is the whole of what this class adds -- the
+     * `String`-taking overloads and the batch members are inherited from the delegated interface
+     * and are counted by the same rules, because `PreparedStatement` extends `Statement`.
+     *
+     * @property owner the real prepared statement.
+     * @property connection the counting connection that produced it.
+     */
+    @Suppress("TooManyFunctions")
+    private class CountingPreparedStatement(
+        private val owner: PreparedStatement,
+        private val connection: Connection,
+    ) : PreparedStatement by owner {
+
+        private val counter = ExecutionCounter()
+
+        override fun getConnection(): Connection = connection
+
+        override fun addBatch() {
+            owner.addBatch()
+            counter.noteBatchEntry()
+        }
+
+        override fun addBatch(sql: String?) {
+            owner.addBatch(sql)
+            counter.noteBatchEntry()
+        }
+
+        override fun clearBatch() {
+            owner.clearBatch()
+            counter.forgetBatch()
+        }
+
+        override fun execute(): Boolean {
+            counter.countExecution()
+            return owner.execute()
+        }
+
+        override fun executeQuery(): ResultSet {
+            counter.countExecution()
+            return owner.executeQuery()
+        }
+
+        override fun executeUpdate(): Int {
+            counter.countExecution()
+            return owner.executeUpdate()
+        }
+
+        override fun executeLargeUpdate(): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate()
+        }
+
+        override fun execute(sql: String?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql)
+        }
+
+        override fun execute(sql: String?, autoGeneratedKeys: Int): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, autoGeneratedKeys)
+        }
+
+        override fun execute(sql: String?, columnIndexes: IntArray?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, columnIndexes)
+        }
+
+        override fun execute(sql: String?, columnNames: Array<out String>?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, columnNames)
+        }
+
+        override fun executeQuery(sql: String?): ResultSet {
+            counter.countExecution()
+            return owner.executeQuery(sql)
+        }
+
+        override fun executeUpdate(sql: String?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql)
+        }
+
+        override fun executeUpdate(sql: String?, autoGeneratedKeys: Int): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, autoGeneratedKeys)
+        }
+
+        override fun executeUpdate(sql: String?, columnIndexes: IntArray?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, columnIndexes)
+        }
+
+        override fun executeUpdate(sql: String?, columnNames: Array<out String>?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, columnNames)
+        }
+
+        override fun executeLargeUpdate(sql: String?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql)
+        }
+
+        override fun executeLargeUpdate(sql: String?, autoGeneratedKeys: Int): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, autoGeneratedKeys)
+        }
+
+        override fun executeLargeUpdate(sql: String?, columnIndexes: IntArray?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, columnIndexes)
+        }
+
+        override fun executeLargeUpdate(sql: String?, columnNames: Array<out String>?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, columnNames)
+        }
+
+        override fun executeBatch(): IntArray {
+            counter.countBatchExecution()
+            return owner.executeBatch()
+        }
+
+        override fun executeLargeBatch(): LongArray {
+            counter.countBatchExecution()
+            return owner.executeLargeBatch()
+        }
+
+        override fun toString(): String = "CountingPreparedStatement(${owner.javaClass.name})"
+    }
+
+    /**
+     * A [CallableStatement] that reports each execution and otherwise forwards everything.
+     *
+     * `CallableStatement` adds no execution method of its own to `PreparedStatement` -- only
+     * output-parameter registration and accessors, every one of which is delegated -- so the
+     * counted members here are exactly [CountingPreparedStatement]'s. It exists because
+     * `Connection.prepareCall` is declared to return a `CallableStatement` and nothing in this
+     * design may narrow that: a module calling a stored procedure through this data source must
+     * receive the interface JDBC promises it, and the executions must be counted like any other.
+     *
+     * Nothing in `backend/bookmarks` calls a stored procedure today. That is a reason for this
+     * class to be short, not a reason for it to be absent -- an uncounted `prepareCall` would be
+     * a hole that only appeared once somebody used one.
+     *
+     * @property owner the real callable statement.
+     * @property connection the counting connection that produced it.
+     */
+    @Suppress("TooManyFunctions")
+    private class CountingCallableStatement(
+        private val owner: CallableStatement,
+        private val connection: Connection,
+    ) : CallableStatement by owner {
+
+        private val counter = ExecutionCounter()
+
+        override fun getConnection(): Connection = connection
+
+        override fun addBatch() {
+            owner.addBatch()
+            counter.noteBatchEntry()
+        }
+
+        override fun addBatch(sql: String?) {
+            owner.addBatch(sql)
+            counter.noteBatchEntry()
+        }
+
+        override fun clearBatch() {
+            owner.clearBatch()
+            counter.forgetBatch()
+        }
+
+        override fun execute(): Boolean {
+            counter.countExecution()
+            return owner.execute()
+        }
+
+        override fun executeQuery(): ResultSet {
+            counter.countExecution()
+            return owner.executeQuery()
+        }
+
+        override fun executeUpdate(): Int {
+            counter.countExecution()
+            return owner.executeUpdate()
+        }
+
+        override fun executeLargeUpdate(): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate()
+        }
+
+        override fun execute(sql: String?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql)
+        }
+
+        override fun execute(sql: String?, autoGeneratedKeys: Int): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, autoGeneratedKeys)
+        }
+
+        override fun execute(sql: String?, columnIndexes: IntArray?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, columnIndexes)
+        }
+
+        override fun execute(sql: String?, columnNames: Array<out String>?): Boolean {
+            counter.countExecution()
+            return owner.execute(sql, columnNames)
+        }
+
+        override fun executeQuery(sql: String?): ResultSet {
+            counter.countExecution()
+            return owner.executeQuery(sql)
+        }
+
+        override fun executeUpdate(sql: String?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql)
+        }
+
+        override fun executeUpdate(sql: String?, autoGeneratedKeys: Int): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, autoGeneratedKeys)
+        }
+
+        override fun executeUpdate(sql: String?, columnIndexes: IntArray?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, columnIndexes)
+        }
+
+        override fun executeUpdate(sql: String?, columnNames: Array<out String>?): Int {
+            counter.countExecution()
+            return owner.executeUpdate(sql, columnNames)
+        }
+
+        override fun executeLargeUpdate(sql: String?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql)
+        }
+
+        override fun executeLargeUpdate(sql: String?, autoGeneratedKeys: Int): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, autoGeneratedKeys)
+        }
+
+        override fun executeLargeUpdate(sql: String?, columnIndexes: IntArray?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, columnIndexes)
+        }
+
+        override fun executeLargeUpdate(sql: String?, columnNames: Array<out String>?): Long {
+            counter.countExecution()
+            return owner.executeLargeUpdate(sql, columnNames)
+        }
+
+        override fun executeBatch(): IntArray {
+            counter.countBatchExecution()
+            return owner.executeBatch()
+        }
+
+        override fun executeLargeBatch(): LongArray {
+            counter.countBatchExecution()
+            return owner.executeLargeBatch()
+        }
+
+        override fun toString(): String = "CountingCallableStatement(${owner.javaClass.name})"
     }
 
     // ---------------------------------------------------------------------------------
@@ -668,6 +1307,26 @@ public class AppDbDataSource : DataSource {
             "$CURRENT_CONNECTABLE_NAMESPACE/$CURRENT_CONNECTABLE_VAR"
 
         /**
+         * Host namespace holding the DB-call-count thunk Var. Not a type name.
+         *
+         * `toucan2.pipeline` is required by `toucan2.core` and is already loaded by anything that
+         * has issued a query, so the `require` inside [ClojureRuntime.deref] is a memoized no-op
+         * here rather than a first load. Like `toucan2.connection` and unlike
+         * `metabase.app-db.connection`, loading it opens nothing.
+         */
+        private const val CALL_COUNT_NAMESPACE: String = "toucan2.pipeline"
+
+        /**
+         * The dynamic Var's name, earmuffs included, exactly as toucan2 declares it at
+         * `toucan2/pipeline.clj:35` in 1.0.572.
+         */
+        private const val CALL_COUNT_THUNK_VAR: String = "*call-count-thunk*"
+
+        /** Qualified rendering, for the same reason as [QUALIFIED_APPLICATION_DB_VAR]. */
+        private const val QUALIFIED_CALL_COUNT_THUNK_VAR: String =
+            "$CALL_COUNT_NAMESPACE/$CALL_COUNT_THUNK_VAR"
+
+        /**
          * SQL state `08001`, "unable to establish connection", from the SQL standard's
          * class `08` (connection exception).
          *
@@ -689,6 +1348,89 @@ public class AppDbDataSource : DataSource {
          * log. Both name the var, because a message that does not is a message that sends
          * its reader looking in the wrong module.
          */
+        /**
+         * Invokes the host's DB-call-count thunk [times] times, or does nothing at all.
+         *
+         * ### Resolution is lazy, per use, and never memoized
+         *
+         * The Var is read through [ClojureRuntime.deref] at the moment a statement executes --
+         * never in a constructor, an `init` block or a companion `val`. That is the same rule
+         * [ambientConnection] and [resolveApplicationDb] follow, and it is load-bearing twice
+         * over. The Var is `^:dynamic` and thread-local, bound per request by
+         * `toucan2.execute/do-with-call-counts` (`toucan2/execute.clj:104-112`) inside
+         * `log-api-call`'s scope (`src/metabase/server/middleware/log.clj:226`), so a value
+         * captured once would be the wrong request's counter -- or, outside a request, the `nil`
+         * root captured forever. And anything that resolved a host Var early enough to be a
+         * field initializer here would run during the release ahead-of-time sweep, which the
+         * class documentation explains has no database and must not acquire one.
+         *
+         * AAP 0.7.3 fixes ported dispatch as synchronous on the request thread, so the binding
+         * the request established is the binding this read sees. Nothing in this file introduces
+         * an executor, a future or a thread, and nothing may.
+         *
+         * ### Absence is normal, and silent
+         *
+         * `nil` is the Var's root value (`toucan2/pipeline.clj:35-38`), which is what any caller
+         * outside an API request sees -- a unit test, a CLI command, a background task. A missing
+         * thunk is therefore not an error condition and is not reported as one: there is simply
+         * nothing counting, exactly as there is nothing counting for retained Toucan code in the
+         * same situation, which guards the same call with `(when *call-count-thunk* ...)`
+         * (`:57-62`).
+         *
+         * ### Telemetry never fails a query
+         *
+         * Both the resolution and the invocation are guarded, and neither failure reaches the
+         * caller. A count that could break a bookmark request would be a worse defect than the
+         * missing count it replaced, and this module has no logging dependency to report the
+         * failure through instead (`backend/clojure-compat/build.gradle.kts`), so the guard is
+         * silent by necessity as well as by choice.
+         *
+         * `Throwable` rather than `Exception` on the invocation, and this is the ONE place in
+         * this file that departs from its "`Error` is deliberately NOT caught" discipline. Two
+         * reasons: the thunk is invoked through [Runnable.run], which `clojure.lang.AFn`
+         * implements by sneaky-throwing whatever `invoke` threw -- so a checked exception can
+         * arrive here with nothing in any signature to declare it -- and a request that is going
+         * to die of an `Error` will die of it on its next statement anyway, whereas an `Error`
+         * propagating out of a counter would name telemetry as the cause of a failure it did not
+         * cause. The first `Throwable` stops the loop: a thunk that fails once fails every time.
+         *
+         * ### Why [Runnable] and not the Clojure function interface
+         *
+         * This file is not one of the five sources permitted to name a Clojure type
+         * (AAP 0.4.1), and it does not become one for this. `clojure.lang.IFn extends
+         * java.util.concurrent.Callable, java.lang.Runnable`, and `AFn.run()` calls `call()`
+         * which calls the no-argument `invoke()` -- so a 0-arity Clojure function IS a
+         * [Runnable], and invoking it through that interface is the same call toucan makes.
+         * The cast is checked, so a Var holding something that is not invokable this way is
+         * treated as no thunk at all rather than as a failure.
+         *
+         * @param times how many executions to report. Zero or fewer reports nothing, which is
+         *   the normal outcome of an `executeBatch` with an empty batch.
+         */
+        private fun reportExecutions(times: Int) {
+            if (times <= 0) {
+                return
+            }
+            val thunk: Runnable = try {
+                ClojureRuntime.deref(CALL_COUNT_NAMESPACE, CALL_COUNT_THUNK_VAR) as? Runnable ?: return
+            } catch (@Suppress("TooGenericExceptionCaught", "SwallowedException") failure: RuntimeException) {
+                // Deliberately broad and deliberately silent, for the reason in the KDoc: a
+                // namespace that will not load and an unbound var both mean "there is no counter",
+                // and neither is a reason to fail the statement that was about to run. `Error` is
+                // NOT caught here -- only around the invocation below.
+                return
+            }
+            repeat(times) {
+                try {
+                    thunk.run()
+                } catch (@Suppress("TooGenericExceptionCaught", "SwallowedException") failure: Throwable) {
+                    // See the KDoc: a failing counter must not become a failing request, and one
+                    // failure means every further invocation would fail too.
+                    return
+                }
+            }
+        }
+
         private fun unusableApplicationDbMessage(current: Any?): String =
             if (current == null) {
                 "$QUALIFIED_APPLICATION_DB_VAR resolved to nothing. The var is there but holds no value on " +

@@ -64,6 +64,17 @@
  * JSON body, no wire-contract header value and no route, and it involves no controller, converter or
  * dispatcher — so the boundary the sentence above draws is intact everywhere it matters.
  *
+ * Section 8 is the second such carve-out, and it is stated for the same reason. `SqlIntegrityViolations`
+ * is declared in `db/Dialect.kt`, so its natural home would be `DialectTest`; it lands here because it
+ * is the classification half of the create path's duplicate translation — the resolution of QA finding
+ * **F9-1**, whose other half is the ordering of the create steps that is already this class's subject —
+ * and because the four-file limit above forbids a fifth file for it. It is a pure function of a
+ * [Throwable] with no database, no engine and no dialect in reach, so nothing in section 8 overlaps
+ * `DialectTest`'s subject (the three engine branches) and nothing there needs to move. The end-to-end
+ * behaviour it gates — one 200, one exact 400 and exactly one committed row under real concurrency on
+ * a real engine — is asserted where it is real, in `:module-verification`'s
+ * `BookmarkConcurrentCreateTest`.
+ *
  * ## Three measured facts that decide how these assertions are written
  *
  * Each of these is a property of the code and the classpath as they actually are, established by
@@ -113,6 +124,7 @@ import metabase.bookmarks.db.BookmarkOrderingRepository
 import metabase.bookmarks.db.BookmarkRepository
 import metabase.bookmarks.db.BookmarkRow
 import metabase.bookmarks.db.BookmarksUnionQuery
+import metabase.bookmarks.db.SqlIntegrityViolations
 import metabase.bookmarks.db.TimestampStorage
 import metabase.bookmarks.service.BookmarkAccessDeniedException
 import metabase.bookmarks.service.BookmarkAlreadyExistsException
@@ -134,6 +146,8 @@ import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
+import java.sql.SQLException
+import java.sql.SQLIntegrityConstraintViolationException
 import java.time.Instant
 import java.time.ZoneOffset
 import kotlin.test.assertEquals
@@ -1807,6 +1821,269 @@ class BookmarkServiceTest {
         assertTrue(
             response.wroteBody,
             "sendError with a message must leave a body; an empty one would make the label meaningless.",
+        )
+    }
+
+
+    // =============================================================================================
+    // 8. The integrity-violation classification behind the create path's duplicate translation
+    //    — QA finding F9-1
+    // =============================================================================================
+    //
+    // What is under test. `SqlIntegrityViolations.isIntegrityConstraintViolation` is the first of the
+    // two gates `BookmarkRepository.create` applies when its INSERT fails: only a failure the database
+    // reports as an integrity-constraint violation is a candidate for translation into
+    // `BookmarkCreateOutcome.AlreadyExists`, and the second gate — a re-probe finding the caller's own
+    // row — then decides. So a predicate that is too eager turns an unrelated database failure into
+    // `400 "Bookmark already exists"`, and one that is too strict leaves the concurrent duplicate as
+    // the `500` F9-1 reported. Both directions are asserted below, in that order.
+    //
+    // Why exceptions are hand-built rather than provoked. No driver, connection pool or engine exists
+    // on this task's classpath and the build cannot acquire one, so the states below are stated as the
+    // literals the three engines actually report, each measured rather than assumed: H2 2.1.214 raises
+    // `JdbcSQLIntegrityConstraintViolationException` with SQLSTATE and error code 23505 for a unique
+    // index violation (observed both for an already-committed conflicting row and for one that was
+    // uncommitted when the INSERT blocked); PostgreSQL raises `PSQLException` with 23505, which is NOT
+    // a `SQLIntegrityConstraintViolationException`; MySQL and MariaDB report 23000 for a duplicate
+    // entry. That measurement is what the wrapper, sibling and subclass cases below encode.
+
+    /** SQLSTATE H2 and PostgreSQL report for a unique-index violation. */
+    private val uniqueViolationState: String get() = "23505"
+
+    /** SQLSTATE MySQL and MariaDB report for a duplicate entry. */
+    private val mysqlIntegrityViolationState: String get() = "23000"
+
+    /** A `SQLException` reporting [state], with no cause and no sibling. */
+    private fun sqlFailure(state: String?, reason: String = "statement failed"): SQLException =
+        SQLException(reason, state)
+
+    @TestFactory
+    @DisplayName("F9-1: every SQLSTATE in class 23 is an integrity violation, on all three engines")
+    fun everyClass23StateIsRecognised(): List<DynamicTest> =
+        listOf(
+            uniqueViolationState to "H2 and PostgreSQL: unique index or primary key violation",
+            mysqlIntegrityViolationState to "MySQL and MariaDB: duplicate entry",
+            "23503" to "foreign key violation — a class-23 failure that is NOT this caller's duplicate",
+            "23502" to "not-null violation",
+            "23514" to "check violation",
+        ).map { (state, why) ->
+            DynamicTest.dynamicTest("SQLSTATE $state is class 23 ($why)") {
+                assertTrue(
+                    SqlIntegrityViolations.isIntegrityConstraintViolation(sqlFailure(state)),
+                    "SQLSTATE $state is in the standard's integrity_constraint_violation class, so it " +
+                        "must be recognised. Matching the two-character CLASS rather than a list of " +
+                        "five-character codes is what makes one rule cover all three engines: a code " +
+                        "list built from 23505 alone would silently miss MySQL's 23000. Recognition is " +
+                        "not translation — the re-probe in BookmarkRepository.create is what decides " +
+                        "whether a class-23 failure becomes the duplicate 400.",
+                )
+            }
+        }
+
+    @TestFactory
+    @DisplayName("F9-1: no other SQLSTATE is an integrity violation, so the translation stays narrow")
+    fun noOtherStateIsRecognised(): List<DynamicTest> =
+        listOf(
+            "42601" to "syntax error",
+            "42S22" to "unknown column",
+            "08006" to "connection failure",
+            "40001" to "serialization failure",
+            "90131" to "H2's concurrent-update failure, which is a lock outcome and not a constraint",
+            "HYT00" to "lock wait timeout",
+            "" to "an empty state, which asserts nothing about the failure",
+            null to "no state at all",
+        ).map { (state, why) ->
+            DynamicTest.dynamicTest("SQLSTATE ${state ?: "<null>"} is not class 23 ($why)") {
+                assertFalse(
+                    SqlIntegrityViolations.isIntegrityConstraintViolation(sqlFailure(state)),
+                    "SQLSTATE ${state ?: "<null>"} ($why) must NOT be treated as an integrity " +
+                        "violation. Everything the predicate accepts is a candidate for becoming " +
+                        "'Bookmark already exists', so a failure that says nothing about a constraint " +
+                        "has to keep the response it has today.",
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("F9-1: a violation is found through a wrapper that reports no state of its own")
+    fun aViolationIsFoundThroughItsWrapper() {
+        // Exposed wraps a driver failure in `ExposedSQLException`, itself a SQLException, and a wrapper
+        // is entitled to report a null or empty state. Only the chain walk finds the driver's own.
+        val wrappedInASqlException = SQLException(sqlFailure(uniqueViolationState))
+        assertTrue(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(wrappedInASqlException),
+            "A SQLException wrapper carrying no state of its own must not hide the driver's 23505; " +
+                "this is exactly the shape Exposed's own wrapper can take.",
+        )
+
+        val wrappedInARuntimeException = IllegalStateException(
+            "statement failed",
+            sqlFailure(uniqueViolationState),
+        )
+        assertTrue(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(wrappedInARuntimeException),
+            "The chain is walked whatever the wrapper's type: the predicate names no framework type " +
+                "for precisely this reason, so it holds for a failure raised anywhere between the DSL " +
+                "and the driver.",
+        )
+    }
+
+    @Test
+    @DisplayName("F9-1: a violation is found on a nextException sibling as well as on a cause")
+    fun aViolationIsFoundOnANextExceptionSibling() {
+        val batchFailure = sqlFailure("00000", reason = "batch failed")
+        batchFailure.setNextException(sqlFailure(uniqueViolationState, reason = "duplicate key"))
+
+        assertTrue(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(batchFailure),
+            "A driver reports the failures of a batch on the nextException chain rather than on the " +
+                "cause chain. Walking only causes would miss it and leave the concurrent duplicate a " +
+                "500 on whichever driver reports it that way.",
+        )
+    }
+
+    @Test
+    @DisplayName("F9-1: the SQLIntegrityConstraintViolationException type answers only when there is no state")
+    fun theSubclassIsASecondaryTestAndNeverOverridesAState() {
+        assertTrue(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(
+                SQLIntegrityConstraintViolationException("no state reported"),
+            ),
+            "A driver that raises the JDBC integrity-violation subclass without setting a state has " +
+                "still said what the failure is. The subclass is the fallback for exactly that case — " +
+                "and it cannot be the PRIMARY test, because PostgreSQL's PSQLException is not a " +
+                "subclass of it at all.",
+        )
+        assertFalse(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(
+                SQLIntegrityConstraintViolationException("mislabelled", "42601"),
+            ),
+            "Where a state is present it decides, even against the type: the state is what the engine " +
+                "documents and what the standard defines.",
+        )
+    }
+
+    /**
+     * A `SQLException` whose cause is itself.
+     *
+     * `Throwable.initCause(this)` is rejected by the JDK with `IllegalArgumentException:
+     * Self-causation not permitted` -- measured, not assumed -- so a DIRECT cause self-loop can only
+     * be built by overriding the accessor, which nothing forbids. That makes this the only faithful
+     * way to assert the degenerate case, and the reason the class exists rather than a one-line
+     * `initCause` call.
+     */
+    private class SelfCausedFailure(reason: String, state: String) : SQLException(reason, state) {
+        override val cause: Throwable get() = this
+    }
+
+    @Test
+    @DisplayName("F9-1: a cyclic cause chain terminates instead of spinning on the request thread")
+    fun aCyclicCauseChainTerminates() {
+        assertFalse(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(
+                SelfCausedFailure("cycle", "42601"),
+            ),
+            "An exception that reports itself as its own cause must be answered, not looped over. " +
+                "The predicate runs on the request thread of a failed INSERT, so an unterminated " +
+                "walk would hang a request rather than fail it.",
+        )
+
+        // A mutual cause cycle, which -- unlike direct self-causation -- the JDK does permit:
+        // `second` is constructed with `first` as its cause, and `first` may then be given `second`.
+        val first = SQLException("first", "42601")
+        val second = SQLException("second", "42601", first)
+        first.initCause(second)
+        assertSame(
+            second,
+            first.cause,
+            "The fixture itself has to be the cycle it claims to be, or the assertion below would " +
+                "pass against a chain that simply ended.",
+        )
+        assertFalse(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(second),
+            "A mutual cycle must terminate too; identity tracking is what makes both cases finite.",
+        )
+
+        // `setNextException(this)` is accepted outright by the JDK, so a sibling self-loop needs no
+        // subclass at all -- and it is the cheapest cycle a real driver could hand over.
+        val cyclicSiblings = SQLException("head", "42601")
+        cyclicSiblings.setNextException(cyclicSiblings)
+        assertSame(
+            cyclicSiblings,
+            cyclicSiblings.nextException,
+            "Same reason as above: the sibling chain must actually loop for the assertion to mean " +
+                "anything.",
+        )
+        assertFalse(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(cyclicSiblings),
+            "The sibling chain can loop as well as the cause chain, and both are tracked in one " +
+                "visited set.",
+        )
+    }
+
+    @Test
+    @DisplayName("F9-1: the chain walk is bounded, and the bound is exactly where it is documented")
+    fun theChainWalkIsBoundedAtTheDocumentedDepth() {
+        assertTrue(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(
+                chainEndingInAViolation(SqlIntegrityViolations.MAX_CHAIN_DEPTH),
+            ),
+            "A chain of exactly MAX_CHAIN_DEPTH nodes whose last node is the violation must still be " +
+                "recognised: the bound exists to stop a pathological chain, not to truncate a real one.",
+        )
+        assertFalse(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(
+                chainEndingInAViolation(SqlIntegrityViolations.MAX_CHAIN_DEPTH + 1),
+            ),
+            "One node beyond the bound the walk stops, and stopping means answering 'not a violation' " +
+                "— which keeps the failure's current response rather than inventing a duplicate 400. " +
+                "No real driver chain approaches this depth; the deepest observed is the driver's own " +
+                "exception inside Exposed's wrapper.",
+        )
+    }
+
+    /**
+     * A cause chain of exactly [nodes] links whose deepest link is a unique violation.
+     *
+     * Built root-last so the violation is the final node the walk would reach, which is what makes the
+     * boundary case above measure the bound rather than the construction.
+     */
+    private fun chainEndingInAViolation(nodes: Int): Throwable {
+        require(nodes >= 1) { "A chain needs at least the violation itself." }
+        var chain: Throwable = sqlFailure(uniqueViolationState, reason = "deepest link")
+        repeat(nodes - 1) { index ->
+            chain = IllegalStateException("wrapper ${nodes - 1 - index}", chain)
+        }
+        return chain
+    }
+
+    @Test
+    @DisplayName("F9-1: a failure carrying no SQLException at all is not a violation")
+    fun aFailureWithNoSqlExceptionIsNotAViolation() {
+        assertFalse(
+            SqlIntegrityViolations.isIntegrityConstraintViolation(
+                IllegalStateException("the application database reported no generated key"),
+            ),
+            "The broken-invariant failures BookmarkRepository raises itself must not be mistaken for " +
+                "a constraint violation, or a genuinely unreadable row would answer 400 instead of " +
+                "surfacing.",
+        )
+    }
+
+    @Test
+    @DisplayName("F9-1: the classification constants are the documented ones")
+    fun theClassificationConstantsAreTheDocumentedOnes() {
+        assertEquals(
+            "23",
+            SqlIntegrityViolations.INTEGRITY_CONSTRAINT_VIOLATION_CLASS,
+            "Class 23 is integrity_constraint_violation in the SQL standard, and the whole portability " +
+                "argument rests on it: a narrower literal would recognise one engine's code and miss " +
+                "another's.",
+        )
+        assertTrue(
+            SqlIntegrityViolations.MAX_CHAIN_DEPTH > 0,
+            "A non-positive bound would examine nothing and classify every failure as unrelated, " +
+                "silently restoring the 500 F9-1 reported.",
         )
     }
 

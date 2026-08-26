@@ -262,19 +262,30 @@ data class BookmarkOrderingDto(
         const val MESSAGE_ITEM_ID_POSITIVE: String = "value must be an integer greater than zero."
 
         /**
-         * A present-but-null or absent key is a *map-level* Malli failure, not a child-schema
-         * one, so `ms/PositiveInt`'s `:error/fn` never runs for it and this message is
-         * deliberately different from [MESSAGE_ITEM_ID_POSITIVE].
+         * An **absent** key is a *map-level* Malli failure, not a child-schema one, so
+         * `ms/PositiveInt`'s `:error/fn` never runs for it and this message is deliberately
+         * different from [MESSAGE_ITEM_ID_POSITIVE].
+         *
+         * A key sent as an explicit `null` is a different failure and earns a different text: the
+         * entry IS present, so the value schema runs and the retained humanizer renders
+         * [MESSAGE_ITEM_ID_POSITIVE] with `received: nil`. [NotNull] fires for both — a nullable
+         * property holds `null` either way — so `web/BookmarkExceptionHandler` distinguishes them by
+         * asking the buffered request body whether the key is there, and this text is the one it
+         * renders for the absent case alone.
          *
          * The retained humanizer renders `missing required key, received: nil` — the
          * `, received: <value>` suffix is appended from the rejected value at render time, so it
-         * belongs to the exception handler (which holds the constraint violation's invalid value)
-         * rather than to a static `message` attribute. Baseline-driven: confirm the exact rendered
-         * text against the captured differential response and adjust it here, in one place.
+         * belongs to the exception handler (which recovers that value) rather than to a static
+         * `message` attribute. Baseline-driven: confirm the exact rendered text against the captured
+         * differential response and adjust it here, in one place.
          */
         const val MESSAGE_ITEM_ID_REQUIRED: String = "missing required key"
 
-        /** Absent or explicitly null `type` — same map-level failure as [MESSAGE_ITEM_ID_REQUIRED]. */
+        /**
+         * An **absent** `type` — the same map-level failure as [MESSAGE_ITEM_ID_REQUIRED], at the
+         * sibling key. A `type` sent as an explicit `null` earns [MESSAGE_TYPE_INVALID] instead, for
+         * the reason given there.
+         */
         const val MESSAGE_TYPE_REQUIRED: String = "missing required key"
 
         /**
@@ -286,6 +297,11 @@ data class BookmarkOrderingDto(
          * alternatives and all, again without the `, received: <value>` suffix the handler
          * appends. Baseline-driven, like the two above. Concatenated from the five constants so
          * the accepted vocabulary is still stated only once.
+         *
+         * It is also the text for a `type` sent as an explicit `null` — `received: nil` — because
+         * the entry is present and the enum schema therefore runs, exactly as it does for a
+         * non-member string. `web/BookmarkExceptionHandler` selects it over
+         * [MESSAGE_TYPE_REQUIRED] by consulting the buffered request body.
          */
         const val MESSAGE_TYPE_INVALID: String = "should be either \"" + TYPE_CARD + "\", \"" +
             TYPE_DASHBOARD + "\", \"" + TYPE_COLLECTION + "\", \"" + TYPE_DOCUMENT + "\" or \"" +

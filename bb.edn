@@ -41,9 +41,15 @@
    :examples [["./bin/mage backend-publish" "Publish clojure-compat and the shaded bookmarks module jar to the local Maven repository"]
               ["./bin/mage backend-publish -- --offline --no-daemon" "Forward everything after -- to Gradle verbatim"]
               ["GRADLE_OPTS=-Dmaven.repo.local=/tmp/m2 ./bin/mage backend-publish"
-               "Publish into another local Maven repository: babashka eats -D arguments, so pass system properties in GRADLE_OPTS"]]
+               "Publish into another local Maven repository (babashka eats -D arguments, so system properties go in GRADLE_OPTS). Publication only: tools.deps needs :mvn/local-repo to read from there -- see backend/README.md section 2"]]
    ;; `deps.edn` depends on metabase.backend/clojure-compat, so this has to run before any Clojure entry point
    ;; builds a basis on a clean checkout: `clojure -M:run`, `bin/test-agent`, `./bin/mage` and `bun run generate-openapi`.
+   ;; Publishing elsewhere than ~/.m2/repository takes three levers, not one, and the GRADLE_OPTS example above is only
+   ;; the first: tools.deps decides its local repository from `:mvn/local-repo` in the deps map (via `-Sdeps` or a
+   ;; `deps.edn` in $CLJ_CONFIG) and ignores `-Dmaven.repo.local` when building a basis, while
+   ;; metabase.compat.ModuleClassLoader reads that same system property in the server JVM (`clojure -J-Dmaven.repo.local=...`).
+   ;; Set one and not the others and the publish succeeds while the next Clojure command looks for the coordinate on
+   ;; Maven Central; backend/README.md section 2 has the verified end-to-end form.
    ;; Uses the committed wrapper (backend/gradlew), so no pre-installed Gradle is needed and nothing prompts; a failed
    ;; publish exits non-zero. No arguments are needed and none may be required: the published version is a SHA-256
    ;; over the *contents* of the backend/ sources alone (`0.0.0-<sha256-12>` -- no tag, no branch, no property), so a

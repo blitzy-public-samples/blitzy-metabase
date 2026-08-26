@@ -103,6 +103,7 @@ import org.junit.jupiter.api.TestFactory
 import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.lang.reflect.Modifier
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -110,6 +111,7 @@ import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.jar.JarEntry
@@ -920,16 +922,63 @@ class RingEntryPointTest {
             "The module owns Content-Type: the host's JSON middleware attaches none to a non-collection body"
         )
         val body = ringValue(response, "body")
-        val bytes = body as? ByteArray
+        val stream = body as? InputStream
             ?: fail(
-                "The body must reach the host as bytes, not as a Clojure collection: the JSON middleware " +
-                    "re-encodes a body for which (coll? body) holds, which would JSON-encode the module's " +
-                    "JSON a second time. It was ${body?.javaClass?.name ?: "nil"}."
+                "The body must reach the host as a java.io.InputStream over the module's bytes. Two " +
+                    "constraints meet on this slot and only a stream satisfies both. It must not be a " +
+                    "Clojure collection, because the JSON middleware re-encodes a body for which " +
+                    "(coll? body) holds (src/metabase/server/middleware/json.clj:62-68), which would " +
+                    "JSON-encode the module's JSON a second time -- and it must be a body the host's " +
+                    "wrap-gzip recognises (src/metabase/server/handler.clj:110), whose predicate matches " +
+                    "a long String, a flushable seq, an InputStream or a File and NOTHING else. A bare " +
+                    "byte[] satisfies the first and fails the second, which is how a 1,000-row GET went " +
+                    "out at 779,023 bytes against the retained leg's 13,500 gzipped bytes. It was " +
+                    "${body?.javaClass?.name ?: "nil"}."
             )
         assertEquals(
             String(LIST_BODY, StandardCharsets.UTF_8),
-            String(bytes, StandardCharsets.UTF_8),
-            "The response entity must be byte-exact"
+            String(stream.readBytes(), StandardCharsets.UTF_8),
+            "The response entity must be byte-exact: wrapping the module's bytes in a stream must not " +
+                "re-encode, truncate or reorder them."
+        )
+    }
+
+    /**
+     * A zero-length entity is a body that is PRESENT, so it must be a stream and not `nil`.
+     *
+     * The distinction is the one [aNullBodyIsTheEmpty204Body] asserts from the other side, and it is a
+     * REST contract rather than a matter of taste: `null` is `generic-204-no-content`'s bodiless
+     * response (`src/metabase/api/common.clj:310-312`), while `ByteArray(0)` is a `200` whose entity
+     * happens to be empty. Collapsing the empty array to `nil` on the way out -- the obvious
+     * simplification once the body became a stream -- would silently turn the second into the first.
+     *
+     * `wrap-gzip` does not compress this response, and that is not a gap: its predicate requires a
+     * `200` and an `InputStream`, both of which hold here, so the compression that follows is a
+     * zero-byte payload either way. What is asserted is the SHAPE, because the shape is what the host's
+     * body protocol dispatches on.
+     */
+    @Test
+    @DisplayName("Conversion: a zero-length body is a present, empty stream -- not the 204's nil")
+    fun aZeroLengthBodyIsAPresentEmptyStream() {
+        installModuleArtifact(BookmarkModuleProvider::class.java)
+        recorderFor(BookmarkModuleProvider::class.java).response =
+            HostResponse(200, mapOf(CONTENT_TYPE_HEADER to listOf(JSON_CONTENT_TYPE)), ByteArray(0))
+
+        val outcome = dispatch(mountedBehindTheRouteMap(), ringRequest("get", BOOKMARK_PREFIX))
+
+        val response = outcome.assertRespondedOnce()
+        assertEquals(200L, outcome.status())
+        val body = ringValue(response, "body")
+        val stream = body as? InputStream
+            ?: fail(
+                "A zero-length ByteArray is a zero-length ENTITY, so it must arrive as an empty stream " +
+                    "rather than as nil: nil is the bodiless 204 and the two are not interchangeable. " +
+                    "It was ${body?.javaClass?.name ?: "nil"}."
+            )
+        assertEquals(
+            0,
+            stream.readBytes().size,
+            "The empty entity must stay empty; nothing may be synthesized into it."
         )
     }
 
@@ -1909,6 +1958,1446 @@ class RingEntryPointTest {
         }
 
     // =============================================================================================
+    // 7. The route error boundary (QA findings P6-1 and P7-1)
+    //
+    // WHAT WAS OBSERVED, since these assertions are otherwise unmotivated. On the `/api/bookmark`
+    // path, a failure with no `:status-code` reached the retained
+    // `metabase.server.middleware.exceptions/api-exception-response` and fell to its LAST branch,
+    // `(merge (Throwable->map e) {:message ...} other-info)` (`exceptions.clj:53-58`). Measured
+    // against a live PostgreSQL instance whose application role had lost SELECT on `card_bookmark`:
+    // a 19 KB body of 203 trace entries naming the table, `metabase.bookmarks.*`, `jakarta.servlet.*`
+    // and the Exposed/PostgreSQL types on the Kotlin leg, and a 72 KB body additionally carrying the
+    // generated SELECT, its bound arguments and the uncompiled HoneySQL map on the retained leg --
+    // while the server log held nothing but `ERROR middleware.log :: GET /api/bookmark 500 ...`,
+    // because `log-api-call` wraps `respond` and sits outside `catch-api-exceptions`
+    // (`src/metabase/server/handler.clj:83-86`) and by the time it runs the throwable is a response.
+    //
+    // So the diagnostics went to the client and nowhere else, and both halves are asserted here:
+    // the client's 5xx entity carries NOTHING about the failure, and exactly one ERROR record does.
+    //
+    // WHY THE ASSERTIONS ARE MOSTLY ABOUT WHAT IS *NOT* SANITIZED. The retained middleware is the
+    // error path of every endpoint in the product and cannot be touched (AAP 0.9.2: "no change to
+    // any endpoint outside /api/bookmark"), so the boundary is route-scoped -- and a route-scoped
+    // wrapper that over-reached would silently rewrite the four contract-defined error bodies of
+    // `/api/bookmark`, which the differential parity gate compares byte-for-byte between the two
+    // legs. Every pass-through case below is therefore a fidelity assertion, not a leniency one.
+    // =============================================================================================
+
+    @Test
+    @DisplayName("ABI: errorBoundary is a Java static returning clojure.lang.IFn, callable as Clojure calls it")
+    fun errorBoundaryIsAJavaStaticReturningAnIFn() {
+        // Reflectively, for the reason the `ringHandler` case gives: Kotlin emits no Java static
+        // implicitly, and `(RingEntryPoint/errorBoundary ...)` in
+        // src/metabase/api_routes/routes.clj cannot compile against `RingEntryPoint.INSTANCE`.
+        val method = RingEntryPoint::class.java.getMethod(
+            "errorBoundary",
+            IFn::class.java,
+            String::class.java,
+            String::class.java,
+        )
+        assertTrue(
+            Modifier.isStatic(method.modifiers),
+            "metabase.compat.RingEntryPoint.errorBoundary(IFn, String, String) is not a Java static, so the " +
+                "route-map form (RingEntryPoint/errorBoundary ...) cannot compile. Restore @JvmStatic."
+        )
+        assertTrue(Modifier.isPublic(method.modifiers), "errorBoundary is not public, so Clojure cannot invoke it")
+        assertEquals(
+            IFn::class.java,
+            method.returnType,
+            "The declared return type must be clojure.lang.IFn: the route map holds a Ring handler"
+        )
+
+        val guarded = assertNotNull(
+            method.invoke(null, respondingHandler(okResponse()), BOOKMARK_PREFIX, IMPLEMENTATION_KOTLIN),
+            "errorBoundary returned nil; the route map would then hold nil"
+        )
+        assertTrue(guarded is IFn, "errorBoundary returned ${guarded.javaClass.name}, not a clojure.lang.IFn")
+    }
+
+    @Test
+    @DisplayName("ABI: the guarded value satisfies clojure.core/ifn? and is the host's own OpenAPI wrapper")
+    fun theGuardedValueIsAnIfnAndTheHostsOpenApiWrapper() {
+        val guarded = errorBoundaryOver(respondingHandler(okResponse()))
+
+        // Same two requirements the mounted value has, and for the same reason: `+auth` is
+        // (wrap-middleware-for-open-api-spec-generation enforce-authentication), the latter is
+        // `mu/defn- ... :- ifn? [handler :- ifn?]` and Malli-instrumented in dev and test, and the
+        // former's specification function calls `open-api-spec` on OUR value directly
+        // (src/metabase/api/routes/common.clj:87-93,109-111,15-22).
+        assertEquals(
+            true,
+            ClojureRuntime.fn(CLOJURE_CORE_NS, "ifn?").invoke(guarded),
+            "clojure.core/ifn? is false for the guarded value, so +auth's enforce-authentication would reject " +
+                "it while the route map is being built"
+        )
+        assertEquals(
+            HANDLER_WITH_OPEN_API_SPEC_CLASS,
+            guarded.javaClass.name,
+            "The guarded value must be the host's handler-with-open-api-spec wrapper. A bare AFn makes +auth's " +
+                "specification function throw the Object-extension error the first time anything asks for the " +
+                "document (src/metabase/api/open_api.clj:27-31)."
+        )
+    }
+
+    @Test
+    @DisplayName("ABI: the guarded value implements only the three-arity invoke the host calls")
+    fun theGuardedValueImplementsOnlyTheThreeArityInvoke() {
+        val guarded = errorBoundaryOver(respondingHandler(okResponse())) as IFn
+
+        // The value the route map holds is the host's own `deftype+`, which implements
+        // (invoke [_this request respond raise]) and NOTHING else
+        // (src/metabase/api/open_api.clj:39-61) -- it implements `IFn` directly rather than extending
+        // `AFn`, so a foreign arity is an `AbstractMethodError` rather than an `ArityException`. That
+        // is asserted rather than assumed because it is the ABI the retained router relies on: the
+        // three-arity call is the whole invocation contract, and a boundary that had widened it would
+        // be serving requests through an arity nothing tests.
+        assertFailsWith<AbstractMethodError> { guarded.invoke(Any()) }
+        assertFailsWith<AbstractMethodError> { guarded.invoke(Any(), Any()) }
+        assertFailsWith<AbstractMethodError> { guarded.invoke(Any(), Any(), Any(), Any()) }
+    }
+
+    @Test
+    @DisplayName("OpenAPI: the boundary answers the document by delegating to the handler it wraps")
+    fun theBoundaryDelegatesTheDocumentToTheHandlerItWraps() {
+        val prefixesSeen = mutableListOf<Any?>()
+        val document = RT.map(keyword("paths"), RT.map(MOUNT_POINT, RT.map(keyword("get"), RT.map())))
+        val inner = documentedHandler(document, prefixesSeen)
+
+        val guarded = errorBoundaryOver(inner)
+
+        assertEquals(
+            openApiSpecOf(inner, MOUNT_POINT),
+            openApiSpecOf(guarded, MOUNT_POINT),
+            "The boundary contributes no path, operation or parameter, so its document must be the wrapped " +
+                "handler's own. Anything else changes resources/openapi/openapi.json, which two blocking " +
+                "repository gates lint (package.json:531-532)."
+        )
+        assertEquals(
+            listOf<Any?>(MOUNT_POINT, MOUNT_POINT),
+            prefixesSeen,
+            "The delegation must pass the fully concatenated prefix through untouched; the inner handler saw " +
+                "$prefixesSeen"
+        )
+    }
+
+    @Test
+    @DisplayName("OpenAPI: a boundary over the mounted module produces the module's document unchanged")
+    fun aBoundaryOverTheMountedModuleProducesTheSameDocument() {
+        installModuleArtifact(BookmarkModuleProvider::class.java)
+        val mounted = RingEntryPoint.ringHandler(BOOKMARK_PREFIX)
+        val expected = openApiSpecOf(mounted, MOUNT_POINT)
+
+        val document = openApiSpecOf(errorBoundaryOver(mounted), MOUNT_POINT)
+
+        // The composition src/metabase/api_routes/routes.clj actually holds, asserted end to end:
+        // errorBoundary(ringHandler("/bookmark")). If the boundary's wrapper were forgotten this
+        // would throw the Object-extension error instead of returning a document.
+        assertEquals(expected, document, "Wrapping the mounted module in the boundary changed its document")
+        // Asserted against the UNGUARDED document's own key set rather than against a restatement of
+        // the three paths, which is section 6's contract and is not re-derived here: what this case
+        // adds is that the boundary transports whatever the module published, unchanged and without
+        // throwing.
+        assertEquals(
+            pathsOf(expected).keys,
+            pathsOf(document).keys,
+            "The retained paths must survive the boundary unchanged"
+        )
+        assertTrue(
+            pathsOf(document).containsKey(MOUNT_POINT),
+            "The document must still describe $MOUNT_POINT: ${pathsOf(document).keys}"
+        )
+    }
+
+    @Test
+    @DisplayName("OpenAPI: a boundary over an undocumented handler reports the host's own error, not nil")
+    fun aBoundaryOverAnUndocumentedHandlerReportsTheHostsOwnError() {
+        // Proves the delegation is REAL rather than a stub that answers nil: a bare AFn does not
+        // satisfy the protocol, and the boundary must surface the host's own diagnostic instead of
+        // inventing an empty document that would silently drop three paths from the artifact.
+        val guarded = errorBoundaryOver(respondingHandler(okResponse()))
+
+        val failure = assertFailsWith<Exception> { openApiSpecOf(guarded, MOUNT_POINT) }
+
+        assertTrue(
+            rootCauseOf(failure).message.orEmpty().contains(OPEN_API_UNWRAPPED_MESSAGE),
+            "Expected the host's Object-extension message; got \"${rootCauseOf(failure).message}\""
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 7a. Classification -- the transcription of `api-exception-response`'s branch selection
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("Classification: a throwable with no ex-data is sanitized as a 500")
+    fun aThrowableWithNoExDataIsSanitizedAsAFiveHundred() {
+        val failure = leakyDatabaseFailure()
+
+        val outcome = dispatch(errorBoundaryOver(raisingHandler(failure)), boundaryRequest("get", RELATIVE_ROOT))
+
+        // `(ex-data e)` is nil for a plain Throwable, so the retained code's `status-code` is nil and
+        // its first two branches cannot apply -- this is precisely the P6-1 case.
+        assertSanitized(outcome, expectedStatus = 500L)
+    }
+
+    @Test
+    @DisplayName("Classification: an explicit :status-code 500 is sanitized")
+    fun anExplicitFiveHundredIsSanitized() {
+        val failure = exInfo(LEAKY_MESSAGE, keyword("status-code") to 500L)
+
+        val outcome = dispatch(errorBoundaryOver(raisingHandler(failure)), boundaryRequest("get", RELATIVE_ROOT))
+
+        // The retained first branch is guarded by `(not= status-code 500)`, so a declared 500 renders
+        // the full `Throwable->map` exactly as an undeclared one does.
+        assertSanitized(outcome, expectedStatus = 500L)
+    }
+
+    @Test
+    @DisplayName("Classification: a 404 with no other ex-data passes through as the same throwable")
+    fun aNotFoundWithNoOtherExDataPassesThroughUntouched() {
+        val failure = exInfo("Not found.", keyword("status-code") to 404L)
+        val respond = RecordingContinuation(RESPOND_RETURN)
+        val raise = RecordingContinuation(RAISE_RETURN)
+
+        val returned = (errorBoundaryOver(raisingHandler(failure)) as IFn)
+            .invoke(boundaryRequest("get", RELATIVE_CARD_ITEM), respond, raise)
+
+        // The retained first branch (exceptions.clj:34-38) answers the exception's own message as a
+        // plain-text body. It discloses nothing, it is contract, and the differential gate compares
+        // it exactly -- so the SAME instance must reach the host, with no response substituted.
+        assertTrue(respond.values.isEmpty(), "respond was invoked for a contract 404: ${respond.values}")
+        assertEquals(1, raise.values.size, "raise must be invoked exactly once, got ${raise.values.size}")
+        assertSame(
+            failure,
+            raise.values.single(),
+            "A contract 404 must reach the retained middleware as the same throwable instance, so its " +
+                "plain-text body is produced by the retained code and stays byte-identical between the two legs"
+        )
+        assertSame(RAISE_RETURN, returned, "The boundary must return what the raise continuation returned")
+    }
+
+    @Test
+    @DisplayName("Classification: a validation envelope with a truthy :errors passes through")
+    fun aValidationEnvelopePassesThroughUntouched() {
+        val failure = exInfo(
+            "Invalid parameter",
+            keyword("status-code") to 400L,
+            keyword("errors") to RT.map("model", "Invalid model"),
+        )
+
+        val outcome = dispatch(errorBoundaryOver(raisingHandler(failure)), boundaryRequest("post", "/bogus/1"))
+
+        // The retained second branch (exceptions.clj:43-44) returns the ex-data itself: the Malli
+        // envelope with its `errors` and `specific-errors` maps, which the frontend reads.
+        assertSame(failure, outcome.assertRaisedOnce(), "The Malli validation envelope must pass through")
+    }
+
+    @Test
+    @DisplayName("Classification: a 400 carrying other ex-data is sanitized and keeps its status")
+    fun aFourHundredCarryingOtherExDataIsSanitizedAndKeepsItsStatus() {
+        val failure = exInfo(
+            LEAKY_MESSAGE,
+            keyword("status-code") to 400L,
+            keyword("sql") to LEAKY_SQL,
+            keyword("args") to RT.vector(1L, 1L, 1L),
+        )
+
+        val outcome = dispatch(errorBoundaryOver(raisingHandler(failure)), boundaryRequest("post", "/card/42"))
+
+        // The retained leak branch with a 4xx status: `(or status-code 500)` is 400, so the STATUS is
+        // preserved and only the entity changes. Rewriting it to 500 would turn a client error into a
+        // server error for a caller that is entitled to the first.
+        assertSanitized(outcome, expectedStatus = 400L)
+    }
+
+    @TestFactory
+    @DisplayName("Classification: each non-disclosing ex-data key alone still passes a 404 through")
+    fun eachNonDisclosingExDataKeyStillPassesThrough(): List<DynamicNode> =
+        NON_DISCLOSING_EX_DATA_KEY_NAMES.map { name ->
+            DynamicTest.dynamicTest("$name alongside :status-code 404 is still \"no other info\"") {
+                val key = if (name.contains('/')) {
+                    val parts = name.split('/')
+                    ClojureRuntime.keyword(parts[0], parts[1])
+                } else {
+                    keyword(name)
+                }
+                val failure = exInfo("Not found.", keyword("status-code") to 404L, key to "anything")
+
+                val outcome = dispatch(
+                    errorBoundaryOver(raisingHandler(failure)),
+                    boundaryRequest("get", RELATIVE_CARD_ITEM),
+                )
+
+                // These five are the keys `api-exception-response` removes before asking whether any
+                // ex-data is left (exceptions.clj:32). Getting the set wrong in either direction is
+                // silent: a missing key sanitizes a contract 404, and an extra one passes a leak.
+                assertSame(
+                    failure,
+                    outcome.assertRaisedOnce(),
+                    "$name is in the retained dissoc set, so a 404 carrying only it is still the retained " +
+                        "plain-text branch and must pass through"
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("Classification: a client disconnect passes through, directly and wrapped in a cause")
+    fun aClientDisconnectPassesThroughDirectlyAndWrapped() {
+        val direct = jettyEofException("early eof")
+        val wrapped = RuntimeException("dispatch failed", RuntimeException("adapter failed", jettyEofException("eof")))
+
+        listOf(direct, wrapped).forEach { failure ->
+            val outcome = dispatch(errorBoundaryOver(raisingHandler(failure)), boundaryRequest("get", RELATIVE_ROOT))
+
+            // `EofException` has its own retained defmethod, which logs at INFO and answers 204
+            // (exceptions.clj:70-76). A client that hung up must not become a logged 500, and the
+            // wrapped shape is checked too because the retained defmethod dispatches on the TOP-LEVEL
+            // class and would miss it -- so the boundary walking the chain is what preserves the
+            // outcome in both shapes rather than sanitizing one of them.
+            assertSame(
+                failure,
+                outcome.assertRaisedOnce(),
+                "A client disconnect must pass through: ${failure.javaClass.name}"
+            )
+        }
+    }
+
+    @Test
+    @DisplayName("Classification: a self-referential cause chain terminates instead of looping")
+    fun aSelfReferentialCauseChainTerminates() {
+        // A throwable whose cause is itself is legal on the JVM (`initCause` refuses it, but the
+        // two-argument constructor does not stop a graph built this way), and a naive walk would not
+        // return. Asserted because the failure mode is a hung request thread, not a wrong answer.
+        val looping = SelfCausedException(LEAKY_MESSAGE)
+
+        val outcome = dispatch(errorBoundaryOver(raisingHandler(looping)), boundaryRequest("get", RELATIVE_ROOT))
+
+        assertSanitized(outcome, expectedStatus = 500L)
+    }
+
+    @Test
+    @DisplayName("Classification: raise called with something that is not a Throwable passes through")
+    fun aNonThrowableRaiseValuePassesThrough() {
+        val notAThrowable = "this is not a throwable"
+        val guarded = errorBoundaryOver(
+            ScriptedHandler { _, _, raise -> raise.invoke(notAThrowable) }
+        )
+
+        val outcome = dispatch(guarded, boundaryRequest("get", RELATIVE_ROOT))
+
+        // Unclassifiable -- no ex-data, no cause chain, no message -- so it is handed on untouched
+        // rather than turned into a sanitized 500 that would hide the caller's bug behind this
+        // boundary's own body.
+        assertTrue(outcome.responses.isEmpty(), "respond must not be invoked for an unclassifiable value")
+        assertSame(notAThrowable, outcome.failures.single(), "The value must reach the host unchanged")
+    }
+
+    @Test
+    @DisplayName("Classification: a synchronous throw out of the handler is sanitized like a raise")
+    fun aSynchronousThrowIsSanitizedLikeARaise() {
+        val failure = leakyDatabaseFailure()
+        val guarded = errorBoundaryOver(ScriptedHandler { _, _, _ -> throw failure })
+
+        val outcome = dispatch(guarded, boundaryRequest("get", RELATIVE_ROOT))
+
+        // The two legs deliver the same failure differently -- the retained handler throws `ex-info`
+        // synchronously and `catch-uncaught-exceptions` converts it, while `RingTypes.dispatch` calls
+        // `raise` directly -- so treating them differently would make the legs diverge for a reason
+        // that has nothing to do with the failure.
+        assertSanitized(outcome, expectedStatus = 500L)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 7b. The response path: a 5xx a handler RETURNED rather than threw
+    // ---------------------------------------------------------------------------------------------
+
+    @TestFactory
+    @DisplayName("Response: a 5xx response is sanitized and the whole map is replaced")
+    fun serverErrorResponsesAreSanitized(): List<DynamicNode> =
+        listOf(500L, 503L).map { status ->
+            DynamicTest.dynamicTest("a $status response is replaced entirely") {
+                val leaking = RT.map(
+                    keyword("status"), status,
+                    keyword("headers"), clojureHeaders(mapOf(CONTENT_TYPE_HEADER to JSON_CONTENT_TYPE)),
+                    keyword("body"), LEAKY_MESSAGE + " " + LEAKY_SQL,
+                )
+
+                val outcome = dispatch(
+                    errorBoundaryOver(respondingHandler(leaking)),
+                    boundaryRequest("get", RELATIVE_ROOT),
+                )
+
+                assertSanitized(outcome, expectedStatus = status)
+                // Replaced rather than updated: a `Content-Length` or `Content-Type` computed for the
+                // leaking entity must not survive next to a shorter one. `add-content-type` and
+                // `wrap-streamed-json-response` label the replacement themselves.
+                assertEquals(
+                    setOf<Any?>(keyword("status"), keyword("body")),
+                    asMap(outcome.assertRespondedOnce(), "the sanitized response").keys,
+                    "The sanitized response must be exactly {:status :body}; a surviving :headers map could " +
+                        "carry a stale Content-Length for a body that no longer exists"
+                )
+            }
+        }
+
+    @TestFactory
+    @DisplayName("Response: every response that is not a 5xx passes through untouched")
+    fun everyResponseThatIsNotAServerErrorPassesThroughUntouched(): List<DynamicNode> =
+        untouchedResponseCases().map { (description, response) ->
+            DynamicTest.dynamicTest(description) {
+                val outcome = dispatch(
+                    errorBoundaryOver(respondingHandler(response)),
+                    boundaryRequest("get", RELATIVE_ROOT),
+                )
+
+                // The contract half of the boundary. `nil` is a handler DECLINING the request, which
+                // must fall through to the host's own 404 rather than become anything here; the 204s
+                // and the four error bodies are the frozen wire format of the four operations.
+                assertSame(
+                    response,
+                    outcome.assertRespondedOnce(),
+                    "$description must reach the host as the same value"
+                )
+            }
+        }
+
+    // ---------------------------------------------------------------------------------------------
+    // 7c. What the client is given -- the whole of P6-1
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("P6-1: the sanitized body carries exactly :message and :error_id, and the id is a UUID")
+    fun theSanitizedBodyCarriesExactlyMessageAndErrorId() {
+        val outcome = dispatch(
+            errorBoundaryOver(raisingHandler(leakyDatabaseFailure())),
+            boundaryRequest("get", RELATIVE_ROOT),
+        )
+
+        val body = asMap(ringValue(outcome.assertRespondedOnce(), "body"), "the sanitized body")
+        assertEquals(
+            setOf<Any?>(keyword(MESSAGE_KEY), keyword(ERROR_ID_KEY)),
+            body.keys,
+            "The body must be exactly {:message :error_id}; every additional key is a disclosure decision " +
+                "nobody made"
+        )
+        assertEquals(
+            SANITIZED_MESSAGE_TEXT,
+            body[keyword(MESSAGE_KEY)],
+            "The text must match the retained hide-stacktraces branch (exceptions.clj:46-49) so an operator " +
+                "who enables that setting product-wide sees one message rather than two"
+        )
+        val errorId = body[keyword(ERROR_ID_KEY)] as? String
+            ?: fail("The :error_id is ${body[keyword(ERROR_ID_KEY)]}, which is not a string")
+        assertEquals(
+            errorId,
+            UUID.fromString(errorId).toString(),
+            "The :error_id must be a parseable UUID: it is what a user quotes and an operator greps for"
+        )
+    }
+
+    @Test
+    @DisplayName("P6-1: the sanitized response discloses nothing about the failure, the schema or the SQL")
+    fun theSanitizedResponseDisclosesNothingAboutTheFailure() {
+        val outcome = dispatch(
+            errorBoundaryOver(raisingHandler(leakyDatabaseFailure())),
+            boundaryRequest("get", RELATIVE_ROOT),
+        )
+        val response = outcome.assertRespondedOnce()
+
+        // Asserted twice over, because the two renderings can disagree: `pr-str` is what a Clojure
+        // reader sees and `metabase.util.json/encode` is what the retained JSON middleware actually
+        // writes to the socket (src/metabase/server/middleware/json.clj:62-68).
+        val printed = ClojureRuntime.fn(CLOJURE_CORE_NS, "pr-str").invoke(response) as String
+        val encoded = ClojureRuntime.fn(JSON_NS, JSON_ENCODE_FN).invoke(ringValue(response, "body")) as String
+
+        FORBIDDEN_DISCLOSURES.forEach { forbidden ->
+            assertFalse(
+                printed.contains(forbidden, ignoreCase = true),
+                "The sanitized response discloses \"$forbidden\": $printed"
+            )
+            assertFalse(
+                encoded.contains(forbidden, ignoreCase = true),
+                "The serialized body discloses \"$forbidden\": $encoded"
+            )
+        }
+        // The measured baseline was 19,499 bytes on one leg and 72,021 on the other; the replacement
+        // is a fixed two-key entity, so its size is bounded by construction rather than by the size
+        // of the failure. Asserted as an order of magnitude, not a byte count.
+        assertTrue(
+            encoded.length < MAX_SANITIZED_BODY_LENGTH,
+            "The sanitized body is ${encoded.length} characters, which is too large to be two short keys: $encoded"
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 7d. What the protected log is given -- the whole of P7-1
+    //
+    // Captured through the REAL Log4j 2 path: `metabase.logger.core/messages` returns the entries the
+    // host's own `metabase-appender` buffered, which is the same buffer `/api/logger/logs` serves
+    // (`src/metabase/logger/core.clj:30-34,43-50`). A stubbed logger would prove that some object was
+    // called; this proves the record reaches the host's provider, at ERROR, with the throwable.
+    //
+    // ONE EMISSION IS NOT ONE BUFFERED ENTRY, and the difference is measured rather than assumed.
+    // `metabase.logger.core` attaches its appender to EVERY existing LoggerConfig when it loads, so a
+    // single event is buffered once per config that matches -- observed as two entries per emission in
+    // a `:dev:test` JVM, from the `metabase` config and the root config. Every count assertion below
+    // is therefore against a fan-out measured in the same test, through the identical var path, which
+    // is what makes "exactly one record per failure" testable without hard-coding the host's layout.
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("P7-1: exactly one ERROR record per failure, at metabase.compat.error-boundary, with the throwable")
+    fun exactlyOneErrorRecordIsWrittenPerFailure() {
+        val fanOut = measureAppenderFanOut()
+        val failure = leakyDatabaseFailure()
+
+        val outcome = dispatch(
+            errorBoundaryOver(raisingHandler(failure)),
+            boundaryRequest("get", RELATIVE_CARD_ITEM),
+        )
+
+        val errorId = sanitizedErrorId(outcome)
+        val records = boundaryRecordsFor(errorId)
+        assertEquals(
+            fanOut,
+            records.size,
+            "One failure must produce exactly one emission. The host buffers each emission $fanOut times, so " +
+                "$fanOut entries is one record and ${fanOut * 2} would be two -- a duplicated diagnostic an " +
+                "operator would read as two failures."
+        )
+        records.forEach { record ->
+            assertEquals(
+                "ERROR",
+                record[keyword("level")].toString(),
+                "The record must be at ERROR: it is a request that failed, and INFO would not reach a default " +
+                    "production configuration's attention"
+            )
+            assertEquals(
+                ERROR_BOUNDARY_LOGGER_NAME,
+                record[keyword("fqns")],
+                "The record must come from the logger an operator greps for"
+            )
+            val stackFrames = asList(
+                record[keyword("exception")] ?: fail("The record carries no exception; P7-1's whole point is that " +
+                    "the throwable reaches the protected log"),
+                "the buffered stack frames",
+            )
+            assertTrue(
+                stackFrames.any { frame -> frame.toString().contains(LEAKY_MESSAGE) },
+                "The buffered frames must be the original throwable's: $stackFrames"
+            )
+        }
+    }
+
+    // =============================================================================================
+    // 8. DB-call telemetry: the number the host's own request log prints
+    //
+    // `metabase.server.middleware.log/log-api-call` wraps every API request in
+    // `toucan2.execute/with-call-count` (`src/metabase/server/middleware/log.clj:217-238`, mounted at
+    // `src/metabase/server/handler.clj:86`) and prints `"%.0fms (%s DB calls)"` (`:49-55`). The count
+    // is taken by a 0-arity function bound per request over `*call-count-thunk*` in `toucan2.pipeline`
+    // (`toucan2/execute.clj:104-112`), which toucan invokes once per query from its own pipeline
+    // (`toucan2/pipeline.clj:57-62`). A ported module never enters that pipeline, so unless the
+    // connection it is handed reports its own statements the log says `(0 DB calls)` for real work --
+    // which it did, for every GET, DELETE and 1,001-statement PUT the QA run exercised.
+    //
+    // These four assertions are the unit half of that contract: a real in-memory H2 connection, no
+    // application database and no Metabase harness, with the thunk bound directly over the Var the
+    // host binds. The connection is obtained through `AppDbDataSource().connection` on the AMBIENT
+    // branch, so what is under test is the production acquisition path -- counting wrapper over
+    // borrowed connection -- and not a wrapper constructed by the test.
+    // =============================================================================================
+
+    /**
+     * A stand-in for the thunk the host binds: a 0-arity function that increments a counter.
+     *
+     * An [AFn] subclass, not a Kotlin lambda, because that is what `toucan2.execute` binds -- a
+     * compiled Clojure `(fn [] ...)`, which is an `AFn`. `AppDbDataSource` invokes it through
+     * `java.lang.Runnable`, which `IFn` extends and `AFn` implements by calling the no-argument
+     * `invoke` overridden here, so this double exercises exactly that route rather than a
+     * convenient approximation of it.
+     *
+     * The counter is an [AtomicInteger] for visibility rather than for contention: one thread
+     * writes it and one thread reads it, and they are the same thread.
+     */
+    private class RecordingCallCountThunk : AFn() {
+        val invocations: AtomicInteger = AtomicInteger()
+
+        override fun invoke(): Any? {
+            invocations.incrementAndGet()
+            return null
+        }
+    }
+
+    /** A thunk that fails, so it can be established that a failing counter is not a failing query. */
+    private class ThrowingCallCountThunk : AFn() {
+        override fun invoke(): Any? =
+            throw IllegalStateException("the host's call-count thunk failed")
+    }
+
+    /**
+     * Run [body] against a counted connection over a fresh in-memory database, with [thunk] bound
+     * over the host's call-count Var for the duration.
+     *
+     * The probe table is created on the OWNER connection before the bindings are pushed, so the DDL
+     * is deliberately outside the counted window: every increment the assertions see is one the body
+     * caused.
+     *
+     * The connection handed to [body] comes from `AppDbDataSource().connection` with the owner bound
+     * over `*current-connectable*`, which is the ambient branch -- the same path a ported module
+     * takes inside a host fixture transaction. Closing it is inert, so the owner survives the body
+     * and `use` closes it afterwards.
+     *
+     * @param thunk the value to bind: a [RecordingCallCountThunk], a [ThrowingCallCountThunk], `null`
+     *   for "no counter" -- which is also the Var's root value (`toucan2/pipeline.clj:35-38`) -- or
+     *   anything else, to establish that a value that is not invokable is treated as no counter.
+     */
+    private fun <T> withCountedProbeConnection(thunk: Any?, body: (Connection) -> T): T {
+        ClojureRuntime.require(TOUCAN_CONNECTION_NS)
+        ClojureRuntime.require(TOUCAN_PIPELINE_NS)
+        val connectable = RT.`var`(TOUCAN_CONNECTION_NS, CURRENT_CONNECTABLE_VAR)
+        val callCount = RT.`var`(TOUCAN_PIPELINE_NS, CALL_COUNT_THUNK_VAR)
+
+        return DriverManager.getConnection(ambientProbeUrl()).use { owner ->
+            owner.createStatement().use { statement -> statement.execute(COUNT_PROBE_TABLE_DDL) }
+            Var.pushThreadBindings(RT.map(connectable, owner, callCount, thunk))
+            try {
+                body(AppDbDataSource().connection)
+            } finally {
+                Var.popThreadBindings()
+            }
+        }
+    }
+
+    /** The probe table's row count on [connection]. */
+    private fun countProbeRowsOn(connection: Connection): Int =
+        connection.createStatement().use { statement ->
+            statement.executeQuery(COUNT_PROBE_COUNT).use { rows ->
+                assertTrue(rows.next(), "A count query returns a row")
+                rows.getInt(1)
+            }
+        }
+
+    /**
+     * Every ordinary statement execution reports exactly one DB call, whichever member ran it.
+     *
+     * Four executions through three different members -- `Statement.executeUpdate`,
+     * `PreparedStatement.executeUpdate`, `Statement.executeQuery` and `Statement.execute` -- because
+     * a wrapper that covered one and forwarded another would count reads and lose writes, or the
+     * reverse, and either way the log would report a number that was neither right nor obviously
+     * wrong. The count is asserted after each one rather than only at the end, so a member that
+     * counted twice is distinguishable from a member that counted none.
+     *
+     * `Statement.getConnection()` is asserted to be the counted connection, which closes the one
+     * route by which a caller holding a counted statement could obtain an uncounted connection.
+     */
+    @Test
+    @DisplayName("AppDbDataSource: every statement execution reports one DB call to the host's counter")
+    fun everyStatementExecutionReportsOneDbCall() {
+        val thunk = RecordingCallCountThunk()
+
+        withCountedProbeConnection(thunk) { connection ->
+            connection.createStatement().use { statement ->
+                assertSame(
+                    connection,
+                    statement.connection,
+                    "A counted statement must name the counted connection, not the one underneath it: " +
+                        "otherwise a caller holding a statement can create uncounted statements from it."
+                )
+                statement.executeUpdate(COUNT_PROBE_LITERAL_INSERT)
+            }
+            assertEquals(
+                1,
+                thunk.invocations.get(),
+                "Statement.executeUpdate must report exactly one DB call, which is toucan's own " +
+                    "granularity: its counting method is a `:before` that fires once per query " +
+                    "(`toucan2/pipeline.clj:57-62`)."
+            )
+
+            connection.prepareStatement(COUNT_PROBE_INSERT).use { statement ->
+                statement.setInt(1, 2)
+                statement.executeUpdate()
+            }
+            assertEquals(
+                2,
+                thunk.invocations.get(),
+                "PreparedStatement.executeUpdate must report one DB call. Exposed issues every write " +
+                    "through a prepared statement, so a wrapper that missed this member would report " +
+                    "zero for every create, delete and ordering replacement."
+            )
+
+            assertEquals(
+                2,
+                countProbeRowsOn(connection),
+                "Both inserts must have reached the database: counting must not replace executing."
+            )
+            assertEquals(
+                3,
+                thunk.invocations.get(),
+                "Statement.executeQuery must report one DB call -- the GET list query's own member."
+            )
+
+            connection.createStatement().use { statement -> statement.execute(COUNT_PROBE_LITERAL_INSERT) }
+            assertEquals(
+                4,
+                thunk.invocations.get(),
+                "Statement.execute must report one DB call as well; the return type is not the contract."
+            )
+        }
+    }
+
+    /**
+     * A batch reports one DB call PER ENTRY, and a discarded batch reports none.
+     *
+     * Per entry rather than per statement, because per statement would be accurate and useless: the
+     * retained implementation's 1,000-entry `PUT /api/bookmark/ordering` logs 1,001 DB calls -- one
+     * delete and one per row -- and the whole point of the number is that the two implementations'
+     * logs can be compared for the same request. A batched port that reported `1` would look like a
+     * thousand-fold improvement that had not happened.
+     *
+     * `clearBatch` is asserted in the same test because the two are one rule: the count owed is the
+     * number of entries queued SINCE the last execution or clear, so a batch that is built and then
+     * discarded owes nothing, and a wrapper that only ever added would over-report the next batch by
+     * everything it had ever queued.
+     */
+    @Test
+    @DisplayName("AppDbDataSource: a batch reports one DB call per entry, and a cleared batch none")
+    fun aBatchReportsOneDbCallPerEntry() {
+        val thunk = RecordingCallCountThunk()
+
+        withCountedProbeConnection(thunk) { connection ->
+            connection.prepareStatement(COUNT_PROBE_INSERT).use { statement ->
+                repeat(COUNTED_BATCH_SIZE) { index ->
+                    statement.setInt(1, index)
+                    statement.addBatch()
+                }
+                assertEquals(
+                    0,
+                    thunk.invocations.get(),
+                    "addBatch queues a row; it executes nothing, so it must report nothing."
+                )
+                statement.executeBatch()
+                assertEquals(
+                    COUNTED_BATCH_SIZE,
+                    thunk.invocations.get(),
+                    "executeBatch must report one DB call for each of the $COUNTED_BATCH_SIZE queued " +
+                        "entries, so a 1,000-row ordering replacement reports 1,000 and is comparable " +
+                        "with the retained implementation's 1,001."
+                )
+
+                repeat(COUNTED_BATCH_SIZE) { index ->
+                    statement.setInt(1, index)
+                    statement.addBatch()
+                }
+                statement.clearBatch()
+                statement.executeBatch()
+                assertEquals(
+                    COUNTED_BATCH_SIZE,
+                    thunk.invocations.get(),
+                    "A batch that was cleared before execution sent nothing, so it owes nothing -- and " +
+                        "the entries it once held must not be attributed to the empty execution that " +
+                        "followed."
+                )
+            }
+
+            assertEquals(
+                COUNTED_BATCH_SIZE,
+                countProbeRowsOn(connection),
+                "The batch must have inserted its $COUNTED_BATCH_SIZE rows, and the cleared one none."
+            )
+        }
+    }
+
+    @Test
+    @DisplayName("P7-1: the record names the route, method, URI, operation, implementation, stage and error id")
+    fun theRecordNamesEveryFieldNeededToDiagnoseTheFailure() {
+        measureAppenderFanOut()
+
+        val outcome = dispatch(
+            errorBoundaryOver(raisingHandler(leakyDatabaseFailure())),
+            boundaryRequest("post", RELATIVE_CARD_ITEM),
+        )
+
+        val errorId = sanitizedErrorId(outcome)
+        val message = boundaryRecordsFor(errorId).first()[keyword("msg")].toString()
+        listOf(
+            BOOKMARK_PREFIX,
+            "POST",
+            "$MOUNT_POINT$RELATIVE_CARD_ITEM",
+            "operation=$RELATIVE_CARD_ITEM",
+            "implementation=$IMPLEMENTATION_KOTLIN",
+            "stage=$STAGE_MODULE_DISPATCH",
+            "error_id=$errorId",
+            RuntimeException::class.java.name,
+        ).forEach { expected ->
+            assertTrue(
+                message.contains(expected),
+                "The record must name \"$expected\" -- P7-1 asks for the route, the operation, the module and a " +
+                    "safe failure stage, with the identifier the client was given. The message was: $message"
+            )
+        }
+        // The identifier is what joins the two outputs. A record with its own id would leave a user's
+        // report unmatchable against the log, which is the state P7-1 describes.
+        assertTrue(
+            message.contains(errorId),
+            "The record's error_id must be the one in the client's body; the body said $errorId"
+        )
+    }
+
+    @Test
+    @DisplayName("P7-1: the record carries no query string, header, body or session key")
+    fun theRecordCarriesNoRequestSecrets() {
+        measureAppenderFanOut()
+        val request = boundaryRequest(
+            "put",
+            RELATIVE_ORDERING,
+            mapOf(
+                RING_QUERY_STRING to SECRET_QUERY_STRING,
+                RING_HEADERS to clojureHeaders(
+                    mapOf(
+                        "x-metabase-session" to SECRET_SESSION_KEY,
+                        "authorization" to SECRET_AUTHORIZATION,
+                        "cookie" to SECRET_COOKIE,
+                    )
+                ),
+                RING_BODY to ByteArrayInputStream(SECRET_REQUEST_BODY.toByteArray(StandardCharsets.UTF_8)),
+            ),
+        )
+
+        val outcome = dispatch(errorBoundaryOver(raisingHandler(leakyDatabaseFailure())), request)
+
+        val message = boundaryRecordsFor(sanitizedErrorId(outcome)).first()[keyword("msg")].toString()
+        listOf(
+            SECRET_QUERY_STRING,
+            SECRET_SESSION_KEY,
+            SECRET_AUTHORIZATION,
+            SECRET_COOKIE,
+            SECRET_REQUEST_BODY,
+            LEAKY_SQL,
+        ).forEach { secret ->
+            assertFalse(
+                message.contains(secret),
+                "The protected log must not accumulate request secrets; it carried \"$secret\": $message"
+            )
+        }
+    }
+
+    @Test
+    @DisplayName("P7-1: a 5xx response is recorded with the module-response stage")
+    fun aServerErrorResponseIsRecordedWithItsOwnStage() {
+        measureAppenderFanOut()
+        val leaking = RT.map(keyword("status"), 500L, keyword("body"), LEAKY_MESSAGE)
+
+        val outcome = dispatch(
+            errorBoundaryOver(respondingHandler(leaking)),
+            boundaryRequest("get", RELATIVE_ROOT),
+        )
+
+        // A distinct stage because the two are distinct faults: a handler that RETURNED a 5xx has not
+        // thrown, so there is no throwable to attach, and an operator reading `module-response` knows
+        // not to look for one.
+        val record = boundaryRecordsFor(sanitizedErrorId(outcome)).first()
+        assertTrue(
+            record[keyword("msg")].toString().contains("stage=$STAGE_MODULE_RESPONSE"),
+            "Expected the module-response stage: ${record[keyword("msg")]}"
+        )
+        assertNull(
+            record[keyword("exception")],
+            "A 5xx response carries no throwable, so the record must not claim one"
+        )
+    }
+
+    @Test
+    @DisplayName("P7-1: the rollback implementation is named in its own records")
+    fun theRollbackImplementationIsNamedInItsOwnRecords() {
+        measureAppenderFanOut()
+        val guarded = RingEntryPoint.errorBoundary(
+            raisingHandler(leakyDatabaseFailure()),
+            BOOKMARK_PREFIX,
+            IMPLEMENTATION_CLOJURE,
+        )
+
+        val outcome = dispatch(guarded, boundaryRequest("get", RELATIVE_ROOT))
+
+        // The leak is inherited from the retained middleware, so it is present on the
+        // `-Dmb.bookmarks.impl=clojure` leg too -- with a LARGER body, because Toucan's ex-data adds
+        // `sql`, `args` and `uncompiled`. Both arms of the switch are wrapped, and the label is how a
+        // record says which one served the request.
+        assertSanitized(outcome, expectedStatus = 500L)
+        assertTrue(
+            boundaryRecordsFor(sanitizedErrorId(outcome)).first()[keyword("msg")].toString()
+                .contains("implementation=$IMPLEMENTATION_CLOJURE"),
+            "The rollback leg's records must name it, or a bug report cannot be attributed to an implementation"
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 7e. The message builder, tested as the pure function it is
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("Message: every field is present and nothing else is")
+    fun theMessageBuilderNamesEveryFieldAndNothingElse() {
+        val message = errorBoundaryLogMessage(
+            prefix = BOOKMARK_PREFIX,
+            implementation = IMPLEMENTATION_KOTLIN,
+            stage = STAGE_MODULE_DISPATCH,
+            method = "DELETE",
+            uri = "$MOUNT_POINT$RELATIVE_CARD_ITEM",
+            operation = RELATIVE_CARD_ITEM,
+            errorId = FIXED_ERROR_ID,
+            failure = "java.sql.SQLException",
+        )
+
+        assertEquals(
+            "Request failed inside the /bookmark route error boundary: stage=module-dispatch " +
+                "implementation=kotlin route-prefix=/bookmark method=DELETE uri=/api/bookmark/card/42 " +
+                "operation=/card/42 error_id=$FIXED_ERROR_ID failure=java.sql.SQLException. " +
+                "The client received a generic response; the throwable is attached to this record.",
+            message,
+            "The line is asserted whole rather than by substring, so a field silently dropped or renamed is a " +
+                "failure here rather than an operator's problem later"
+        )
+    }
+
+    @Test
+    @DisplayName("Message: an unreadable field is named rather than left empty")
+    fun theMessageBuilderNamesAnAbsentFieldUnknown() {
+        val message = errorBoundaryLogMessage(
+            prefix = BOOKMARK_PREFIX,
+            implementation = IMPLEMENTATION_KOTLIN,
+            stage = STAGE_MODULE_RESPONSE,
+            method = null,
+            uri = null,
+            operation = null,
+            errorId = FIXED_ERROR_ID,
+            failure = null,
+        )
+
+        // An empty `method=` would read as a bug in the logging rather than as a fact about the
+        // request, and a record nobody trusts is a record nobody uses.
+        listOf("method=unknown", "uri=unknown", "operation=unknown", "failure=unknown").forEach { expected ->
+            assertTrue(message.contains(expected), "Expected \"$expected\" in: $message")
+        }
+    }
+
+    @Test
+    @DisplayName("Message: control characters are neutralised and over-long values truncated")
+    fun theMessageBuilderNeutralisesControlCharactersAndTruncates() {
+        val forged = "/card/42\nERROR forged :: an injected second log line"
+        val overlong = "/card/" + "9".repeat(OVERLONG_FIELD_LENGTH)
+
+        val message = errorBoundaryLogMessage(
+            prefix = BOOKMARK_PREFIX,
+            implementation = IMPLEMENTATION_KOTLIN,
+            stage = STAGE_MODULE_DISPATCH,
+            method = "GET",
+            uri = overlong,
+            operation = forged,
+            errorId = FIXED_ERROR_ID,
+            failure = null,
+        )
+
+        // `method`, `uri` and `operation` are client-controlled. Jetty rejects a newline in a request
+        // target long before it reaches the boundary, but a log line assembled from client input is
+        // worth making unforgeable rather than arguing about reachability.
+        assertFalse(message.contains('\n'), "A newline in a field must not be able to start a second line: $message")
+        assertTrue(message.contains("operation=/card/42?ERROR forged"), "The newline should be replaced: $message")
+        assertFalse(message.contains(overlong), "The over-long field must not appear whole: $message")
+        assertTrue(
+            message.contains("uri=" + overlong.take(LOGGED_FIELD_BOUND) + "... "),
+            "An over-long field must be truncated at $LOGGED_FIELD_BOUND characters and marked: $message"
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 7f. Exactly once
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("Exactly once: the sanitize path answers respond once and never raises")
+    fun theSanitizePathAnswersRespondOnceAndNeverRaises() {
+        val outcome = dispatch(
+            errorBoundaryOver(raisingHandler(leakyDatabaseFailure())),
+            boundaryRequest("get", RELATIVE_ROOT),
+        )
+
+        assertEquals(1, outcome.responses.size, "respond must be invoked exactly once, not ${outcome.responses.size}")
+        assertTrue(
+            outcome.failures.isEmpty(),
+            "raise must not be invoked as well: answering both corrupts a response already in flight"
+        )
+        assertSame(
+            RESPOND_RETURN,
+            outcome.returnedValue(),
+            "The boundary must return what respond returned, because the retained chain propagates that value " +
+                "outward and Metabase's test client reads the outermost one as the response " +
+                "(test/metabase/test/http_client.clj:407)"
+        )
+    }
+
+    @Test
+    @DisplayName("Exactly once: a failure after the response is rethrown rather than answered again")
+    fun aFailureAfterTheResponseIsRethrownRatherThanAnsweredAgain() {
+        measureAppenderFanOut()
+        val respond = RecordingContinuation(RESPOND_RETURN)
+        val raise = RecordingContinuation(RAISE_RETURN)
+        val guarded = errorBoundaryOver(
+            ScriptedHandler { _, innerRespond, _ ->
+                innerRespond.invoke(okResponse())
+                throw IllegalStateException(POST_RESPONSE_FAILURE)
+            }
+        ) as IFn
+
+        val failure = assertFailsWith<IllegalStateException> {
+            guarded.invoke(boundaryRequest("get", RELATIVE_ROOT), respond, raise)
+        }
+
+        // A failure arriving once the host has its answer is a fault in the handler, not a response to
+        // be produced. Sanitizing it would mean a second `respond` on a response already in flight,
+        // and swallowing it would hide the fault entirely -- so it is recorded and rethrown.
+        assertEquals(POST_RESPONSE_FAILURE, failure.message, "The original failure must be rethrown unchanged")
+        assertEquals(1, respond.values.size, "respond must still have been invoked exactly once")
+        assertTrue(raise.values.isEmpty(), "raise must not be invoked for a post-response fault")
+        assertTrue(
+            boundaryRecordsWith(POST_RESPONSE_STAGE_MARKER).isNotEmpty(),
+            "The post-response fault must still be recorded, with its own stage, or it reaches nobody"
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 7g. The two facts the boundary must keep true about the retained middleware it answers ahead of
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("Message: the closing sentence describes the stage's actual outcome")
+    fun theMessageBuilderDescribesTheOutcomeOfEachStage() {
+        val answered = listOf(STAGE_MODULE_DISPATCH, STAGE_MODULE_RESPONSE).map { stage ->
+            stage to errorBoundaryLogMessage(
+                prefix = BOOKMARK_PREFIX,
+                implementation = IMPLEMENTATION_KOTLIN,
+                stage = stage,
+                method = "GET",
+                uri = MOUNT_POINT,
+                operation = RELATIVE_ROOT,
+                errorId = FIXED_ERROR_ID,
+                failure = null,
+            )
+        }
+        answered.forEach { (stage, message) ->
+            assertTrue(
+                message.endsWith("The client received a generic response; the throwable is attached to this record."),
+                "The $stage record must say the client was answered, because it was: $message"
+            )
+        }
+
+        val afterResponse = errorBoundaryLogMessage(
+            prefix = BOOKMARK_PREFIX,
+            implementation = IMPLEMENTATION_KOTLIN,
+            stage = POST_RESPONSE_STAGE_MARKER.substringAfter('='),
+            method = "GET",
+            uri = MOUNT_POINT,
+            operation = RELATIVE_ROOT,
+            errorId = FIXED_ERROR_ID,
+            failure = "java.lang.IllegalStateException",
+        )
+
+        // The post-response fault is re-thrown, not answered. A record claiming a generic response
+        // there would send whoever reads it hunting for a 500 the client never received -- which is
+        // the misdescribed-diagnostic failure P7-1 exists to close, in miniature.
+        assertFalse(
+            afterResponse.contains("The client received a generic response"),
+            "The post-response record must not claim a response the client never got: $afterResponse"
+        )
+        assertTrue(
+            afterResponse.endsWith(
+                "The host had already been answered, so this failure was re-thrown to the retained exception " +
+                    "middleware rather than answered here; the throwable is attached to this record."
+            ),
+            "The post-response record must say what actually happened to the failure: $afterResponse"
+        )
+    }
+
+    @Test
+    @DisplayName("Counter: an unhandled failure still increments :metabase-api/unhandled-errors")
+    fun anUnhandledFailureStillIncrementsTheRetainedUnhandledErrorCounter() {
+        // `api-exception-response` counts an unhandled API failure before it builds a body
+        // (`src/metabase/server/middleware/exceptions.clj:58-59`). The boundary answers those
+        // failures through `respond`, so that middleware never sees them -- and a counter that
+        // silently stops moving while a route fails is precisely the observability regression P7-1
+        // is about. The condition is reproduced exactly: `(nil? status-code)`, nothing wider.
+        val counted = recordedCounterMetrics {
+            assertSanitized(dispatch(errorBoundaryOver(raisingHandler(leakyDatabaseFailure())), rootRequest()), 500L)
+        }
+
+        assertEquals(
+            listOf(UNHANDLED_ERRORS_METRIC),
+            counted,
+            "An unhandled failure must increment exactly the metric the retained middleware increments, once"
+        )
+    }
+
+    @TestFactory
+    @DisplayName("Counter: nothing else increments it")
+    fun onlyAnUnhandledFailureIncrementsTheCounter(): List<DynamicNode> =
+        listOf(
+            Triple(
+                "a failure that carries its own status-code",
+                { errorBoundaryOver(raisingHandler(exInfo(LEAKY_MESSAGE, keyword("status-code") to 400L, keyword("sql") to LEAKY_SQL))) },
+                true
+            ),
+            Triple(
+                "a 5xx the implementation returned as a response",
+                { errorBoundaryOver(respondingHandler(RT.map(keyword("status"), 503L, keyword("body"), LEAKY_SQL))) },
+                true
+            ),
+            Triple(
+                "a contract 404 that passes through",
+                { errorBoundaryOver(raisingHandler(exInfo("Not found.", keyword("status-code") to 404L))) },
+                false
+            ),
+        ).map { (what, build, _) ->
+            DynamicTest.dynamicTest(what) {
+                val counted = recordedCounterMetrics { dispatch(build(), rootRequest()) }
+                assertTrue(
+                    counted.isEmpty(),
+                    "The retained middleware does not count $what -- `(nil? status-code)` is its whole " +
+                        "condition -- so the boundary must not either, got $counted"
+                )
+            }
+        }
+
+    // =============================================================================================
+    // Error-boundary helpers
+    // =============================================================================================
+
+    /**
+     * Runs [body] with a recording analytics reporter installed, and answers the metrics counted.
+     *
+     * The reporter is installed through the host's own `set-reporter!`/`get-reporter`
+     * (`src/metabase/analytics_interface/core.cljc:50-58`) and restored in a `finally`, so nothing
+     * else in this JVM observes it. It is a `java.lang.reflect.Proxy` over the protocol's generated
+     * interface rather than a hand-written class because that interface is not on this module's
+     * COMPILE classpath -- only its test runtime one -- and a proxy is what lets the assertion be
+     * made against the real var rather than against a stub of it.
+     */
+    private fun recordedCounterMetrics(body: () -> Unit): List<Any?> {
+        val counted = mutableListOf<Any?>()
+        // The interface is taken from the protocol map's own `:on-interface` rather than by name:
+        // Clojure GENERATES it when the namespace loads, into its dynamic classloader, so
+        // `Class.forName` from this class cannot see it (verified -- it fails with
+        // ClassNotFoundException). Asking the protocol also means the munged interface NAME never
+        // appears here, only its munged method name, which the proxy has to match on.
+        val protocol = ClojureRuntime.deref(ANALYTICS_NS, REPORTER_PROTOCOL) as? IPersistentMap
+            ?: fail("$ANALYTICS_NS/$REPORTER_PROTOCOL is not a protocol map")
+        val reporterInterface = protocol.valAt(keyword("on-interface")) as? Class<*>
+            ?: fail("$ANALYTICS_NS/$REPORTER_PROTOCOL carries no :on-interface class")
+        val recorder = java.lang.reflect.Proxy.newProxyInstance(
+            reporterInterface.classLoader,
+            arrayOf(reporterInterface),
+        ) { _, method, arguments ->
+            if (method.name == INC_INTERFACE_METHOD) {
+                counted += arguments?.firstOrNull()
+            }
+            null
+        }
+        val previous = ClojureRuntime.fn(ANALYTICS_NS, "get-reporter").invoke()
+        val setReporter = ClojureRuntime.fn(ANALYTICS_NS, "set-reporter!")
+        setReporter.invoke(recorder)
+        try {
+            body()
+        } finally {
+            setReporter.invoke(previous)
+        }
+        return counted.toList()
+    }
+
+    /** The request every counter case drives: `GET` at the prefix root. */
+    private fun rootRequest(): Any = boundaryRequest("get", RELATIVE_ROOT)
+
+    /** A handler that does exactly one scripted thing per request, with the host's own arity. */
+    private class ScriptedHandler(
+        private val behaviour: (request: Any?, respond: IFn, raise: IFn) -> Any?,
+    ) : AFn() {
+
+        override fun invoke(request: Any?, respond: Any?, raise: Any?): Any? =
+            behaviour(request, respond as IFn, raise as IFn)
+    }
+
+    /**
+     * A throwable whose cause is itself.
+     *
+     * `initCause` refuses this, so it is built by overriding the accessor -- which is exactly the
+     * shape a bounded, cycle-guarded chain walk has to survive.
+     */
+    private class SelfCausedException(message: String) : RuntimeException(message) {
+        override val cause: Throwable get() = this
+    }
+
+    /** The boundary under test, over [delegate], on the Kotlin leg. */
+    private fun errorBoundaryOver(delegate: IFn): Any =
+        RingEntryPoint.errorBoundary(delegate, BOOKMARK_PREFIX, IMPLEMENTATION_KOTLIN)
+
+    /** A handler that answers [response] through `respond`. */
+    private fun respondingHandler(response: Any?): IFn =
+        ScriptedHandler { _, respond, _ -> respond.invoke(response) }
+
+    /** A handler that hands [failure] to `raise`, as `RingTypes.dispatch` does. */
+    private fun raisingHandler(failure: Any?): IFn =
+        ScriptedHandler { _, _, raise -> raise.invoke(failure) }
+
+    /** An OpenAPI-capable handler whose specification function records the prefixes it is asked for. */
+    private fun documentedHandler(document: Any?, prefixesSeen: MutableList<Any?>): IFn {
+        val specFunction = object : AFn() {
+            override fun invoke(prefix: Any?): Any? {
+                prefixesSeen += prefix
+                return document
+            }
+        }
+        return ClojureRuntime.fn(OPEN_API_NS, "handler-with-open-api-spec")
+            .invoke(respondingHandler(okResponse()), specFunction) as? IFn
+            ?: fail("$OPEN_API_NS/handler-with-open-api-spec did not return a Ring handler")
+    }
+
+    /** An ordinary successful response, for the paths where its content is immaterial. */
+    private fun okResponse(): Any = RT.map(keyword("status"), 200L, keyword("body"), RT.vector())
+
+    /**
+     * A Ring request shaped as the route map delivers it: absolute `:uri`, relative `:path-info`.
+     *
+     * Distinct from [ringRequest], which builds the request as it arrives BELOW `/api` for the tests
+     * that drive the host's own dispatcher. The boundary sits inside the mount, so what it sees is
+     * the already-rewritten pair, and asserting the log's `uri` and `operation` fields requires both
+     * halves to be exactly what production supplies (`src/metabase/api/util/handlers.clj:18-25`).
+     */
+    private fun boundaryRequest(method: String, relativePath: String, extras: Map<String, Any?> = emptyMap()): Any {
+        val entries = mutableListOf<Any?>()
+        entries += keyword(RING_REQUEST_METHOD)
+        entries += Keyword.intern(null, method.lowercase())
+        entries += keyword(RING_URI)
+        entries += MOUNT_POINT + if (relativePath == RELATIVE_ROOT) "" else relativePath
+        entries += keyword(RING_PATH_INFO)
+        entries += relativePath
+        if (!extras.containsKey(RING_HEADERS)) {
+            entries += keyword(RING_HEADERS)
+            entries += clojureHeaders(emptyMap())
+        }
+        extras.forEach { (name, value) ->
+            entries += keyword(name)
+            entries += value
+        }
+        return RT.map(*entries.toTypedArray())
+    }
+
+    /** `ex-info`, built through Clojure's own constructor so the ex-data is a real `IPersistentMap`. */
+    private fun exInfo(message: String, vararg data: Pair<Any?, Any?>): Throwable {
+        val entries = mutableListOf<Any?>()
+        data.forEach { (key, value) ->
+            entries += key
+            entries += value
+        }
+        return ClojureRuntime.fn(CLOJURE_CORE_NS, "ex-info").invoke(message, RT.map(*entries.toTypedArray()))
+            as? Throwable
+            ?: fail("clojure.core/ex-info did not return a Throwable")
+    }
+
+    /**
+     * The shape P6-1 was reproduced with: a wrapped database failure carrying no `:status-code`.
+     *
+     * A cause chain rather than a single throwable, because that is what reaches the boundary in
+     * production -- Spring's `DispatcherServlet` wraps the Exposed/PostgreSQL failure -- and because a
+     * `Throwable->map` of a chain is what produced the `via` and `cause` keys the measured body had.
+     */
+    private fun leakyDatabaseFailure(): Throwable =
+        RuntimeException(
+            LEAKY_MESSAGE,
+            SQLException("$LEAKY_MESSAGE; statement was $LEAKY_SQL"),
+        )
+
+    /** Jetty's own `EofException`, instantiated reflectively because compat must not compile against it. */
+    private fun jettyEofException(reason: String): Throwable {
+        val eofClass = try {
+            Class.forName(JETTY_EOF_CLASS_NAME)
+        } catch (missing: ClassNotFoundException) {
+            fail(
+                "The retained classpath must carry $JETTY_EOF_CLASS_NAME (jetty-io, deps.edn:173). The boundary " +
+                    "matches it by NAME precisely because clojure-compat declares no Jetty dependency, so this " +
+                    "test is the only place the real class is named. Cause: $missing"
+            )
+        }
+        return eofClass.getConstructor(String::class.java).newInstance(reason) as Throwable
+    }
+
+    /** Asserts the outcome is the sanitized response at [expectedStatus], and returns nothing else. */
+    private fun assertSanitized(outcome: DispatchOutcome, expectedStatus: Long) {
+        val response = outcome.assertRespondedOnce()
+        assertEquals(
+            expectedStatus,
+            ringValue(response, "status"),
+            "The sanitized response must keep the failure's own status -- `(or status-code 500)` as the retained " +
+                "code computes it"
+        )
+        val body = asMap(ringValue(response, "body"), "the sanitized body")
+        assertEquals(
+            SANITIZED_MESSAGE_TEXT,
+            body[keyword(MESSAGE_KEY)],
+            "The sanitized body must carry the retained generic message"
+        )
+        assertTrue(
+            body[keyword(ERROR_ID_KEY)] is String,
+            "The sanitized body must carry a string :error_id, got ${body[keyword(ERROR_ID_KEY)]}"
+        )
+        assertTrue(outcome.failures.isEmpty(), "The sanitize path must not also raise: ${outcome.failures}")
+    }
+
+    /** The `:error_id` of a sanitized response, which is also the key into the buffered records. */
+    private fun sanitizedErrorId(outcome: DispatchOutcome): String =
+        asMap(ringValue(outcome.assertRespondedOnce(), "body"), "the sanitized body")[keyword(ERROR_ID_KEY)] as? String
+            ?: fail("The sanitized body carries no string :error_id")
+
+    /**
+     * How many buffered entries one emission at the boundary's logger produces.
+     *
+     * Emitted through the SAME vars the boundary uses -- `clojure.tools.logging/log*` over
+     * `impl/get-logger` at the same logger name -- so the number measured is the number the boundary's
+     * own record will produce. Also the point at which `metabase.logger.core` is loaded, which is what
+     * attaches the buffering appender: a test that dispatched first would find nothing buffered.
+     */
+    private fun measureAppenderFanOut(): Int {
+        ClojureRuntime.require(LOGGER_CORE_NS)
+        val marker = "$FAN_OUT_MARKER ${UUID.randomUUID()}"
+        val factory = ClojureRuntime.deref(TOOLS_LOGGING_NS, LOGGER_FACTORY_VAR)
+            ?: fail("$TOOLS_LOGGING_NS/$LOGGER_FACTORY_VAR is nil, so the boundary could obtain no logger either")
+        val logger = ClojureRuntime.fn(TOOLS_LOGGING_IMPL_NS, "get-logger").invoke(factory, ERROR_BOUNDARY_LOGGER_NAME)
+        ClojureRuntime.fn(TOOLS_LOGGING_NS, "log*").invoke(logger, keyword("error"), null, marker)
+
+        val fanOut = boundaryRecordsWith(marker).size
+        assertTrue(
+            fanOut > 0,
+            "A control record emitted through $TOOLS_LOGGING_NS/log* at $ERROR_BOUNDARY_LOGGER_NAME was not " +
+                "buffered by $LOGGER_CORE_NS. Either ERROR is disabled for that logger or the host's appender is " +
+                "not attached, and in both cases the assertions below would pass for the wrong reason."
+        )
+        return fanOut
+    }
+
+    /** Buffered records from the boundary's logger whose message contains [marker]. */
+    @Suppress("UNCHECKED_CAST")
+    private fun boundaryRecordsWith(marker: String): List<Map<Any?, Any?>> {
+        val buffered = ClojureRuntime.fn(LOGGER_CORE_NS, "messages").invoke() as? Iterable<Any?>
+            ?: return emptyList()
+        return buffered
+            .mapNotNull { entry -> entry as? Map<Any?, Any?> }
+            .filter { record -> record[keyword("fqns")] == ERROR_BOUNDARY_LOGGER_NAME }
+            .filter { record -> record[keyword("msg")].toString().contains(marker) }
+    }
+
+    /** Buffered boundary records for one error identifier. */
+    private fun boundaryRecordsFor(errorId: String): List<Map<Any?, Any?>> {
+        val records = boundaryRecordsWith("error_id=$errorId")
+        assertTrue(
+            records.isNotEmpty(),
+            "No buffered record names error_id=$errorId. P7-1's expected outcome is one protected ERROR record " +
+                "per failure, joinable to the client's body by that identifier."
+        )
+        return records
+    }
+
+    /** The responses that must reach the host untouched, with the reason each one is in the list. */
+    private fun untouchedResponseCases(): List<Pair<String, Any?>> =
+        listOf(
+            "a 200 list response" to RT.map(keyword("status"), 200L, keyword("body"), RT.vector()),
+            "a 204 with no body" to RT.map(keyword("status"), 204L, keyword("body"), null),
+            "a contract 400" to RT.map(keyword("status"), 400L, keyword("body"), "Bookmark already exists"),
+            "a 403" to RT.map(keyword("status"), 403L, keyword("body"), "You don't have permissions to do that."),
+            "a 404" to RT.map(keyword("status"), 404L, keyword("body"), "Not found."),
+            "a 499 below the server-error boundary" to RT.map(keyword("status"), 499L, keyword("body"), "odd"),
+            "nil -- a handler declining the request" to null,
+        )
+
+    /**
+     * With no counter bound, statements run and nothing is reported -- silently.
+     *
+     * This is the normal state outside an API request: `nil` is the Var's root value
+     * (`toucan2/pipeline.clj:35-38`), which is what a unit test, a CLI command or a background task
+     * sees, and retained toucan code guards the same call the same way with
+     * `(when *call-count-thunk* ...)` (`:57-62`). A wrapper that treated absence as an error would
+     * make the module unusable everywhere the host is not serving HTTP.
+     *
+     * The second case is the one a type-blind implementation would fail: a Var holding a value that
+     * is not invokable at all. `AppDbDataSource` casts what it derefs and treats a miss as no
+     * counter, so a host whose Var shape had moved would lose telemetry rather than lose queries.
+     */
+    @Test
+    @DisplayName("AppDbDataSource: an absent or uninvokable call-count thunk is a silent no-op")
+    fun anAbsentCallCountThunkIsASilentNoOp() {
+        withCountedProbeConnection(null) { connection ->
+            connection.createStatement().use { statement ->
+                assertEquals(
+                    1,
+                    statement.executeUpdate(COUNT_PROBE_LITERAL_INSERT),
+                    "With no counter bound the statement must still execute and report its own row count."
+                )
+            }
+            assertEquals(
+                1,
+                countProbeRowsOn(connection),
+                "The row must be in the database: an absent counter must change nothing about the work."
+            )
+        }
+
+        withCountedProbeConnection(NOT_A_DATA_SOURCE) { connection ->
+            connection.prepareStatement(COUNT_PROBE_INSERT).use { statement ->
+                statement.setInt(1, 1)
+                assertEquals(
+                    1,
+                    statement.executeUpdate(),
+                    "A Var holding a value that cannot be invoked must be read as no counter at all, " +
+                        "not cast blindly: a ClassCastException here would turn missing telemetry into " +
+                        "a failed bookmark request."
+                )
+            }
+        }
+    }
+
+    /**
+     * A counter that throws does not fail the query it was counting.
+     *
+     * The inversion this prevents is the whole reason the guard exists: telemetry that can break a
+     * request is worse than the missing telemetry it replaced. The thunk here throws on its first
+     * invocation, and the assertions require that the statement executed, returned its real result,
+     * and that the failure reached nobody -- including on the statement AFTER the one that failed,
+     * because a guard that gave up on the connection would leave the rest of the request broken.
+     *
+     * This module declares no logging dependency (`backend/clojure-compat/build.gradle.kts`), so the
+     * swallow is necessarily silent; there is no log line to assert and none is claimed.
+     */
+    @Test
+    @DisplayName("AppDbDataSource: a throwing call-count thunk does not fail the statement")
+    fun aThrowingCallCountThunkDoesNotFailTheStatement() {
+        withCountedProbeConnection(ThrowingCallCountThunk()) { connection ->
+            connection.createStatement().use { statement ->
+                assertEquals(
+                    1,
+                    statement.executeUpdate(COUNT_PROBE_LITERAL_INSERT),
+                    "The statement must execute and report its real row count even though the host's " +
+                        "counter threw."
+                )
+            }
+            connection.prepareStatement(COUNT_PROBE_INSERT).use { statement ->
+                statement.setInt(1, 2)
+                statement.executeUpdate()
+            }
+            assertEquals(
+                2,
+                countProbeRowsOn(connection),
+                "Every statement after the first failed count must still run: a failing counter must " +
+                    "not degrade the connection for the rest of the request."
+            )
+        }
+    }
+
+    // =============================================================================================
     // Case descriptions for the dynamic tests
     // =============================================================================================
 
@@ -2319,6 +3808,23 @@ class RingEntryPointTest {
         const val APPLICATION_DB_VAR = "*application-db*"
 
         /**
+         * toucan2's DB-call-count thunk Var, which the host's request log binds per request
+         * (`toucan2/execute.clj:104-112`, from `src/metabase/server/middleware/log.clj:226`) and
+         * which `AppDbDataSource` must invoke once per statement the ported module executes.
+         */
+        const val TOUCAN_PIPELINE_NS = "toucan2.pipeline"
+        const val CALL_COUNT_THUNK_VAR = "*call-count-thunk*"
+
+        /** The batch size the batch-counting assertion queues; large enough that 1 vs N is stark. */
+        const val COUNTED_BATCH_SIZE = 7
+
+        /** A two-column probe table, so a prepared insert has a parameter to bind. */
+        const val COUNT_PROBE_TABLE_DDL = "create table call_count_probe (id int, label varchar(32))"
+        const val COUNT_PROBE_INSERT = "insert into call_count_probe values (?, 'row')"
+        const val COUNT_PROBE_LITERAL_INSERT = "insert into call_count_probe values (1, 'literal')"
+        const val COUNT_PROBE_COUNT = "select count(*) from call_count_probe"
+
+        /**
          * A value that is emphatically not a `javax.sql.DataSource`.
          *
          * Bound over the application-database Var so the fallback branch announces itself in a
@@ -2391,6 +3897,146 @@ class RingEntryPointTest {
         const val RING_BODY = "body"
         const val RING_TOKEN_SCOPES = "token-scopes"
         const val RING_TOKEN_SCOPES_CHECKED = "token-scopes-checked"
+
+        // -----------------------------------------------------------------------------------------
+        // The route error boundary (QA P6-1, P7-1)
+        // -----------------------------------------------------------------------------------------
+
+        /** The two implementation labels `src/metabase/api_routes/routes.clj` passes. */
+        const val IMPLEMENTATION_KOTLIN = "kotlin"
+        const val IMPLEMENTATION_CLOJURE = "clojure"
+
+        /** The logger an operator greps for, and the two keys of the sanitized body. */
+        const val ERROR_BOUNDARY_LOGGER_NAME = "metabase.compat.error-boundary"
+        const val MESSAGE_KEY = "message"
+        const val ERROR_ID_KEY = "error_id"
+
+        /**
+         * The client-visible text, identical to the retained `hide-stacktraces` branch
+         * (`src/metabase/server/middleware/exceptions.clj:46-49`).
+         *
+         * Asserted as a literal rather than read from the implementation, so a change to either side
+         * is a failure here instead of a silent divergence from the retained wording.
+         */
+        const val SANITIZED_MESSAGE_TEXT = "Something went wrong"
+
+        /** The three failure stages the records carry. */
+        const val STAGE_MODULE_DISPATCH = "module-dispatch"
+        const val STAGE_MODULE_RESPONSE = "module-response"
+        const val POST_RESPONSE_STAGE_MARKER = "stage=module-dispatch-after-response"
+
+        /** The host's logging vars, resolved here through the same path the boundary resolves them. */
+        const val LOGGER_CORE_NS = "metabase.logger.core"
+        const val TOOLS_LOGGING_NS = "clojure.tools.logging"
+        const val TOOLS_LOGGING_IMPL_NS = "clojure.tools.logging.impl"
+        const val LOGGER_FACTORY_VAR = "*logger-factory*"
+
+        /** `metabase.util.json/encode` -- what the retained JSON middleware writes to the socket. */
+        const val JSON_ENCODE_FN = "encode"
+
+        /** Distinguishes one control emission from another when the buffer is shared. */
+        const val FAN_OUT_MARKER = "error-boundary-fan-out-probe"
+
+        /**
+         * Jetty's client-disconnect exception, named as a STRING on purpose.
+         *
+         * `clojure-compat` declares no Jetty dependency, so the boundary matches this class by name
+         * and this test is the only place the real class is loaded -- reflectively, from the retained
+         * classpath (`deps.edn:173`).
+         */
+        const val JETTY_EOF_CLASS_NAME = "org.eclipse.jetty.io.EofException"
+
+        /**
+         * The four ex-data keys `api-exception-response` removes BESIDES `:status-code`
+         * (`src/metabase/server/middleware/exceptions.clj:32`).
+         *
+         * `:status-code` itself is excluded from this list because every case in the factory already
+         * supplies it, and `RT.map` refuses a duplicate key.
+         */
+        val NON_DISCLOSING_EX_DATA_KEY_NAMES =
+            listOf("schema", "type", "toucan2/context-trace", "metabase.util.log/context")
+
+        /** The measured shape of the P6-1 leak, reproduced as fixture text. */
+        const val LEAKY_MESSAGE = "ERROR: permission denied for table card_bookmark"
+        const val LEAKY_SQL =
+            "SELECT card_bookmark.id, card_bookmark.card_id FROM card_bookmark WHERE card_bookmark.user_id = ?"
+
+        /** What the post-response fault throws, and what its record must still be findable by. */
+        const val POST_RESPONSE_FAILURE = "the response was already sent"
+
+        /**
+         * The host's analytics interface, and the counter the retained middleware increments for an
+         * unhandled API failure (`src/metabase/server/middleware/exceptions.clj:58-59`, registered at
+         * `src/metabase/analytics/prometheus.clj:843`).
+         *
+         * The reporter is reached through the protocol's GENERATED interface and its MUNGED method
+         * name -- `-inc!` becomes `_inc_BANG_` -- because the recording reporter is a dynamic proxy
+         * over that interface; the interface is not on this module's compile classpath, only on its
+         * test runtime one.
+         */
+        const val ANALYTICS_NS = "metabase.analytics-interface.core"
+        const val REPORTER_PROTOCOL = "Reporter"
+        const val INC_INTERFACE_METHOD = "_inc_BANG_"
+        val UNHANDLED_ERRORS_METRIC: Any = Keyword.intern("metabase-api", "unhandled-errors")
+
+        /**
+         * Everything the measured 500 bodies disclosed, and nothing the sanitized body legitimately
+         * contains.
+         *
+         * The `Throwable->map` keys (`trace`, `via`, `cause`), Toucan's ex-data (`sql`, `args`,
+         * `uncompiled`), the `SQLException` defmethod's addition (`sql-exception-chain`), the schema
+         * object the query touched, the exception class names, the package prefixes that name the
+         * implementation, and a source-file fragment from any stack frame. Compared case-insensitively.
+         */
+        val FORBIDDEN_DISCLOSURES = listOf(
+            "trace",
+            "via",
+            "cause",
+            "sql",
+            "args",
+            "uncompiled",
+            "sql-exception-chain",
+            "card_bookmark",
+            "permission denied",
+            "RuntimeException",
+            "SQLException",
+            "metabase.bookmarks.",
+            "org.jetbrains.exposed.",
+            "jakarta.servlet.",
+            "RingEntryPointTest",
+            ".kt:",
+        )
+
+        /** Request detail a protected log must never accumulate. */
+        const val SECRET_QUERY_STRING = "token=s3cr3t-query-token"
+        const val SECRET_SESSION_KEY = "8f9a1c2e-session-key-value"
+        const val SECRET_AUTHORIZATION = "Bearer s3cr3t-bearer-token"
+        const val SECRET_COOKIE = "metabase.SESSION=s3cr3t-cookie-value"
+        const val SECRET_REQUEST_BODY = """{"orderings":[{"type":"card","item_id":42,"note":"s3cr3t-body"}]}"""
+
+        /** A stable identifier for the pure message-builder assertions. */
+        const val FIXED_ERROR_ID = "0ee1f6b4-4c2f-4d1a-9c1e-3b7f0a5d2e11"
+
+        /**
+         * The bound the boundary applies to a client-controlled log field, mirrored here.
+         *
+         * Stated as a literal rather than imported so that widening the bound in the implementation
+         * fails this assertion instead of passing silently: the point of the bound is that a caller
+         * cannot decide how long a log line is.
+         */
+        const val LOGGED_FIELD_BOUND = 200
+
+        /** Longer than the bound, so the truncation is exercised rather than merely available. */
+        const val OVERLONG_FIELD_LENGTH = 300
+
+        /**
+         * A generous ceiling on the sanitized body.
+         *
+         * The measured baselines were 19,499 and 72,021 bytes; the replacement is a fixed two-key
+         * entity, so this asserts the order of magnitude rather than a byte count that would change
+         * with the identifier's rendering.
+         */
+        const val MAX_SANITIZED_BODY_LENGTH = 200
 
         /** Artifact location. */
         const val MAVEN_REPO_LOCAL_PROPERTY = "maven.repo.local"

@@ -108,15 +108,17 @@ import jakarta.validation.constraints.NotNull
  * rather than validation failures, so they reach the `HttpMessageNotReadableException` arm of the
  * exception handler, which is why that arm exists.
  *
- * **One divergence is recorded rather than papered over.** The retained implementation renders a
- * *different* text for an absent key (`missing required key`) than for an explicitly null one
- * (`invalid type`), because Malli sees a missing entry in the first case and a value of the wrong
- * type in the second. A single [NotNull] violation cannot tell the two apart — the bound instance
- * holds `null` either way and no evidence of which input produced it survives deserialization — so
- * this class carries [MESSAGE_ORDERINGS_REQUIRED] for both and also publishes
- * [MESSAGE_ORDERINGS_INVALID_TYPE] for whoever renders the second case. The divergence is confined
- * to that one string: the status is 400 and the body's two top-level keys are `errors` and
- * `specific-errors` in both, on both implementations.
+ * **Absent and explicitly null are two different answers, and both are now reproduced.** The retained
+ * implementation renders `missing required key` for an absent key and `invalid type` for one sent as
+ * `null`, because Malli sees a missing entry in the first case and a value of the wrong type in the
+ * second. A single [NotNull] violation cannot tell them apart — the bound instance holds `null`
+ * either way — so this class publishes both texts, [MESSAGE_ORDERINGS_REQUIRED] and
+ * [MESSAGE_ORDERINGS_INVALID_TYPE], and `web/BookmarkExceptionHandler` selects between them by
+ * asking the BUFFERED REQUEST BODY whether the key is present: `servlet/HostServletRequest` publishes
+ * the entity as a request attribute for exactly this, and the advice reads it on the error path only.
+ * This was a recorded divergence until the current checkpoint and is now closed on both legs, with
+ * the two cases asserted side by side so neither message can replace the other
+ * (`backend/bookmarks/PARITY.md` §10.3).
  *
  * ## An empty array is valid — deliberately no `@NotEmpty`
  *
@@ -268,11 +270,11 @@ data class ReorderRequest(
          * Published here rather than in the handler because this class is where the wire contract
          * for this member is stated, and because the two texts have to be read side by side to be
          * used correctly. A [NotNull] violation cannot select between them — the bound instance is
-         * `null` either way — so the null case renders [MESSAGE_ORDERINGS_REQUIRED] today and this
-         * constant is what a handler that recovers the distinction from the raw body should use. The
-         * wrong-type-value cases never reach validation at all: they fail Jackson binding and so are
-         * rendered by the handler's `HttpMessageNotReadableException` arm, which is the other place
-         * this constant belongs.
+         * `null` either way — so `web/BookmarkExceptionHandler` selects by asking the buffered
+         * request body whether the key was present, and renders this text when it was. The
+         * wrong-type-value cases that never reach validation at all — an object, a number, a string —
+         * fail Jackson binding instead and are rendered by the same handler's
+         * `HttpMessageNotReadableException` arm, from the same table, so the two arms cannot drift.
          */
         const val MESSAGE_ORDERINGS_INVALID_TYPE: String = "invalid type"
     }

@@ -17,8 +17,16 @@
  *   `ExposedBookmarkOrderingRepository` and sees two `transaction { }` blocks will otherwise
  *   "fix" them into one and silently break the gate this pilot is measured by.
  *
- * Three further invariants shape the code:
+ * Four further invariants shape the code:
  *
+ *  - BOUNDED STATEMENT WORK. Two statements per replacement, whatever the length of the submitted
+ *    list: one `DELETE` and one multi-row `INSERT … VALUES (…), (…), …`, which is the shape
+ *    `t2/insert!` over a sequence emits. This is written with `JdbcTransaction.exec` rather than
+ *    `Table.batchInsert` because Exposed 1.3.0's batch executable declares
+ *    `isAlwaysBatch = true` and therefore executes once PER ROW — measured at 1,000 PostgreSQL
+ *    `INSERT` executions for a 1,000-element ordering against the retained implementation's one.
+ *    The rendering lives in the pure builder above `ExposedBookmarkOrderingRepository`, which is
+ *    what makes the statement count assertable without a database.
  *  - ONE SEAM. This file names no retained-runtime type and no facade type at all — not even the
  *    module's authorization vocabulary, because replacing an ordering asks no authorization
  *    question. It needs Exposed, one Spring stereotype and this package's own table mirror, and
@@ -39,8 +47,12 @@
  */
 package metabase.bookmarks.db
 
+import org.jetbrains.exposed.v1.core.Column
+import org.jetbrains.exposed.v1.core.IColumnType
+import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.batchInsert
+import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.springframework.stereotype.Repository
@@ -205,7 +217,13 @@ public interface BookmarkOrderingRepository {
      * Four properties are read straight off those three lines and every one of them is part of the
      * contract:
      *
-     *  1. **Two independent statements**, with no surrounding transaction — see the warning below.
+     *  1. **Two independent statements** — one `DELETE` and one multi-row `INSERT`, whatever the
+     *     length of [orderings] — with no surrounding transaction. `t2/insert!` over a sequence
+     *     emits a single `INSERT … VALUES (…), (…), …`, so the physical statement count the
+     *     database sees does not grow with the submitted list, and neither does this
+     *     implementation's. See the warning below for the transaction half of that sentence and
+     *     [ExposedBookmarkOrderingRepository.replaceOrdering] for the one bound on the statement
+     *     half — a placeholder budget, reached only far above any real ordering.
      *  2. **The delete is scoped by user alone.** Every ordering row belonging to [userId] is
      *     removed, whatever its type, so [orderings] is always a *total* ordering and never a
      *     partial update. There is no merge mode to add: the retained implementation has no such
@@ -282,6 +300,281 @@ public interface BookmarkOrderingRepository {
     public fun replaceOrdering(userId: Long, orderings: List<BookmarkOrderingEntry>): Int
 }
 
+/*
+ * =====================================================================================
+ * The INSERT, built as a value: one statement per chunk, and no database in sight
+ * =====================================================================================
+ *
+ * Everything between here and `ExposedBookmarkOrderingRepository` is a pure function over
+ * values — no `Transaction`, no `Connection`, no dialect, no clock — which is what makes the
+ * statement count assertable in `:bookmarks:test`, a source set with no JDBC driver on it and
+ * no way to acquire one (`backend/bookmarks/build.gradle.kts` declares none and
+ * `settings.gradle.kts` sets `FAIL_ON_PROJECT_REPOS`). The orchestrator below chunks, renders
+ * and executes; the *shape* of what it executes is decided here and tested here.
+ *
+ * ## Why the statement is hand-rendered rather than left to `batchInsert`
+ *
+ * `Table.batchInsert` was the obvious expression of this insert and it was measurably the wrong
+ * one. Exposed 1.3.0's `BatchInsertBlockingExecutable` sets `isAlwaysBatch = true`, so every
+ * argument list it holds is executed separately — `addBatch()` per row and one *execution* per
+ * row on the wire. Measured against the retained implementation on a 1,000-element ordering:
+ * 1,000 PostgreSQL `INSERT` executions against 1, and 5,000 against 1 at the maximum practical
+ * volume. JDBC batching masks most of the latency, but the physical work the database is asked
+ * to do grew linearly with the submitted list while the retained implementation's did not, which
+ * is a migration regression whatever the wall clock says.
+ *
+ * `t2/insert!` over a sequence emits ONE `INSERT INTO … VALUES (…), (…), …`
+ * (`src/metabase/bookmarks/models/bookmark.clj:185-187`), so that is what is emitted here:
+ * `JdbcTransaction.exec(sql, args, StatementType.INSERT)`, whose statement inherits
+ * `BlockingExecutable.isAlwaysBatch = false` and therefore executes exactly once per call. It is
+ * also Exposed's own idiom for engines that need it — `SQLServerBatchInsertStatement` renders a
+ * multi-row `VALUES` list for precisely this reason.
+ *
+ * Nothing about that changes the transaction boundaries, and nothing about it changes the rows:
+ * the same four columns, the same values, the same zero-based positions, the same parameter
+ * binding, the same unique-constraint failures. Fidelity here is semantic (AAP §0.7.1), and a
+ * multi-row `VALUES` list is the *retained* shape rather than a departure from it.
+ */
+
+/**
+ * Renders the identifiers a statement names — nothing else.
+ *
+ * One collaborator, injected, for one reason: `Transaction.identity` needs a live transaction
+ * (it reaches through `db.identifierManager` to apply the engine's own case and quoting rules),
+ * and a statement builder that needed a live transaction could not be unit-tested at all. So the
+ * builder asks *this* for every identifier it emits, the implementation the repository passes it
+ * delegates to `identity`, and a test passes one that records what it was asked for.
+ *
+ * This is the only channel through which an identifier reaches the SQL. No table or column name
+ * is ever spliced in as a literal: the schema is created with quoted identifiers, which H2 folds
+ * to upper case and PostgreSQL to lower, so a hand-written name works on whichever engine its
+ * author happened to try and fails on the others. Correspondingly, nothing here authors DDL or
+ * invents a name — every identifier passed in comes off [BookmarkOrderingTable].
+ *
+ * Two of this table's four columns are SQL keywords, so the three engines really do disagree, and
+ * the same table definitions render as (observed against each engine, with the module's own
+ * `DatabaseConfig`):
+ *
+ * ```
+ * H2          INSERT INTO BOOKMARK_ORDERING (USER_ID, "TYPE", ITEM_ID, "ORDERING") VALUES …
+ * PostgreSQL  INSERT INTO bookmark_ordering (user_id, "type", item_id, "ordering") VALUES …
+ * MySQL       INSERT INTO bookmark_ordering (user_id, `type`, item_id, `ordering`) VALUES …
+ * ```
+ *
+ * That per-engine folding is `config/ExposedConfig.kt`'s `preserveKeywordCasing = false` doing its
+ * work, and it applies to this statement for the same reason it applies to the DSL's: both reach
+ * the engine's rules through the one `identity` call this interface wraps. A statement that
+ * quoted a keyword column itself would freeze one engine's folding and fail on the other two.
+ */
+internal interface OrderingIdentifierQuoting {
+
+    /** The quoted name of [table], as that engine spells it. */
+    fun table(table: Table): String
+
+    /**
+     * The quoted, *unqualified* name of [column] — what an `INSERT` column list takes.
+     * `Transaction.identity(Column)` is unqualified by design; `fullIdentity` is the qualified
+     * form and would be a syntax error here.
+     */
+    fun column(column: Column<*>): String
+}
+
+/**
+ * One row's worth of already-narrowed values: the three the caller supplies, per row.
+ *
+ * The fourth column the insert sets, `ordering`, is deliberately absent — it is the row's
+ * zero-based position in the submitted list rather than a property of the row
+ * (`src/metabase/bookmarks/models/bookmark.clj:187`, `map-indexed`), so it is supplied by the
+ * renderer from the position it is walking and cannot be contradicted by a caller.
+ *
+ * `Int` throughout, because these values are on their way into three 32-bit `integer` columns
+ * and the narrowing has already happened — see
+ * [ExposedBookmarkOrderingRepository.replaceOrdering], which performs it before the first
+ * statement runs so that an unstorable id cannot fail *between* the two commits.
+ */
+internal data class OrderingInsertRow(
+    val userId: Int,
+    val type: String,
+    val itemId: Int,
+)
+
+/**
+ * One rendered `INSERT`: its text and its bind arguments, in the order the placeholders appear.
+ *
+ * [arguments] is exactly the type `JdbcTransaction.exec` takes — each element pairs the column
+ * type that will bind the value with the value itself, so the driver sets every parameter
+ * through Exposed's own `IColumnType`, never through a value interpolated into [sql]. There are
+ * always `4 × rows` of them, four per `VALUES` tuple, and their order is the column list's order
+ * repeated per row: both come from one declaration, so they cannot drift apart.
+ */
+internal data class OrderingInsertStatement(
+    val sql: String,
+    val arguments: List<Pair<IColumnType<*>, Any?>>,
+)
+
+/**
+ * One column of the insert, paired with the value it takes from a row and a position.
+ *
+ * The list of these below is the single source of truth for three things that must agree
+ * exactly: which columns the statement names, how many placeholders each `VALUES` tuple gets,
+ * and the order the arguments are bound in. Deriving all three from one declaration is what
+ * makes a mismatch impossible rather than merely unlikely — a hand-maintained column list beside
+ * a hand-maintained argument list is the classic way to write a statement that binds `item_id`
+ * into `ordering`.
+ */
+private class OrderingInsertColumn(
+    val column: Column<*>,
+    val bind: (row: OrderingInsertRow, ordering: Int) -> Any,
+)
+
+/**
+ * The complete column list of the insert, in the order the statement names them.
+ *
+ * Four columns, which is all of them that this module sets.
+ * [BookmarkOrderingTable.id] is excluded on purpose: it is an identity column on every supported
+ * engine, so naming it would either insert a NULL or fight the sequence, and the generated value
+ * is never read here. `bookmark_ordering` has no `created_at` to set — it is the only one of the
+ * six bookmark-owned tables without one.
+ *
+ * The retained implementation's column order comes from the map keys `save-ordering!` builds
+ * (`type`, `item_id`, `user_id`, `ordering`); this one follows the table's declaration order.
+ * Column *order* in an `INSERT` is not observable in the stored rows, and semantic identity —
+ * the rows, the columns set and the parameter binding — is what fidelity means here (AAP §0.7.1).
+ */
+private val orderingInsertColumns: List<OrderingInsertColumn> = listOf(
+    OrderingInsertColumn(BookmarkOrderingTable.userId) { row, _ -> row.userId },
+    OrderingInsertColumn(BookmarkOrderingTable.type) { row, _ -> row.type },
+    OrderingInsertColumn(BookmarkOrderingTable.itemId) { row, _ -> row.itemId },
+    OrderingInsertColumn(BookmarkOrderingTable.ordering) { _, ordering -> ordering },
+)
+
+/**
+ * The largest number of rows one `INSERT` carries: 15,000.
+ *
+ * Four placeholders per row puts a full statement at 60,000 parameters, under the 65,535 a
+ * PostgreSQL or MySQL protocol message can address. H2 imposes no comparable limit, so the same
+ * bound is applied everywhere rather than made a dialect decision — one statement shape on all
+ * three engines is worth more than a few thousand extra rows on one of them.
+ *
+ * The practical consequence is that the bound is invisible: 1, 6, 100, 1,000 and 5,000 elements
+ * all produce exactly one `INSERT`, matching the retained implementation's single statement — and
+ * an empty ordering produces none. A second statement appears only above 15,000 elements — far beyond any ordering a
+ * client can produce from a bookmark list — and even then the work stays bounded at
+ * `ceil(n / 15000)` statements rather than growing per row.
+ */
+internal const val ORDERING_INSERT_MAX_ROWS_PER_STATEMENT: Int = 15_000
+
+/**
+ * Renders ONE multi-row `INSERT` covering every element of [rows].
+ *
+ * Pure: it reads [rows], [firstOrdering] and [quoting] and nothing else, touches no database,
+ * and returns a value. The `ordering` written for the element at index `i` is
+ * `firstOrdering + i`, which is what carries the zero-based positions across a chunk boundary
+ * without renumbering from zero in the second statement.
+ *
+ * @param rows the chunk to render, in the order received. Never empty — an empty chunk would
+ *   render `VALUES` with no tuple, which is a syntax error on every engine, and the caller that
+ *   would produce one is a bug rather than an empty ordering (see [planOrderingInsertStatements],
+ *   which issues no statement at all for an empty list).
+ * @param firstOrdering the zero-based position of `rows[0]` within the whole submitted ordering.
+ * @param quoting renders the table and column identifiers; see [OrderingIdentifierQuoting].
+ * @return the statement text and its `4 × rows.size` arguments, ready for
+ *   `JdbcTransaction.exec(sql, args, StatementType.INSERT)`.
+ * @throws IllegalArgumentException if [rows] is empty or [firstOrdering] is negative — the
+ *   `ordering` column is zero-based and a negative position would store one.
+ */
+internal fun renderOrderingInsert(
+    rows: List<OrderingInsertRow>,
+    firstOrdering: Int,
+    quoting: OrderingIdentifierQuoting,
+): OrderingInsertStatement {
+    require(rows.isNotEmpty()) {
+        "An ordering INSERT must carry at least one row: a VALUES list with no tuple is a syntax " +
+            "error, and an empty submitted ordering issues no INSERT at all."
+    }
+    require(firstOrdering >= 0) {
+        "bookmark_ordering.ordering is zero-based and assigned from list position, so the first " +
+            "position of a chunk cannot be $firstOrdering."
+    }
+
+    val columns = orderingInsertColumns
+    // One tuple of placeholders, built once and repeated: `(?, ?, ?, ?)`.
+    val tuple = columns.joinToString(separator = ", ", prefix = "(", postfix = ")") { "?" }
+    val sql = buildString {
+        append("INSERT INTO ")
+        append(quoting.table(BookmarkOrderingTable))
+        append(" (")
+        append(columns.joinToString(separator = ", ") { quoting.column(it.column) })
+        append(") VALUES ")
+        rows.indices.forEach { index ->
+            if (index > 0) {
+                append(", ")
+            }
+            append(tuple)
+        }
+    }
+
+    // Values are bound, never interpolated: each pairs with the Exposed column type that sets
+    // it, so the driver applies the same conversion the DSL would.
+    val arguments = ArrayList<Pair<IColumnType<*>, Any?>>(rows.size * columns.size)
+    rows.forEachIndexed { index, row ->
+        val ordering = firstOrdering + index
+        columns.forEach { column ->
+            arguments.add(column.column.columnType to column.bind(row, ordering))
+        }
+    }
+
+    return OrderingInsertStatement(sql = sql, arguments = arguments)
+}
+
+/**
+ * Plans the whole insert phase: the statements that write [rows], in order.
+ *
+ * One statement for anything up to [maxRowsPerStatement] rows — which is every ordering a client
+ * can realistically submit — and `ceil(rows.size / maxRowsPerStatement)` above it. Positions are
+ * assigned by walking the list once, so the second statement continues where the first stopped
+ * rather than restarting at zero.
+ *
+ * Pure, and total: an empty [rows] plans no statement, which is the one case where the retained
+ * implementation issues no `INSERT` either (Toucan emits nothing for an empty sequence).
+ * [ExposedBookmarkOrderingRepository.replaceOrdering] short-circuits before this for that case,
+ * so the empty answer here is the same decision stated twice — deliberately, because the two
+ * places would otherwise have to be read together to know that an empty ordering writes nothing.
+ *
+ * @param rows every row to write, in the order submitted.
+ * @param maxRowsPerStatement the placeholder budget expressed in rows; see
+ *   [ORDERING_INSERT_MAX_ROWS_PER_STATEMENT], which is what the repository passes. A parameter
+ *   rather than a constant read directly so the chunk boundary is testable without building a
+ *   15,001-element list for every assertion.
+ * @param quoting renders the table and column identifiers; see [OrderingIdentifierQuoting].
+ * @return the statements to execute in order, empty when [rows] is.
+ * @throws IllegalArgumentException if [maxRowsPerStatement] is not positive — zero or a negative
+ *   budget would chunk forever or produce empty statements.
+ */
+internal fun planOrderingInsertStatements(
+    rows: List<OrderingInsertRow>,
+    maxRowsPerStatement: Int,
+    quoting: OrderingIdentifierQuoting,
+): List<OrderingInsertStatement> {
+    require(maxRowsPerStatement >= 1) {
+        "An INSERT must carry at least one row per statement, so the per-statement row budget " +
+            "cannot be $maxRowsPerStatement."
+    }
+    if (rows.isEmpty()) {
+        return emptyList()
+    }
+
+    val statements = ArrayList<OrderingInsertStatement>(
+        (rows.size + maxRowsPerStatement - 1) / maxRowsPerStatement,
+    )
+    var firstOrdering = 0
+    rows.chunked(maxRowsPerStatement).forEach { chunk ->
+        statements.add(renderOrderingInsert(chunk, firstOrdering, quoting))
+        firstOrdering += chunk.size
+    }
+    return statements
+}
+
 /**
  * The Exposed implementation of [BookmarkOrderingRepository].
  *
@@ -350,7 +643,11 @@ public class ExposedBookmarkOrderingRepository : BookmarkOrderingRepository {
         // wraps a 33-bit id into a plausible-looking small one. See [toColumnValue].
         val ownerId = toColumnValue(userId, FIELD_USER_ID)
         val rows = orderings.map { entry ->
-            OrderingRow(type = entry.type, itemId = toColumnValue(entry.itemId, FIELD_ITEM_ID))
+            OrderingInsertRow(
+                userId = ownerId,
+                type = entry.type,
+                itemId = toColumnValue(entry.itemId, FIELD_ITEM_ID),
+            )
         }
 
         // -------------------------------------------------------------------------------------
@@ -387,32 +684,47 @@ public class ExposedBookmarkOrderingRepository : BookmarkOrderingRepository {
         // A separate transaction, opened only now, committing separately. The delete above is
         // already durable at this point; if this fails, it stays that way.
         //
-        // `withIndex()` is the port of `map-indexed`: it walks the list in the order received and
-        // pairs each element with its zero-based position, which is written verbatim into
-        // `ordering`. Nothing sorts, deduplicates or renumbers, so a list submitted in reverse is
-        // stored in reverse, and a duplicated `(type, item_id)` pair reaches the database and is
-        // rejected by `unique_bookmark_user_id_type_item_id` exactly as it is today.
+        // ONE multi-row `INSERT INTO bookmark_ordering (user_id, type, item_id, ordering) VALUES
+        // (?,?,?,?), (?,?,?,?), …` — the shape `t2/insert!` over a sequence emits, and the reason
+        // this is `exec` rather than `Table.batchInsert`: Exposed 1.3.0's batch executable sets
+        // `isAlwaysBatch = true` and executes once PER ROW, so a 1,000-element ordering asked
+        // PostgreSQL for 1,000 `INSERT`s where the retained implementation asks for one. The
+        // statement `exec` builds inherits `isAlwaysBatch = false` and executes exactly once per
+        // call. `StatementType.INSERT` is passed explicitly so Exposed classifies it as a write
+        // and reaches `executeUpdate()` rather than inspecting the text.
         //
-        // `ignore = false` is stated explicitly because the alternative is a behaviour change
-        // wearing a flag: `true` renders MySQL's `INSERT IGNORE`, which would swallow that very
-        // constraint violation. `shouldReturnGeneratedValues = false` is what lets the driver batch
-        // the statements for real — the generated `id` values are never read, and this operation
-        // must not depend on `RETURNING`, which MySQL does not offer. Whether the rows arrive as
-        // one multi-row statement or a batch is immaterial to fidelity: only the resulting rows,
-        // their columns and their parameter binding are compared.
+        // Statements are planned before any of them runs, and there is normally exactly one: the
+        // 15,000-row budget (see `ORDERING_INSERT_MAX_ROWS_PER_STATEMENT`) is far above any
+        // ordering a client can submit, so 1, 100, 1,000 and 5,000 elements each produce a single
+        // statement. Above it the phase stays bounded — `ceil(n / 15000)` statements, all in this
+        // one transaction, so the boundary changes how many parameters a single protocol message
+        // carries and nothing a caller can observe.
+        //
+        // Positions come from the plan walking the list once in the order received: nothing sorts,
+        // deduplicates or renumbers, so a list submitted in reverse is stored in reverse, a
+        // duplicated `(type, item_id)` pair reaches the database and is rejected by
+        // `unique_bookmark_user_id_type_item_id` exactly as it is today, and the positions continue
+        // across a chunk boundary rather than restarting at zero.
+        //
+        // Nothing here softens a constraint failure. There is no `ON CONFLICT`, no `INSERT IGNORE`,
+        // no `ON DUPLICATE KEY UPDATE` and no upsert of any kind — the plain `INSERT` is what makes
+        // a violation throw, which is the behaviour the retained implementation has and the signal
+        // the differential comparison reads. (The `ignore = false` this replaces said the same
+        // thing through a flag.) Generated `id` values are neither requested nor read, so the
+        // statement needs no `RETURNING`, which MySQL does not offer.
         //
         // Four columns are set per row, which is the complete list. `id` is a database default and
-        // is never supplied; `bookmark_ordering` has no `created_at` to supply.
+        // is never supplied; `bookmark_ordering` has no `created_at` to supply. Every identifier is
+        // rendered by the transaction's own `identity`, so each engine's case and quoting rules
+        // apply and no name is spliced in as a literal.
         transaction {
-            BookmarkOrderingTable.batchInsert(
-                rows.withIndex(),
-                ignore = false,
-                shouldReturnGeneratedValues = false,
-            ) { (position, row) ->
-                this[BookmarkOrderingTable.userId] = ownerId
-                this[BookmarkOrderingTable.type] = row.type
-                this[BookmarkOrderingTable.itemId] = row.itemId
-                this[BookmarkOrderingTable.ordering] = position
+            val quoting = TransactionOrderingIdentifierQuoting(this)
+            planOrderingInsertStatements(
+                rows = rows,
+                maxRowsPerStatement = ORDERING_INSERT_MAX_ROWS_PER_STATEMENT,
+                quoting = quoting,
+            ).forEach { statement ->
+                exec(statement.sql, statement.arguments, StatementType.INSERT)
             }
         }
 
@@ -420,14 +732,28 @@ public class ExposedBookmarkOrderingRepository : BookmarkOrderingRepository {
     }
 
     /**
-     * One row's worth of already-narrowed values, held between the narrowing and the insert.
+     * [OrderingIdentifierQuoting] backed by a live transaction — the production implementation.
      *
-     * Private and structural: it exists so the width check happens exactly once per value, before
-     * the first statement runs, instead of inside the batch body where a failure would land
-     * between the two commits. It is not part of any contract and deliberately does not escape
-     * this class — [BookmarkOrderingEntry] is the type callers use.
+     * Two delegations and no logic. `Transaction.identity` is what applies the engine's own case
+     * folding and quoting, reaching through `db.identifierManager`, and it is the reason the
+     * statement builder takes this as a collaborator instead of calling it directly: a builder
+     * that needed a live transaction could not be unit-tested at all.
+     *
+     * `identity(Column)` deliberately renders the *unqualified* name, which is what an `INSERT`
+     * column list takes; `fullIdentity` would qualify it with the table and be a syntax error
+     * there.
+     *
+     * Private to this class and stateless apart from the transaction it wraps, so one is
+     * constructed per insert phase and shared by every statement in it.
      */
-    private data class OrderingRow(val type: String, val itemId: Int)
+    private class TransactionOrderingIdentifierQuoting(
+        private val transaction: Transaction,
+    ) : OrderingIdentifierQuoting {
+
+        override fun table(table: Table): String = transaction.identity(table)
+
+        override fun column(column: Column<*>): String = transaction.identity(column)
+    }
 
     private companion object {
 

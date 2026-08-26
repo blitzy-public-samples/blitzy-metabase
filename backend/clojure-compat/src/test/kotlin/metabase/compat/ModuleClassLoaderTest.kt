@@ -104,16 +104,23 @@ import java.net.URLClassLoader
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.Properties
 import java.util.jar.JarEntry
 import java.util.jar.JarFile
 import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipException
 import javax.sql.DataSource
 import javax.tools.DiagnosticCollector
 import javax.tools.JavaFileObject
 import javax.tools.ToolProvider
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertNull
@@ -1121,6 +1128,373 @@ class ModuleClassLoaderTest {
         }
     }
 
+    // =============================================================================================
+    // 8. Artifact integrity: located means validated (QA findings #7 and #9)
+    // =============================================================================================
+    //
+    // These drive the PUBLIC locator -- `ModuleClassLoader.locateModuleArtifact` -- against a private
+    // local Maven repository built per test, because the repository leg is the one a concurrent
+    // `publishToMavenLocal` can rewrite underneath a reader and the one QA caught handing out a
+    // half-written jar. The coordinate is read from the same `metabase/compat/modules.properties`
+    // production reads, so these tests cannot drift from the manifest the compat jar ships.
+    //
+    // The synthetic artifacts use STORED (uncompressed) entries on purpose: flipping one byte of a
+    // stored payload leaves the zip structure and the central directory valid while making the
+    // entry's CRC wrong, which is exactly the shape of corruption that `ZipFile.getEntry` cannot see
+    // and only a full inflate-and-close pass detects. That is the defect behind finding #7 -- a
+    // bad-CRC entry that survived being copied out of an uberjar and then presented as "the artifact
+    // declares no provider".
+
+    @Test
+    @DisplayName("A healthy published artifact is located as a validated private copy, cached per JVM")
+    fun aHealthyPublishedArtifactIsLocatedAsAValidatedPrivateCopy(@TempDir repository: Path) {
+        val coordinate = registeredBookmarkCoordinate()
+        assertNoEmbeddedCopyOnThisClasspath(coordinate)
+        val published = publishSyntheticModuleJar(repository, coordinate, healthyModuleJarEntries())
+
+        val located = withLocalMavenRepository(repository) {
+            ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+        }
+
+        val copy = Path.of(located.toURI())
+        assertNotEquals(
+            published.toAbsolutePath(),
+            copy.toAbsolutePath(),
+            "the repository file itself must never be handed to a classloader: a publisher can rewrite " +
+                "it after it was validated, which is the time-of-check/time-of-use gap in finding #9"
+        )
+        assertTrue(Files.isReadable(copy), "the private copy must be readable: $copy")
+        assertContentEquals(
+            Files.readAllBytes(published),
+            Files.readAllBytes(copy),
+            "the validated copy must hold exactly the published bytes"
+        )
+        JarFile(copy.toFile()).use { jar ->
+            assertNotNull(
+                jar.getJarEntry(MODULE_HANDLER_SERVICE_RESOURCE),
+                "the copy must carry the provider descriptor the locator required"
+            )
+        }
+
+        val again = withLocalMavenRepository(repository) {
+            ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+        }
+        assertEquals(
+            located,
+            again,
+            "an unchanged artifact must be copied and read once per JVM, not once per call"
+        )
+
+        // Republishing the coordinate -- what the corruption message tells an operator to do -- must
+        // be picked up by a live JVM rather than masked by the remembered verdict.
+        publishSyntheticModuleJar(
+            repository,
+            coordinate,
+            healthyModuleJarEntries() + mapOf("data/extra.txt" to "x".repeat(EXTRA_ENTRY_BYTES)),
+        )
+        val afterRepublish = withLocalMavenRepository(repository) {
+            ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+        }
+        assertNotEquals(
+            located,
+            afterRepublish,
+            "a republished artifact must be revalidated: the cache key is the source's identity, not the coordinate"
+        )
+        assertContentEquals(
+            Files.readAllBytes(published),
+            Files.readAllBytes(Path.of(afterRepublish.toURI())),
+            "the second copy must hold the republished bytes"
+        )
+    }
+
+    @Test
+    @DisplayName("A truncated published artifact is reported as corruption, not as a missing provider")
+    fun aTruncatedPublishedArtifactIsReportedAsCorruption(@TempDir repository: Path) {
+        val coordinate = registeredBookmarkCoordinate()
+        val published = publishSyntheticModuleJar(repository, coordinate, healthyModuleJarEntries())
+        val whole = Files.readAllBytes(published)
+        // Half a jar: the central directory and the END record are written last, so this is exactly
+        // what a reader sees while a publisher is still writing.
+        Files.write(published, whole.copyOf(whole.size / 2))
+
+        val failure = assertFailsWith<ModuleArtifactCorruptException> {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        }
+        val message = assertNotNull(failure.message)
+        assertTrue(
+            message.contains("central directory"),
+            "the message must say the archive structure could not be read: $message"
+        )
+        assertTrue(
+            message.contains(coordinate.gav),
+            "the message must name the coordinate so an operator knows what to republish: $message"
+        )
+        assertTrue(
+            message.contains(published.toString()),
+            "the message must name the location searched: $message"
+        )
+        assertTrue(
+            message.contains("backend-publish"),
+            "the message must name the recovery action: $message"
+        )
+        assertTrue(
+            message.contains("NOT A MISSING PROVIDER"),
+            "corruption reported as \"no provider\" is finding #7: it points at the module's provider " +
+                "registration instead of at the bytes on disk. Message: $message"
+        )
+        assertTrue(
+            message.contains("attempted 3 times"),
+            "a permanently unusable artifact must say how many times it was re-read, so it is not read " +
+                "as a publication caught in flight: $message"
+        )
+    }
+
+    @Test
+    @DisplayName("An artifact repaired while a reader is retrying resolves, without the reader failing")
+    fun anArtifactRepairedWhileTheReaderRetriesResolves(@TempDir repository: Path) {
+        // The residual window finding #9 cannot close: the FIRST publication of a coordinate is
+        // Gradle's own in-place write, and a reader that arrives mid-write sees a file that is real,
+        // incomplete, and complete a fraction of a second later. The reader is given a bounded retry
+        // chain for exactly that, so a mount that coincides with a publication pauses instead of
+        // failing. Timing here is deliberately loose: the repair lands after the first backoff and
+        // well before the last, so the test does not depend on how fast this machine is.
+        val coordinate = registeredBookmarkCoordinate()
+        val published = publishSyntheticModuleJar(repository, coordinate, healthyModuleJarEntries())
+        val healthy = Files.readAllBytes(published)
+        Files.write(published, healthy.copyOf(healthy.size / 2))
+
+        val repair = Thread {
+            Thread.sleep(REPAIR_DELAY_MILLISECONDS)
+            // Staged and moved, so the repair itself never presents a partial file: this test must
+            // measure the locator's retry, not its own write.
+            val staged = repository.resolve("staged-repair.jar")
+            Files.write(staged, healthy)
+            Files.move(staged, published, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        }
+        repair.start()
+        val located = try {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        } finally {
+            repair.join()
+        }
+
+        assertContentEquals(
+            healthy,
+            Files.readAllBytes(Path.of(located.toURI())),
+            "the copy handed to the classloader must be the REPAIRED artifact, read after the write " +
+                "finished -- not the truncated bytes the first attempt saw"
+        )
+    }
+
+    @Test
+    @DisplayName("A bad-CRC entry is reported by name, which opening the archive alone cannot detect")
+    fun aBadCrcEntryIsReportedByName(@TempDir repository: Path) {
+        val coordinate = registeredBookmarkCoordinate()
+        val published = publishSyntheticModuleJar(repository, coordinate, healthyModuleJarEntries())
+        val raw = Files.readAllBytes(published)
+        val markerAt = indexOf(raw, PAYLOAD_MARKER.toByteArray(StandardCharsets.UTF_8))
+        assertTrue(markerAt >= 0, "the stored payload must appear verbatim in the jar for this test to corrupt it")
+        raw[markerAt] = (raw[markerAt] + 1).toByte()
+        Files.write(published, raw)
+
+        // The premise: this damage is invisible to the cheap check. `ZipFile` parses the central
+        // directory and finds every entry, including the descriptor -- so a locator that stopped
+        // there would hand this jar to a classloader.
+        JarFile(published.toFile()).use { jar ->
+            assertNotNull(
+                jar.getJarEntry(MODULE_HANDLER_SERVICE_RESOURCE),
+                "the corrupted jar must still LOOK intact from its central directory"
+            )
+        }
+
+        val failure = assertFailsWith<ModuleArtifactCorruptException> {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        }
+        val message = assertNotNull(failure.message)
+        assertTrue(
+            message.contains(PAYLOAD_ENTRY),
+            "the failing entry must be named, so the diagnosis points at the damage: $message"
+        )
+        assertTrue(
+            message.contains("CRC"),
+            "the underlying zip failure must be reported verbatim: $message"
+        )
+        assertTrue(
+            failure.cause is ZipException,
+            "the cause must be the zip failure itself rather than a re-wrapped summary"
+        )
+    }
+
+    @Test
+    @DisplayName("A readable artifact that declares no provider descriptor is reported as a packaging fault")
+    fun aReadableArtifactWithoutTheProviderDescriptorIsReportedAsAPackagingFault(@TempDir repository: Path) {
+        val coordinate = registeredBookmarkCoordinate()
+        publishSyntheticModuleJar(
+            repository,
+            coordinate,
+            mapOf(PAYLOAD_ENTRY to "$PAYLOAD_MARKER-no-descriptor"),
+        )
+
+        val failure = assertFailsWith<ModuleArtifactCorruptException> {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        }
+        val message = assertNotNull(failure.message)
+        assertTrue(
+            message.contains(MODULE_HANDLER_SERVICE_RESOURCE),
+            "the message must name the descriptor the artifact lacks: $message"
+        )
+        assertTrue(
+            message.contains("packaging fault"),
+            "a missing descriptor is a different fault from a bad write and must be said to be: $message"
+        )
+    }
+
+    @Test
+    @DisplayName("An artifact that is absent is still reported as absent, naming both location legs")
+    fun anAbsentArtifactIsReportedAsAbsentRatherThanCorrupt(@TempDir repository: Path) {
+        val coordinate = registeredBookmarkCoordinate()
+
+        val failure = assertFailsWith<ModuleArtifactNotFoundException> {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        }
+        val message = assertNotNull(failure.message)
+        assertTrue(message.contains(coordinate.gav), "absence must name the coordinate too: $message")
+        assertTrue(
+            message.contains("META-INF/metabase-modules/"),
+            "both legs must be named, embedded first: $message"
+        )
+        assertTrue(
+            message.contains("Publish the module"),
+            "absence and corruption have different remedies and must give different advice: $message"
+        )
+    }
+
+    // ---- Region 8 helpers -----------------------------------------------------------------------
+
+    /** `group:artifact:version` for the one module this tree publishes, as the manifest states it. */
+    private class RegisteredCoordinate(val group: String, val artifact: String, val version: String) {
+        val gav: String get() = "$group:$artifact:$version"
+        val jarFileName: String get() = "$artifact-$version.jar"
+    }
+
+    /**
+     * Reads the bookmarks coordinate out of the generated manifest on this test's own classpath.
+     *
+     * Deliberately NOT hard-coded: the version is a hash of this tree's sources (AAP 0.6.3), so a
+     * literal here would be stale on the next edit, and reading the same resource production reads
+     * keeps the test honest about what the compat jar actually ships.
+     */
+    private fun registeredBookmarkCoordinate(): RegisteredCoordinate {
+        val resource = assertNotNull(
+            javaClass.classLoader.getResource(MODULES_PROPERTIES_RESOURCE),
+            "$MODULES_PROPERTIES_RESOURCE must be on the test classpath: it is generated into the " +
+                "compat jar and is how production locates a module"
+        )
+        val properties = Properties()
+        resource.openStream().use(properties::load)
+        val raw = assertNotNull(
+            properties.getProperty(BOOKMARK_MANIFEST_KEY),
+            "$MODULES_PROPERTIES_RESOURCE must register the \"$BOOKMARK_MANIFEST_KEY\" key"
+        )
+        val parts = raw.split(':')
+        assertEquals(3, parts.size, "a manifest value must be group:artifact:version, not \"$raw\"")
+        return RegisteredCoordinate(parts[0], parts[1], parts[2])
+    }
+
+    /**
+     * Fails loudly if an embedded copy is on this classpath.
+     *
+     * The locator checks the embedded leg FIRST, so an embedded copy would make every assertion in
+     * this region test the wrong leg while still passing. Asserting the premise is cheaper than
+     * discovering that later.
+     */
+    private fun assertNoEmbeddedCopyOnThisClasspath(coordinate: RegisteredCoordinate) {
+        assertNull(
+            javaClass.classLoader.getResource("META-INF/metabase-modules/${coordinate.jarFileName}"),
+            "this region drives the local-repository leg, so no embedded copy may be on the test classpath"
+        )
+    }
+
+    /** The entries a healthy module artifact must have for the locator to accept it. */
+    private fun healthyModuleJarEntries(): Map<String, String> = mapOf(
+        MODULE_HANDLER_SERVICE_RESOURCE to "metabase.bookmarks.SyntheticModule\n",
+        PAYLOAD_ENTRY to "$PAYLOAD_MARKER-${"y".repeat(PAYLOAD_ENTRY_BYTES)}",
+    )
+
+    /** Writes a synthetic artifact into standard Maven layout under [repositoryRoot]. */
+    private fun publishSyntheticModuleJar(
+        repositoryRoot: Path,
+        coordinate: RegisteredCoordinate,
+        entries: Map<String, String>,
+    ): Path {
+        var directory = repositoryRoot
+        coordinate.group.split('.').forEach { segment -> directory = directory.resolve(segment) }
+        directory = directory.resolve(coordinate.artifact).resolve(coordinate.version)
+        Files.createDirectories(directory)
+        val jar = directory.resolve(coordinate.jarFileName)
+        // STORED, so the payload appears verbatim and one flipped byte breaks the CRC and nothing
+        // else. A DEFLATED entry would break the inflate stream instead, which is a different and
+        // less interesting failure.
+        JarOutputStream(Files.newOutputStream(jar), Manifest()).use { stream ->
+            entries.forEach { (name, body) ->
+                val bytes = body.toByteArray(StandardCharsets.UTF_8)
+                val entry = JarEntry(name).apply {
+                    method = ZipEntry.STORED
+                    size = bytes.size.toLong()
+                    compressedSize = bytes.size.toLong()
+                    crc = CRC32().apply { update(bytes) }.value
+                }
+                stream.putNextEntry(entry)
+                stream.write(bytes)
+                stream.closeEntry()
+            }
+        }
+        return jar
+    }
+
+    /**
+     * Runs [block] with `maven.repo.local` pointed at [root], restoring the previous value.
+     *
+     * The property is process-wide, which is why it is restored in a `finally` and why nothing in
+     * this class configures parallel test execution.
+     */
+    private fun <T> withLocalMavenRepository(root: Path, block: () -> T): T {
+        val previous = System.getProperty(MAVEN_REPO_LOCAL_PROPERTY)
+        System.setProperty(MAVEN_REPO_LOCAL_PROPERTY, root.toString())
+        return try {
+            block()
+        } finally {
+            if (previous == null) {
+                System.clearProperty(MAVEN_REPO_LOCAL_PROPERTY)
+            } else {
+                System.setProperty(MAVEN_REPO_LOCAL_PROPERTY, previous)
+            }
+        }
+    }
+
+    /** First index of [needle] in [haystack], or -1. */
+    private fun indexOf(haystack: ByteArray, needle: ByteArray): Int {
+        outer@ for (start in 0..(haystack.size - needle.size)) {
+            for (offset in needle.indices) {
+                if (haystack[start + offset] != needle[offset]) {
+                    continue@outer
+                }
+            }
+            return start
+        }
+        return -1
+    }
+
     private companion object {
 
         /** Origin markers, one per synthetic artifact; the whole point is that they differ. */
@@ -1157,5 +1531,37 @@ class ModuleClassLoaderTest {
 
         /** A Clojure namespace resource, which must keep resolving from the host. */
         const val CLOJURE_NAMESPACE_RESOURCE = "clojure/module_probe_namespace.clj"
+
+        // ---- Region 8: artifact integrity -------------------------------------------------------
+
+        /** The route prefix the one published module claims; `RingEntryPoint` resolves by this. */
+        const val BOOKMARK_ROUTE_PREFIX = "/bookmark"
+
+        /** The manifest key for that prefix -- the prefix without its leading slash. */
+        const val BOOKMARK_MANIFEST_KEY = "bookmark"
+
+        /** The generated manifest that names each module's coordinate (AAP 0.6.3). */
+        const val MODULES_PROPERTIES_RESOURCE = "metabase/compat/modules.properties"
+
+        /** Honoured by the locator before `~/.m2/repository`, and by the Gradle publication. */
+        const val MAVEN_REPO_LOCAL_PROPERTY = "maven.repo.local"
+
+        /** A stored entry the corruption tests damage; it is not the descriptor, on purpose. */
+        const val PAYLOAD_ENTRY = "data/payload.txt"
+
+        /** Appears verbatim in a STORED entry, so a test can find the payload in the raw jar. */
+        const val PAYLOAD_MARKER = "METABASE-MODULE-PAYLOAD-MARKER"
+
+        /** Big enough that the truncation test's half-jar cannot accidentally still be a valid zip. */
+        const val PAYLOAD_ENTRY_BYTES = 4096
+
+        /** Makes a republished artifact a different SIZE, so its identity differs whatever the clock did. */
+        const val EXTRA_ENTRY_BYTES = 2048
+
+        /**
+         * When the repair lands in the retry test: after the locator's first 250 ms backoff and far
+         * short of the second, so the third attempt succeeds on any machine.
+         */
+        const val REPAIR_DELAY_MILLISECONDS = 400L
     }
 }

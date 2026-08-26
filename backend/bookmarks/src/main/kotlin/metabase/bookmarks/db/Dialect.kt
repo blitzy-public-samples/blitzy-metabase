@@ -29,6 +29,8 @@ import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 import org.jetbrains.exposed.v1.core.vendors.currentDialect
 import java.sql.Connection
 import java.sql.DatabaseMetaData
+import java.sql.SQLException
+import java.sql.SQLIntegrityConstraintViolationException
 import java.sql.Timestamp
 import java.time.DateTimeException
 import java.time.Instant
@@ -40,6 +42,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.time.temporal.TemporalAccessor
+import java.util.IdentityHashMap
 import java.util.Locale
 
 /**
@@ -408,6 +411,151 @@ public enum class Dialect(
          * no connection of its own.
          */
         public fun current(): Dialect = of(currentDialect)
+    }
+}
+
+/**
+ * Classifies a failed statement as an integrity-constraint violation, portably across the three
+ * supported application databases.
+ *
+ * ## Why this exists at all
+ *
+ * `BookmarkRepository.create` probes for an existing row and then inserts, and two simultaneous
+ * `POST /api/bookmark/{model}/{id}` calls from the same user for the same item can both pass the
+ * probe. One insert then wins and the other violates the table's `(user_id, <item>_id)` unique
+ * constraint. Without this classification the driver's exception escapes as an unexpected failure
+ * and the caller receives a `500` carrying the database's message, where the documented
+ * duplicate-create contract is `400 "Bookmark already exists"` (AAP §0.4.2, §0.9.1.1). QA finding
+ * **F9-1** measured exactly that. See [BookmarkRepository.create] for the recovery this predicate
+ * gates, and for why translating the conflict is a knowing, narrow departure from the retained
+ * implementation rather than an accident.
+ *
+ * ## Why SQLSTATE, and why the class rather than the code
+ *
+ * SQLSTATE class `23` is `integrity_constraint_violation` in the SQL standard, and all three engines
+ * report it — verified against the drivers this repository pins rather than assumed:
+ *
+ *  - **H2** raises `JdbcSQLIntegrityConstraintViolationException` with SQLSTATE and error code
+ *    `23505` for a unique-index violation, both when the conflicting row was already committed and
+ *    when the insert first blocked on an uncommitted conflicting row and the other transaction then
+ *    committed.
+ *  - **PostgreSQL** raises `PSQLException` with SQLSTATE `23505` (`unique_violation`), which is not a
+ *    subclass of [SQLIntegrityConstraintViolationException], which is why the subclass is
+ *    not the primary test.
+ *  - **MySQL and MariaDB** report SQLSTATE `23000` for a duplicate entry, so matching the full
+ *    five-character code would recognise two engines and miss the third.
+ *
+ * Matching the **class** rather than a code list therefore covers all three engines with one rule,
+ * and it covers a foreign-key (`23503`), not-null (`23502`) or check (`23514`) violation as well —
+ * deliberately, because the recovery this gates does not assume *which* constraint failed: it
+ * re-probes and only translates when the caller's own row is genuinely there.
+ *
+ * ## Constraint names are deliberately not consulted
+ *
+ * The seven relevant constraints are named differently per table and per engine
+ * (`unique_card_bookmark_user_id_card_id`, `idx_document_bookmark_user_document_unique`, and H2's
+ * generated index names among them), and an engine is free to render the message however it likes.
+ * A name or message match would be five brittle patterns times three engines; the SQLSTATE is one
+ * rule the standard defines.
+ *
+ * ## Why the whole chain is walked
+ *
+ * Exposed wraps a driver failure in `ExposedSQLException`, which is itself a [SQLException]
+ * but whose own SQLSTATE is that of the wrapped cause only where the driver supplied one — and a
+ * wrapper may report `null` or an empty state. The driver's own exception may in turn carry siblings
+ * on [SQLException.getNextException] rather than on [Throwable.getCause], which is how a
+ * batch failure is reported. So both chains are followed, and the first SQLSTATE that names class
+ * `23` decides. Nothing here is Exposed-specific: no Exposed type is named, so the rule holds for a
+ * failure raised anywhere between the DSL and the driver.
+ *
+ * ## Safety properties, both of which matter in a request path
+ *
+ *  - **Cycles cannot hang it.** Both chains can loop, and each in a different way. `initCause(this)`
+ *    is rejected by the JDK, but a *mutual* cause cycle is not — `initCause` on two exceptions that
+ *    already reference each other is permitted — and an override of [Throwable.getCause] returning
+ *    `this` makes a direct self-loop, as does `setNextException(this)`, which the JDK accepts
+ *    outright. So visited nodes are tracked by identity rather than trusted to terminate.
+ *  - **Depth is bounded.** [MAX_CHAIN_DEPTH] caps the walk so a pathological chain cannot turn one
+ *    failed insert into unbounded work on a request thread.
+ *
+ * The object is stateless and holds nothing: it is a pure function of the [Throwable] handed to it,
+ * so it is safe on any thread and assertable with no database, which is where its unit coverage
+ * lives (`BookmarkServiceTest`, section 8).
+ */
+public object SqlIntegrityViolations {
+
+    /**
+     * SQLSTATE class of `integrity_constraint_violation`.
+     *
+     * The class is the first two characters of the five-character state, so this is a prefix test:
+     * `23505` on H2 and PostgreSQL, `23000` on MySQL and MariaDB, `23503` for a foreign key.
+     */
+    public const val INTEGRITY_CONSTRAINT_VIOLATION_CLASS: String = "23"
+
+    /**
+     * How many links of a cause or `nextException` chain are examined.
+     *
+     * Generous enough that no real driver chain reaches it — the deepest observed is three, driver
+     * exception inside Exposed's wrapper inside nothing — and finite so that a pathological chain
+     * cannot spin on a request thread.
+     */
+    public const val MAX_CHAIN_DEPTH: Int = 32
+
+    /**
+     * Whether [failure], or anything it wraps, is an integrity-constraint violation.
+     *
+     * Both link kinds are followed breadth-first from [failure]: [Throwable.cause] and
+     * [SQLException.getNextException]. Visited nodes are tracked by **identity** — two distinct
+     * exceptions are `equals` only if some subclass says so, whereas what has to be detected here is
+     * the same *instance* reached twice — and at most [MAX_CHAIN_DEPTH] nodes are examined in total,
+     * across both chains, so neither a cycle nor a pathological chain can spin on a request thread.
+     *
+     * @param failure the exception a statement raised. Any [Throwable] is accepted, including one
+     *   carrying no [SQLException] at all, which simply answers `false`.
+     * @return `true` if some [SQLException] in either chain reports SQLSTATE class
+     *   [INTEGRITY_CONSTRAINT_VIOLATION_CLASS], or is a
+     *   [SQLIntegrityConstraintViolationException] that reported no state at all — the subclass is a
+     *   secondary test precisely because PostgreSQL's driver does not use it and a driver that does
+     *   may leave the state unset. `false` for every other failure, so an unrelated error keeps
+     *   whatever behaviour it has today.
+     */
+    public fun isIntegrityConstraintViolation(failure: Throwable): Boolean {
+        val visited = IdentityHashMap<Throwable, Boolean>()
+        val pending = ArrayDeque<Throwable>()
+        pending.addLast(failure)
+        var examined = 0
+        while (pending.isNotEmpty() && examined < MAX_CHAIN_DEPTH) {
+            val current = pending.removeFirst()
+            if (visited.put(current, true) != null) {
+                // Already examined: a cycle, or a node reachable by both link kinds.
+                continue
+            }
+            examined++
+            if (current is SQLException) {
+                if (statesAnIntegrityViolation(current)) {
+                    return true
+                }
+                current.nextException?.let(pending::addLast)
+            }
+            current.cause?.let(pending::addLast)
+        }
+        return false
+    }
+
+    /**
+     * Whether one exception's own SQLSTATE names an integrity-constraint violation.
+     *
+     * A blank or absent state is not evidence of anything on its own — Exposed's wrapper does report
+     * the driver's state for the failures observed, but a wrapper is entitled not to — so the
+     * [SQLIntegrityConstraintViolationException] type is accepted as the answer in exactly that case,
+     * and never in place of a state that says something else.
+     */
+    private fun statesAnIntegrityViolation(failure: SQLException): Boolean {
+        val state = failure.sqlState
+        return when {
+            !state.isNullOrBlank() -> state.startsWith(INTEGRITY_CONSTRAINT_VIOLATION_CLASS)
+            else -> failure is SQLIntegrityConstraintViolationException
+        }
     }
 }
 

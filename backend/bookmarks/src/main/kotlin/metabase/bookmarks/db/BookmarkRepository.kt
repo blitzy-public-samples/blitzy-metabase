@@ -65,6 +65,7 @@ import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.springframework.stereotype.Repository
+import java.sql.SQLException
 import java.time.Instant
 import java.time.ZoneOffset
 
@@ -181,6 +182,15 @@ public sealed interface BookmarkCreateOutcome {
      * called, so the before-insert hook on `:model/CollectionBookmark`
      * (`src/metabase/bookmarks/models/bookmark.clj:189-191`) does not fire either. The port
      * reproduces that by not invoking the pre-insert callback on this path.
+     *
+     * ## Two ways to arrive here, and the caller cannot tell them apart
+     *
+     * The ordinary one is the probe finding the row. The other is a request that lost a race: its
+     * probe found nothing, its INSERT violated the table's `(user_id, <item>_id)` unique constraint
+     * because a simultaneous request had committed first, and a re-probe in a fresh transaction then
+     * found that row (see [ExposedBookmarkRepository.create], and QA finding **F9-1**). Both mean
+     * the same thing to a caller — the bookmark exists, this request wrote nothing — which is why
+     * they are one outcome and not two, and why nothing downstream branches on which occurred.
      */
     public data object AlreadyExists : BookmarkCreateOutcome
 
@@ -251,6 +261,25 @@ public interface BookmarkRepository {
      * `t2/insert-returning-instances!` is one logical statement that Exposed can only express
      * as two. The probe joins them rather than standing alone because splitting it off would
      * add a commit the retained implementation does not have.
+     *
+     * ## The lost-race duplicate: one extra transaction, only after a failure
+     *
+     * Steps 1 and 3 are two statements, so two simultaneous requests from the same user for the
+     * same item can both pass the probe; one INSERT then wins and the other violates the table's
+     * `(user_id, <item>_id)` unique constraint. That conflict is translated into
+     * [BookmarkCreateOutcome.AlreadyExists], so the losing caller receives the same
+     * `400 "Bookmark already exists"` the sequential duplicate receives, and exactly one row is
+     * committed. QA finding **F9-1** is the measurement that required this; the implementation and
+     * the reasons the recovery is shaped the way it is are on [ExposedBookmarkRepository.create].
+     *
+     * Two properties of the translation are part of this contract rather than of the
+     * implementation, because a caller can observe both:
+     *
+     *  - It is **narrow**. Only a failure the database reports as an integrity-constraint violation
+     *    is considered, and only when a re-probe then finds the caller's own row. Any other failure,
+     *    and a violation whose row is not there, propagates unchanged.
+     *  - It **repeats nothing**. [preInsert] is not invoked a second time and the INSERT is not
+     *    retried, so a request that lost the race performs no write and runs no validation twice.
      *
      * ## [preInsert] — what it is for, and why the repository cannot do it itself
      *
@@ -427,6 +456,62 @@ public class ExposedBookmarkRepository : BookmarkRepository {
      * in the select list. `selectAll()` would put the instant-only mapping there and the offset
      * would be lost before this method could read it. The four members listed are also exactly the
      * four the response body carries, so nothing is read that is not used.
+     *
+     * ## The lost-race duplicate, and why it is a KNOWING departure from the retained behaviour
+     *
+     * The probe and the INSERT are two statements, so two simultaneous requests from the same user
+     * for the same item can both pass the probe; one INSERT wins and the other violates
+     * `(user_id, <item>_id)`. QA finding **F9-1** measured what happened next: the driver's
+     * exception escaped this method, the advice treated it as an unexpected failure, and the losing
+     * caller received a `500` carrying the database's unique-violation message.
+     *
+     * The retained implementation loses the same race — QA measured a `500` loser in 9 of 10 rounds
+     * on PostgreSQL against `-Dmb.bookmarks.impl=clojure`, so this is not a defect the port
+     * introduced. Two facts decide what to do about it anyway, and they are recorded here because a
+     * reader who finds only the code will otherwise read this as a fidelity break:
+     *
+     *  - `src/metabase/bookmarks/api.clj` is a REFERENCE file the plan forbids modifying
+     *    (AAP §0.9.2 MUST-NOT), so the race cannot be fixed on the retained side.
+     *  - The duplicate-create contract the plan states is the `400` — AAP §0.4.2 ("then 400 with
+     *    `"Bookmark already exists"` on a duplicate") and §0.9.1.1's create ordering — with no
+     *    exception for a concurrent arrival.
+     *
+     * So the conflict is translated here: a deliberate, narrow parity correction, approved as the
+     * resolution of F9-1, and **not** licence to change anything else about this path. The
+     * sequential duplicate, the `200` and its raw inserted row, the read-back strategy, the delete,
+     * and `BookmarkOrderingRepository`'s deliberately non-atomic two-transaction ordering
+     * replacement — including the `500` a duplicate ordering element produces, which AAP §0.7.2
+     * requires — are all untouched.
+     *
+     * ### Four properties of the recovery, each load-bearing
+     *
+     *  1. **The INSERT fails first, and the transaction rolls back.** The recovery is outside the
+     *     `transaction { }` block, not inside a `try` around the INSERT, because PostgreSQL will run
+     *     nothing further in an aborted transaction: a re-probe on the failed connection would fail
+     *     with `current transaction is aborted` and turn one clear failure into two. So Exposed
+     *     rolls back and propagates, and only then does the recovery run — in a **new** transaction,
+     *     which is the one extra statement this path costs, and only on the failing branch.
+     *  2. **The failure is recognised portably.** [SqlIntegrityViolations] matches SQLSTATE class
+     *     `23` over the whole cause chain — `23505` on H2 and PostgreSQL, `23000` on MySQL and
+     *     MariaDB. Constraint names are not consulted: they differ per table and per engine, and
+     *     five patterns times three engines is a maintenance liability where the standard gives one
+     *     rule.
+     *  3. **The re-probe decides, not the exception.** A class-`23` failure says only that *some*
+     *     constraint refused the row. The row itself is what the outcome turns on, so the recovery
+     *     re-runs the duplicate probe with the same two-term predicate and translates only when the
+     *     caller's row is genuinely present. Anything else — a foreign-key violation because the
+     *     bookmarked item was deleted concurrently, say — rethrows the ORIGINAL exception unchanged,
+     *     so its response is exactly what it is today, with the driver's own diagnostic intact.
+     *  4. **Nothing is repeated.** [preInsert] is not invoked again and the INSERT is not retried.
+     *     Re-running the callback would invoke the collection content validation twice for one
+     *     request — a facade call into retained code — and retrying the INSERT would either fail
+     *     again or, worse, succeed after someone else's row had gone, answering `200` for a request
+     *     that had already been refused. Exposed's own retry is off for the same family of reasons
+     *     (`config/ExposedConfig.kt` pins `defaultMaxAttempts` to 1).
+     *
+     * The exception type caught is [SQLException] rather than Exposed's own wrapper: the wrapper is
+     * a subclass, so the narrower catch would be no narrower in practice, and a failure raised while
+     * committing arrives unwrapped. The classification, not the catch, is what keeps this narrow.
      */
     override fun create(
         target: TargetKind,
@@ -438,41 +523,136 @@ public class ExposedBookmarkRepository : BookmarkRepository {
         val itemIdValue = narrowToColumnValue(itemId, ITEM_ID_PARAMETER, target)
         val userIdValue = narrowToColumnValue(userId, USER_ID_PARAMETER, target)
 
-        return transaction {
-            val alreadyBookmarked = !table.select(table.id)
-                .where { (table.itemId eq itemIdValue) and (table.userId eq userIdValue) }
-                .limit(1)
-                .empty()
-
-            if (alreadyBookmarked) {
-                // The retained `api/check` short-circuits here, so no validation hook runs and
-                // nothing is written. The caller turns this into 400 "Bookmark already exists".
-                BookmarkCreateOutcome.AlreadyExists
-            } else {
-                // The port of the model's before-insert hook. Deliberately between the probe
-                // and the INSERT, and deliberately not reached on the duplicate path above.
-                preInsert()
-
-                val insert = table.insert {
-                    it[table.itemId] = itemIdValue
-                    it[table.userId] = userIdValue
+        return try {
+            transaction {
+                if (bookmarkExists(table, itemIdValue, userIdValue)) {
+                    // The retained `api/check` short-circuits here, so no validation hook runs and
+                    // nothing is written. The caller turns this into 400 "Bookmark already exists".
+                    BookmarkCreateOutcome.AlreadyExists
+                } else {
+                    // The port of the model's before-insert hook. Deliberately between the probe
+                    // and the INSERT, and deliberately not reached on the duplicate path above.
+                    preInsert()
+                    insertAndReadBack(table, target, itemIdValue, userIdValue)
                 }
-                val generatedKey = insert.getOrNull(table.id) ?: error(
-                    "The application database reported no generated key for the inserted " +
-                        "${target.name} bookmark row, so the created row cannot be read back.",
-                )
-
-                val persisted = table
-                    .select(table.id, table.userId, table.itemId, table.createdAtWithOffset)
-                    .where { table.id eq generatedKey }
-                    .singleOrNull() ?: error(
-                    "The ${target.name} bookmark row inserted in this transaction could not be " +
-                        "read back by its generated key.",
-                )
-
-                BookmarkCreateOutcome.Created(rowFrom(table, persisted))
             }
+        } catch (failure: SQLException) {
+            // The transaction above has already rolled back; see property 1 on this method.
+            translateLostDuplicateRace(failure, table, itemIdValue, userIdValue)
         }
+    }
+
+    /**
+     * The duplicate probe: `(item-id-column = itemId) AND (user_id = userId)`, limited to one row.
+     *
+     * One statement, and the same one on both paths that need it — the pre-insert probe of
+     * `src/metabase/bookmarks/api.clj:55-57` and the re-probe of [translateLostDuplicateRace] —
+     * because the two must ask the database exactly the same question. Writing the predicate twice
+     * is how they would come to differ, and a re-probe that asked something narrower or wider than
+     * the duplicate check would translate the wrong failures.
+     *
+     * Must be called inside a transaction; it does not open one, and which transaction it runs in is
+     * the caller's decision, since that is precisely what differs between the two call sites.
+     *
+     * @return `true` if a row for this (item, user) pair is visible to the transaction in scope.
+     */
+    private fun bookmarkExists(table: BookmarkTable, itemIdValue: Int, userIdValue: Int): Boolean =
+        !table.select(table.id)
+            .where { (table.itemId eq itemIdValue) and (table.userId eq userIdValue) }
+            .limit(1)
+            .empty()
+
+    /**
+     * The INSERT of `src/metabase/bookmarks/api.clj:58` and the read-back of the persisted row.
+     *
+     * Extracted from [create] so the transaction body reads as the four retained steps and so the
+     * recovery below cannot accidentally reach it: nothing here is called on the failure path — the
+     * INSERT is never retried.
+     *
+     * Must be called inside a transaction: the read-back has to see this transaction's own write.
+     *
+     * @throws IllegalStateException if the database reported no generated key, or if the row cannot
+     *   be read back by it. Both are broken invariants rather than user errors, so they surface
+     *   rather than being papered over with a synthesised row.
+     */
+    private fun insertAndReadBack(
+        table: BookmarkTable,
+        target: TargetKind,
+        itemIdValue: Int,
+        userIdValue: Int,
+    ): BookmarkCreateOutcome.Created {
+        val insert = table.insert {
+            it[table.itemId] = itemIdValue
+            it[table.userId] = userIdValue
+        }
+        val generatedKey = insert.getOrNull(table.id) ?: error(
+            "The application database reported no generated key for the inserted " +
+                "${target.name} bookmark row, so the created row cannot be read back.",
+        )
+
+        val persisted = table
+            .select(table.id, table.userId, table.itemId, table.createdAtWithOffset)
+            .where { table.id eq generatedKey }
+            .singleOrNull() ?: error(
+            "The ${target.name} bookmark row inserted in this transaction could not be " +
+                "read back by its generated key.",
+        )
+
+        return BookmarkCreateOutcome.Created(rowFrom(table, persisted))
+    }
+
+    /**
+     * Turns a lost duplicate race into [BookmarkCreateOutcome.AlreadyExists], and every other
+     * failure back into itself.
+     *
+     * The narrow half of the F9-1 correction documented on [create]. Two gates, and a failure that
+     * does not pass both is rethrown **unchanged** — same instance, same stack, same cause chain, so
+     * nothing about its existing response or its diagnostics changes:
+     *
+     *  1. the database must have reported an integrity-constraint violation
+     *     ([SqlIntegrityViolations.isIntegrityConstraintViolation]);
+     *  2. a fresh transaction must then find the caller's own row.
+     *
+     * Gate 2 is the one that makes this safe. A class-`23` failure alone does not mean "the bookmark
+     * exists" — a foreign-key violation raised because the bookmarked item was deleted concurrently
+     * is also class `23`, and answering `400 "Bookmark already exists"` to it would be a lie about
+     * state the caller can go and check. Only the row settles it.
+     *
+     * The re-probe runs in its own transaction because the previous one is dead (see property 1 on
+     * [create]) and reads committed state, which is exactly the question being asked: did somebody
+     * else's row land? It uses [bookmarkExists], so it is the duplicate check's own predicate rather
+     * than a second formulation of it.
+     *
+     * If the re-probe itself fails — the connection is gone, say — that failure is what the caller
+     * sees, with the original attached as a suppressed exception rather than discarded, because
+     * losing the reason the INSERT failed would make the incident unreadable.
+     *
+     * @param failure the exception the create transaction raised, already rolled back.
+     * @return [BookmarkCreateOutcome.AlreadyExists] when both gates pass.
+     * @throws SQLException [failure] itself, when either gate does not.
+     */
+    private fun translateLostDuplicateRace(
+        failure: SQLException,
+        table: BookmarkTable,
+        itemIdValue: Int,
+        userIdValue: Int,
+    ): BookmarkCreateOutcome {
+        if (!SqlIntegrityViolations.isIntegrityConstraintViolation(failure)) {
+            throw failure
+        }
+        val committedByAnotherRequest = try {
+            transaction { bookmarkExists(table, itemIdValue, userIdValue) }
+        } catch (probeFailure: SQLException) {
+            probeFailure.addSuppressed(failure)
+            throw probeFailure
+        }
+        if (!committedByAnotherRequest) {
+            // A genuine integrity violation that is not this caller's duplicate: the item may have
+            // been deleted concurrently, for instance. Unchanged behaviour, deliberately — see the
+            // narrowness note on `create`: the exception is rethrown as it is, not rewritten.
+            throw failure
+        }
+        return BookmarkCreateOutcome.AlreadyExists
     }
 
     /**

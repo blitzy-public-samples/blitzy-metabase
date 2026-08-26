@@ -61,6 +61,39 @@ import java.util.Enumeration
 import java.util.Locale
 
 /**
+ * The request attribute under which this class publishes the entity it presented, so that
+ * `web/BookmarkExceptionHandler` can report WHAT was submitted at a failing path.
+ *
+ * ## Why the entity has to be published at all
+ *
+ * `mu/humanize-include-value` appends `, received: <pr-str of the value>` to every message
+ * (`src/metabase/util/malli.cljc:23-27`), and the value it prints is the DECODED JSON value at the
+ * failing path — so `7` prints unquoted, `"nope"` quoted, `{"a":1}` as `{:a 1}` and a beyond-`Long`
+ * integer as bare digits. None of that survives Spring's binder: an enum-or-`Long` coercion failure
+ * carries only a `String` form, a container given a scalar carries no value at all, and an
+ * explicit `null` is indistinguishable from an absent key once `@NotNull` has fired. QA finding
+ * F4-3. The original JSON is the only thing that still holds all three facts — presence, type and
+ * value — and this attribute is how it reaches the advice, which cannot re-read the stream because
+ * the message converter has already drained it.
+ *
+ * ## What it carries, and what it deliberately does not
+ *
+ * The value is a `ByteArray`: the entity **as presented**, which is [HostServletRequest]'s
+ * `effectiveBodyBytes` and not necessarily the bytes that arrived. That distinction is the whole
+ * reason this is documented rather than obvious. A media type the retained middleware would not have
+ * decoded is presented as an empty entity (see `effectiveContentType`), and it must be reported the
+ * same way: the retained endpoint never sees such a body, so no value from it may appear in a
+ * message. Publishing the arriving bytes instead would make a `text/plain` body render its content
+ * back to the caller and reopen F4-2 from the other side.
+ *
+ * The attribute is absent when the presented entity is empty, so a reader distinguishes "there was
+ * no body to describe" from "there was one" without inspecting a length. The array is published by
+ * reference and is **read-only by contract** — copying it on every request would allocate a second
+ * buffer for every `PUT` to serve one error path — and the single consumer named above only reads it.
+ */
+internal const val SUBMITTED_BODY_ATTRIBUTE: String = "metabase.bookmarks.submittedBody"
+
+/**
  * The [HttpServletRequest] the ported `bookmarks` module hands to Spring's `DispatcherServlet`,
  * adapting the Java-neutral [HostRequest] that crossed the interop seam.
  *
@@ -165,8 +198,10 @@ class HostServletRequest(
     // -----------------------------------------------------------------------------------
     // Immutable state, established once at construction
     //
-    // Declaration order is initialization order: the body is buffered before the header
-    // view is built, because the view needs the buffered length.
+    // Declaration order is initialization order, and three of these depend on it: the
+    // body is buffered first, then the arriving content type is read and the presented
+    // one derived from it, and only then is the header view built — because the view
+    // carries both the served length and the presented content type.
     // -----------------------------------------------------------------------------------
 
     /**
@@ -190,18 +225,105 @@ class HostServletRequest(
     private val bodyBytes: ByteArray = hostRequest.body.readBytes()
 
     /**
+     * The `content-type` header exactly as it arrived, or `null` when the request carried none.
+     *
+     * Read straight off [HostRequest.headers] rather than out of the header view below, because the
+     * view presents the NORMALIZED content type (see [effectiveContentType]) and the two questions
+     * this field answers — which charset decodes the body, and is the body form-encoded — are both
+     * about what actually arrived. Matched case-insensitively, as HTTP requires of a header name.
+     */
+    private val contentTypeHeader: String? = hostRequest.headers.entries
+        .firstOrNull { (name, _) -> name.equals(CONTENT_TYPE_KEY, ignoreCase = true) }
+        ?.value
+        ?.firstOrNull()
+
+    /**
+     * The content type this class PRESENTS to Spring, which is not always the one that arrived.
+     *
+     * ## The retained rule being reproduced
+     *
+     * `parse-json-or-exc` decodes the request entity into `:body` only when there IS a body and the
+     * raw `content-type` header matches `^application/(.+?\+)?json`; otherwise it returns the request
+     * untouched, leaving `:body` as the unparsed stream
+     * (`src/metabase/server/middleware/json.clj:93-103`). `request-body` then discards a `:body` that
+     * is still a Jetty `HttpInput`, i.e. anything the middleware did not decode
+     * (`src/metabase/api/macros.clj:607-612`), and `decode-and-validate-params` validates `(or params
+     * {})` (`src/metabase/api/macros.clj:405`). So on the retained leg a refused media type does not
+     * produce a media-type error at all: **the endpoint simply sees no body**, and the frozen schema
+     * answers the same `missing required key` 400 it answers for `{}`.
+     *
+     * ## Why the adapter, and not the controller, is where this belongs
+     *
+     * Spring decides media-type acceptability in `AbstractMessageConverterMethodArgumentResolver`,
+     * BEFORE the handler method is entered: with `text/plain` — or with no header at all, which it
+     * reads as `application/octet-stream` — no converter can read the body and it raises
+     * `HttpMediaTypeNotSupportedException`, a **415** carrying an `Accept` response header. Nothing
+     * downstream of that can turn it into the retained 400, and `consumes` on the mapping would only
+     * change which refusal is produced. The seam is the one place where "the endpoint saw no body"
+     * can still be expressed, so this is where it is expressed: a refused media type is presented as
+     * `application/json` with a ZERO-LENGTH entity, which is precisely the request whose refusal
+     * `web/BookmarkExceptionHandler.translate(HttpMessageNotReadableException)` already maps to the
+     * retained `missing required key` body. QA finding F4-2.
+     *
+     * ## The three outcomes
+     *
+     *  - **Refused** (`text/plain`, `application/xml`, `application/x-www-form-urlencoded`, a casing
+     *    variant, or a body with no header at all): `application/json`, with [effectiveBodyBytes]
+     *    empty.
+     *  - **Admitted**: the media-type token is canonicalized to `application/json` and the arriving
+     *    parameters are kept verbatim, so `application/json;charset=UTF-8` is presented unchanged and
+     *    `application/vnd.api+json` is presented as `application/json`. Canonicalizing rather than
+     *    passing the token through closes a second, narrower gap: the retained regex is unanchored at
+     *    its end and admits `application/jsonx`, which Spring's Jackson converter — `application/json`
+     *    and the wildcard `+json` family — cannot read, so a verbatim hand-off would answer 415 for a
+     *    body the retained leg decodes. Every admitted type reaches the same converter by the same name,
+     *    and the entity is untouched.
+     *  - **Nothing to describe** (no header AND no body, i.e. every `GET` and `DELETE` here): `null`,
+     *    and the header view carries no `content-type` at all. Left exactly as it arrived, because
+     *    Spring's own no-content-type-and-no-body path already reaches the retained answer, and
+     *    fabricating a media type for a request that has no entity would be a claim about nothing.
+     *
+     * ## What is deliberately NOT normalized
+     *
+     * The match is CASE-SENSITIVE, because `parse-json-or-exc`'s regex carries no case-insensitive
+     * flag and is applied to the raw header: the retained leg does not decode a body sent as
+     * `Application/json`, so neither may this one. Measured on both legs in
+     * `BookmarkDifferentialResponseTest`; a case-insensitive match here would answer 204 where the
+     * retained leg answers 400.
+     *
+     * [contentTypeHeader] keeps the arriving value, so [getCharacterEncoding] and the form-encoded
+     * parameter parsing in [parseParameters] still see what the client sent — which mirrors the
+     * retained stack, where `wrap-params` parses a form body regardless of the JSON rule.
+     */
+    private val effectiveContentType: String? = normalizeContentType(contentTypeHeader, bodyBytes.isNotEmpty())
+
+    /**
+     * The entity this class presents: the buffered body when the retained rule would have decoded it,
+     * and nothing at all when it would not.
+     *
+     * Emptying the entity is the other half of [effectiveContentType], and it is not a shortcut: were
+     * the bytes kept, Jackson would bind a `text/plain` body as though it had been sent as JSON, so a
+     * request the retained leg answers `missing required key` for would either succeed or fail with a
+     * message about its content. Both are wire divergences. The arriving bytes remain in [bodyBytes]
+     * for [parseParameters], which is the one collaborator that legitimately reads a non-JSON entity.
+     */
+    private val effectiveBodyBytes: ByteArray =
+        if (retainedWouldDecodeBody(contentTypeHeader)) bodyBytes else EMPTY_BODY
+
+    /**
      * Every request header, keyed by lower-cased name, in arrival order.
      *
      * The key makes [getHeader], [getHeaders], [getIntHeader] and [getDateHeader]
      * case-insensitive as HTTP requires, while [HeaderField.name] keeps the arriving spelling for
-     * [getHeaderNames]. `content-length`, and only `content-length`, has its value replaced with
-     * the buffered length — see [buildHeaderView] for why overriding [getContentLength] alone is
-     * not enough.
+     * [getHeaderNames]. Two values are replaced rather than reported: `content-length`, with the
+     * buffered length — see [buildHeaderView] for why overriding [getContentLength] alone is not
+     * enough — and `content-type`, with [effectiveContentType], because Spring builds its
+     * `HttpHeaders` from this enumeration and consults [getContentType] only as a fallback when the
+     * enumeration produced none (`ServletServerHttpRequest.getHeaders`). Normalizing the accessor
+     * alone would therefore have normalized nothing.
      */
-    private val headerFields: Map<String, HeaderField> = buildHeaderView(hostRequest.headers, bodyBytes.size)
-
-    /** The raw `content-type` header value, or `null` when the request carried none. */
-    private val contentTypeHeader: String? = headerFields[CONTENT_TYPE_KEY]?.values?.firstOrNull()
+    private val headerFields: Map<String, HeaderField> =
+        buildHeaderView(hostRequest.headers, effectiveBodyBytes.size, effectiveContentType)
 
     /**
      * A stable identifier for this request, reported by [getRequestId] and by the connection this
@@ -222,8 +344,22 @@ class HostServletRequest(
      */
     private val connection: ServletConnection = InProcessConnection(requestIdentifier)
 
-    /** Request attributes. See [setAttribute] for why a real, mutable map here is mandatory. */
-    private val attributes = LinkedHashMap<String, Any>()
+    /**
+     * Request attributes. See [setAttribute] for why a real, mutable map here is mandatory.
+     *
+     * Seeded with one entry of this class's own: the presented entity, under
+     * [SUBMITTED_BODY_ATTRIBUTE], which is how `web/BookmarkExceptionHandler` recovers the submitted
+     * value for a `, received: …` clause. Seeded here rather than set later because it is derived
+     * state of the constructor arguments, and an attribute Spring later overwrites cannot collide
+     * with it: the name is namespaced to this module, and Spring's own attributes are all
+     * `org.springframework.*`. It is omitted when the presented entity is empty, so its mere
+     * presence answers "was there a body to describe".
+     */
+    private val attributes = LinkedHashMap<String, Any>().apply {
+        if (effectiveBodyBytes.isNotEmpty()) {
+            put(SUBMITTED_BODY_ATTRIBUTE, effectiveBodyBytes)
+        }
+    }
 
     // -----------------------------------------------------------------------------------
     // The three pieces of specification-mutable state
@@ -443,8 +579,12 @@ class HostServletRequest(
     // Content type, character encoding and content length
     // ===================================================================================
 
-    /** The raw `content-type` header value, or `null` when the request carried none. */
-    override fun getContentType(): String? = contentTypeHeader
+    /**
+     * The content type this request is presented as, which for a media type the retained stack would
+     * not have decoded is `application/json` rather than the one that arrived. See
+     * [effectiveContentType] for the rule and for why the header view carries the same value.
+     */
+    override fun getContentType(): String? = effectiveContentType
 
     /**
      * The request character encoding: the content type's `charset` parameter when it carries one,
@@ -490,11 +630,16 @@ class HostServletRequest(
      * an inbound length describes different bytes. Reporting one would make Spring's message
      * converter truncate the body or block for bytes that never arrive. A `ByteArray` cannot exceed
      * `Int.MAX_VALUE`, so this is always an exact length and never the "unknown" sentinel.
+     *
+     * The length reported is [effectiveBodyBytes]', not [bodyBytes]', so that it agrees with what
+     * [getInputStream] actually serves: a refused media type is presented as an empty entity, and a
+     * length describing the discarded bytes would leave Spring's empty-body check disagreeing with
+     * the stream.
      */
-    override fun getContentLength(): Int = bodyBytes.size
+    override fun getContentLength(): Int = effectiveBodyBytes.size
 
     /** The buffered length again, as a `Long`. Same authority, same reasoning, as [getContentLength]. */
-    override fun getContentLengthLong(): Long = bodyBytes.size.toLong()
+    override fun getContentLengthLong(): Long = effectiveBodyBytes.size.toLong()
 
 
     // ===================================================================================
@@ -507,12 +652,14 @@ class HostServletRequest(
     // ===================================================================================
 
     /**
-     * The buffered body as a [ServletInputStream].
+     * The presented body as a [ServletInputStream] — [effectiveBodyBytes], which is the buffered
+     * entity for a media type the retained stack would have decoded and empty for one it would not.
      *
      * Repeated calls return the same instance; a call after [getReader] throws
      * `IllegalStateException`, as the specification requires. The stream supports `mark`/`reset`,
      * which is not decoration: Spring's empty-body check reads one byte and rewinds, and a stream
-     * without mark support forces it onto a push-back wrapper instead.
+     * without mark support forces it onto a push-back wrapper instead — and it is that check which
+     * turns an emptied entity into the retained `missing required key` 400.
      */
     @Throws(IOException::class)
     override fun getInputStream(): ServletInputStream {
@@ -521,14 +668,15 @@ class HostServletRequest(
             "HostServletRequest.getInputStream() was called after getReader(); the servlet " +
                 "specification allows only one of the two per request."
         }
-        val stream = BufferedBodyStream(bodyBytes)
+        val stream = BufferedBodyStream(effectiveBodyBytes)
         servletInputStream = stream
         bodyAccess = BodyAccess.STREAM
         return stream
     }
 
     /**
-     * The buffered body as a character reader, decoded with [getCharacterEncoding].
+     * The presented body as a character reader, decoded with [getCharacterEncoding]. Same entity as
+     * [getInputStream] serves, for the same reason.
      *
      * Repeated calls return the same instance; a call after [getInputStream] throws
      * `IllegalStateException`. Throws `UnsupportedEncodingException` when the resolved encoding is
@@ -543,7 +691,7 @@ class HostServletRequest(
                 "specification allows only one of the two per request."
         }
         val charset = requireSupportedCharset(characterEncoding)
-        val reader = BufferedReader(InputStreamReader(ByteArrayInputStream(bodyBytes), charset))
+        val reader = BufferedReader(InputStreamReader(ByteArrayInputStream(effectiveBodyBytes), charset))
         bodyReader = reader
         bodyAccess = BodyAccess.READER
         return reader
@@ -1059,12 +1207,26 @@ class HostServletRequest(
         private const val CONTENT_LENGTH_KEY: String = "content-length"
         private const val ACCEPT_LANGUAGE_KEY: String = "accept-language"
 
+        /**
+         * The spelling used when a `content-type` header is synthesized — the only header this class
+         * ever adds, and only for the case documented on [effectiveContentType]. Canonical rather
+         * than lower-cased, because [getHeaderNames] reports arriving spellings and this one has no
+         * arriving spelling to report.
+         */
+        private const val CONTENT_TYPE_NAME: String = "Content-Type"
+
         /** The specification's "no such header" answer for the two typed header accessors. */
         private const val HEADER_ABSENT: Int = -1
 
         // ---- Media type and parameter syntax ------------------------------------------
 
         private const val FORM_MEDIA_TYPE: String = "application/x-www-form-urlencoded"
+
+        /**
+         * The one media type this module's endpoints ever consume, and the token every presented
+         * content type is built from. See [effectiveContentType].
+         */
+        private const val JSON_MEDIA_TYPE: String = "application/json"
         private const val CHARSET_PARAMETER_PREFIX: String = "charset="
         private const val QUALITY_PARAMETER_PREFIX: String = "q="
         private const val WILDCARD_LANGUAGE_RANGE: String = "*"
@@ -1114,6 +1276,25 @@ class HostServletRequest(
         private val WHITESPACE_RUN: Regex = Regex("\\s+")
 
         /**
+         * The entity presented when the retained middleware would not have decoded the body.
+         *
+         * Shared and immutable: a `ByteArray` of length zero has no mutable content, so one instance
+         * is safe across every request and across threads.
+         */
+        private val EMPTY_BODY: ByteArray = ByteArray(0)
+
+        /**
+         * `parse-json-or-exc`'s media-type test, character for character
+         * (`src/metabase/server/middleware/json.clj:95`).
+         *
+         * Copied rather than re-expressed, and left case-sensitive and end-unanchored, because every
+         * property of it is observable on the wire — see [retainedWouldDecodeBody]. `containsMatchIn`
+         * is Clojure's `re-find`: both search, and the `^` anchor then confines the match to the start
+         * of the input, since neither is in multiline mode.
+         */
+        private val RETAINED_JSON_BODY_PATTERN: Regex = Regex("^application/(.+?\\+)?json")
+
+        /**
          * The three date formats a container is obliged to accept, in the order they are tried:
          * RFC 1123, the obsolete RFC 850/1036 form, and the ANSI C `asctime` form. The last two are
          * built rather than taken from a constant because neither has a JDK counterpart — the
@@ -1142,24 +1323,38 @@ class HostServletRequest(
         /**
          * Builds the case-insensitive header view, keyed by lower-cased name, in arrival order.
          *
-         * `content-length` is the one header whose value is replaced, with `bufferedLength`, and
-         * doing it **here** rather than only in [getContentLength] is what makes the override
+         * `content-length` is one of the two headers whose value is replaced, with `bufferedLength`,
+         * and doing it **here** rather than only in [getContentLength] is what makes the override
          * effective. Spring builds its own header collection by enumerating [getHeaderNames] and
          * [getHeaders] and consults [getContentLength] only when that collection carries no length
          * of its own — so a stale inbound `content-length` left in the enumeration would win, and
          * would make the message converter truncate the body or block for bytes that cannot arrive.
          *
-         * A header the request did not send is **not** synthesized: headers are forwarded verbatim,
-         * and a length nobody sent is not this class's to invent. Nothing is lost by that, because
-         * the [getContentLength] fallback answers with the same buffered length.
+         * `content-type` is the other, replaced with `effectiveContentType` for exactly the same
+         * structural reason: `ServletServerHttpRequest.getHeaders` reads the enumeration first and
+         * falls back to [getContentType] only when it found none, so normalizing the accessor alone
+         * would normalize nothing that Spring's media-type decision actually reads. Unlike
+         * `content-length`, this one IS synthesized when the request sent none — that is the "a body
+         * arrived with no media type" case of [effectiveContentType], and a header is the only channel
+         * through which the presented type can reach the resolver. It is spelled [CONTENT_TYPE_NAME]
+         * when synthesized and keeps the arriving spelling when replaced.
+         *
+         * A `content-length` the request did not send is **not** synthesized: a length nobody sent is
+         * not this class's to invent, and nothing is lost by that because the [getContentLength]
+         * fallback answers with the same buffered length.
          *
          * Two names differing only in case are merged, values in encounter order, under the first
          * spelling seen. The seam delivers lower-cased names so this cannot arise today; handling it
          * costs nothing and avoids one silently dropped header if that ever changes.
+         *
+         * @param headers the arriving headers.
+         * @param bufferedLength the length of the entity that will actually be served.
+         * @param effectiveContentType the content type to present, or `null` to carry none.
          */
         private fun buildHeaderView(
             headers: Map<String, List<String>>,
             bufferedLength: Int,
+            effectiveContentType: String?,
         ): Map<String, HeaderField> {
             val view = LinkedHashMap<String, HeaderField>(headers.size)
             headers.forEach { (name, values) ->
@@ -1173,7 +1368,63 @@ class HostServletRequest(
             view[CONTENT_LENGTH_KEY]?.let { declared ->
                 view[CONTENT_LENGTH_KEY] = HeaderField(declared.name, listOf(bufferedLength.toString()))
             }
+            if (effectiveContentType != null) {
+                val declared = view[CONTENT_TYPE_KEY]
+                view[CONTENT_TYPE_KEY] =
+                    HeaderField(declared?.name ?: CONTENT_TYPE_NAME, listOf(effectiveContentType))
+            }
             return view
+        }
+
+        /**
+         * Whether the retained middleware would have decoded this request's entity as JSON.
+         *
+         * The condition is `parse-json-or-exc`'s, transcribed rather than paraphrased: a raw
+         * `content-type` matching `^application/(.+?\+)?json`
+         * (`src/metabase/server/middleware/json.clj:93-96`). Two properties of that regex are
+         * load-bearing and are inherited by construction from using the same pattern:
+         *
+         *  - it is CASE-SENSITIVE, so `Application/json` does not decode;
+         *  - it is anchored only at the start, so a trailing `;charset=…` is irrelevant — and so is
+         *    any other suffix, which is why `application/jsonx` DOES decode. [normalizeContentType]
+         *    is what stops that admission becoming a 415.
+         *
+         * The body-present half of `parse-json-or-exc`'s `and` is deliberately not repeated here: an
+         * absent entity is already empty, so emptying it changes nothing, and folding the two
+         * conditions together would make the JSON-with-no-body case indistinguishable from a refusal.
+         *
+         * @param rawContentType the arriving header value, or `null`.
+         */
+        private fun retainedWouldDecodeBody(rawContentType: String?): Boolean =
+            rawContentType != null && RETAINED_JSON_BODY_PATTERN.containsMatchIn(rawContentType)
+
+        /**
+         * The content type to present for an arriving one, per the three outcomes documented on
+         * [effectiveContentType].
+         *
+         * @param rawContentType the arriving header value, or `null` when none was sent.
+         * @param hasBody whether the request carried an entity.
+         * @return `null` to carry no content type at all, otherwise the type to present.
+         */
+        private fun normalizeContentType(rawContentType: String?, hasBody: Boolean): String? = when {
+            retainedWouldDecodeBody(rawContentType) ->
+                // Admitted: the token is canonicalized and the arriving parameters kept verbatim, so
+                // the common `application/json` and `application/json;charset=UTF-8` are unchanged.
+                JSON_MEDIA_TYPE + parametersOf(rawContentType)
+            rawContentType == null && !hasBody -> null
+            else -> JSON_MEDIA_TYPE
+        }
+
+        /**
+         * The parameter part of a content type, `;` included, or the empty string when it has none.
+         *
+         * Kept verbatim rather than re-rendered: the `charset` is the only parameter either side of
+         * the seam reads, but re-serializing the rest would be an invention, and preserving the text
+         * makes the admitted-and-unparameterized case a literal identity.
+         */
+        private fun parametersOf(contentType: String?): String {
+            val separator = contentType?.indexOf(MEDIA_TYPE_PARAMETER_SEPARATOR) ?: -1
+            return if (separator < 0) "" else contentType!!.substring(separator)
         }
 
         /** The media type of a content type header, without its parameters; `null` for `null`. */

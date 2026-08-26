@@ -4,7 +4,7 @@
  *  adjustments deliberately not made
  * ============================================================================
  *
- *  Two overrides, both of which only *hold* something already true. That is not
+ *  Three overrides. Two of them only *hold* something already true, which is not
  *  an admission of redundancy: the three concerns AAP §0.4.4 assigns to this
  *  file — message converters, validator wiring and exception-resolver order —
  *  each decide part of the frozen `/api/bookmark` wire format (AAP §0.2.4,
@@ -13,6 +13,16 @@
  *  this file configure" but "what must stop being silently true before the
  *  module answers a request wrongly", and the answer to that is a fail-fast
  *  check, not a re-registration.
+ *
+ *  The third override is a genuine change, and it is here because a Boot
+ *  default DIVERGES from the retained stack rather than agreeing with it:
+ *  content negotiation. `wrap-streamed-json-response*` serializes a collection
+ *  body and labels it `application/json; charset=utf-8` without ever reading
+ *  the request's `Accept` header (`src/metabase/server/middleware/json.clj:56-68`),
+ *  so the retained endpoints answer 200 JSON for every `Accept` value there is.
+ *  Boot's default manager honours `Accept`, which turned `Accept: text/plain`
+ *  into a 406 — and, on `POST`, a 406 raised AFTER the row had been inserted.
+ *  See [configureContentNegotiation].
  *
  *  Every claim about Boot's behaviour below was measured against the resolved
  *  4.1.0 / 7.0.8 artifacts and against a live module context, never recalled:
@@ -57,6 +67,7 @@ import org.springframework.http.converter.HttpMessageConverter
 import org.springframework.http.converter.HttpMessageConverters
 import org.springframework.http.converter.StringHttpMessageConverter
 import org.springframework.web.servlet.HandlerExceptionResolver
+import org.springframework.web.servlet.config.annotation.ContentNegotiationConfigurer
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer
 import org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver
 import tools.jackson.databind.json.JsonMapper
@@ -159,9 +170,10 @@ import tools.jackson.databind.json.JsonMapper
  *    does not declare, and those would escape as 500s. (Boot's own filtered post-processor is
  *    present but its pointcut is `@Validated`, which no bookmarks bean carries, so no such path
  *    exists.)
- *  - **No content-negotiation change** — no parameter or path-extension strategy and no default
- *    content type. The retained endpoints negotiate nothing; the advice and the controller set
- *    their media types explicitly.
+ *  - **No content-negotiation STRATEGY** — no parameter strategy, no path-extension strategy and no
+ *    `mediaType` mapping. The `Accept` header is not merely deprioritized below one of those, it is
+ *    ignored outright; see [configureContentNegotiation], which is the third override and the one
+ *    that reproduces a retained behaviour rather than holding a Boot default.
  *  - **No path-matching or trailing-slash configuration.** The retained router rewrites the request
  *    path to the prefix-relative remainder (`src/metabase/api/util/handlers.clj:18-25`) and
  *    `servlet/HostServletRequest.kt` presents the request as though the dispatcher were mapped at
@@ -223,6 +235,79 @@ class WebConfig(
      */
     private val jsonMapper: JsonMapper,
 ) : WebMvcConfigurer {
+
+    /**
+     * Ignores the request's `Accept` header entirely and fixes `application/json` as the one
+     * acceptable response type — which is what the retained stack does.
+     *
+     * ## The retained behaviour this reproduces
+     *
+     * The retained `/api/bookmark` endpoints negotiate nothing. `wrap-streamed-json-response*`
+     * serializes ANY collection body and labels it `application/json; charset=utf-8`
+     * (`src/metabase/server/middleware/json.clj:56-68`), `add-content-type*` labels anything else
+     * that arrives unlabelled (`src/metabase/server/middleware/misc.clj:36-41`), and neither reads
+     * `Accept` — nor does anything between the Jetty adapter and
+     * `src/metabase/bookmarks/api.clj:37-87`. So `GET /api/bookmark` with `Accept: text/plain`, with
+     * `Accept: application/xml`, with the wildcard `Accept` and with no `Accept` at all are four
+     * requests with one answer: **200**, JSON.
+     *
+     * ## What Boot's default did instead, and why it was worse than a wrong header
+     *
+     * Left alone, `WebMvcAutoConfiguration` builds a manager holding
+     * `HeaderContentNegotiationStrategy`, and the four handler methods declare no `produces`. So the
+     * acceptable types became whatever the client asked for, and
+     * `AbstractMessageConverterMethodProcessor` found no Jackson converter compatible with
+     * `text/plain` or `application/xml` and raised `HttpMediaTypeNotAcceptableException` — a **406**
+     * carrying a Spring-authored `text/plain` body and an `Accept` RESPONSE header the retained stack
+     * never sets, which is two further parity failures on top of the status.
+     *
+     * The `POST` case is the one that makes this a correctness bug rather than a formatting one. That
+     * exception is raised on the way OUT, after the handler method has returned — so the bookmark row
+     * was already inserted and committed, and the caller was told the request failed. A client
+     * retrying on 406 then hits the duplicate-create 400, and no sequence of responses tells it that
+     * its first request had in fact succeeded.
+     *
+     * ## Why these two settings, and why nothing else
+     *
+     *  - `ignoreAcceptHeader(true)` removes `HeaderContentNegotiationStrategy` from the manager. It is
+     *    the header, and only the header, that has to stop being consulted.
+     *  - `defaultContentType(APPLICATION_JSON)` supplies the `FixedContentNegotiationStrategy` that
+     *    then answers every resolution with `application/json`. It is not optional: with the header
+     *    strategy removed and no default, the manager holds NO strategy, `resolveMediaTypes` returns
+     *    the "accept everything" list, and the selected type would fall to whichever converter came
+     *    first — a decision left to converter order rather than made here.
+     *
+     * No `favorParameter`, no `mediaType` mapping and no `strategy` of this file's own: each would
+     * introduce a way for a request to influence the response media type, which is precisely the
+     * influence the retained stack does not give it. `PathExtensionContentNegotiationStrategy` is
+     * gone in Spring 6+ and is not reintroduced.
+     *
+     * ## What this does NOT change — checked, not assumed
+     *
+     * The two response paths that name their own media type are untouched, because
+     * `writeWithMessageConverters` uses a concrete `Content-Type` already set on the response and
+     * consults the negotiation manager only when there is none. So
+     * `web/BookmarkExceptionHandler.plainText` still emits `Not found.`,
+     * `You don't have permissions to do that.` and `Bookmark already exists` as raw `text/plain`,
+     * and the validation body still emits `application/json`. `BookmarkControllerTest` asserts both,
+     * under a hostile `Accept`, so the claim is measured rather than reasoned.
+     *
+     * The two 204s are untouched as well: a `ResponseEntity<Void>` selects no converter, so no
+     * negotiation happens on that path at all.
+     *
+     * @param configurer the negotiation configurer Boot will build its `ContentNegotiationManager`
+     *   from.
+     */
+    override fun configureContentNegotiation(configurer: ContentNegotiationConfigurer) {
+        configurer.ignoreAcceptHeader(true)
+        configurer.defaultContentType(MediaType.APPLICATION_JSON)
+        LOGGER.info(
+            "Bookmarks module content negotiation fixed: the request Accept header is ignored and " +
+                "{} is the single default content type, reproducing the retained stack, which " +
+                "serializes and labels a response body without reading Accept.",
+            MediaType.APPLICATION_JSON_VALUE,
+        )
+    }
 
     /**
      * Holds the two converter properties the wire format depends on, and registers nothing.

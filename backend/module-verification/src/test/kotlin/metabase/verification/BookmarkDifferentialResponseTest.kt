@@ -72,9 +72,18 @@
  *    to compare.
  *
  * `routes.common/+auth` (`src/metabase/api/routes/common.clj:109-111`) wraps each leaf
- * exactly as `src/metabase/api_routes/routes.clj:186-188` wraps it, so the
+ * exactly as `src/metabase/api_routes/routes.clj:186-190` wraps it, so the
  * unauthenticated contract is a pass-through on both sides rather than a
  * reimplementation.
+ *
+ * Between `+auth` and the leaf sits `RingEntryPoint.errorBoundary(leaf, "/bookmark",
+ * implementation)`, in the exact position the route map puts it on BOTH arms of the
+ * rollback switch (`:186-190`). It is here for the same reason `+auth` is: a stack
+ * without it is not the stack a client reaches, and the whole 500 contract -- the
+ * sanitized body of QA P6-1 and the protected ERROR record of QA P7-1 -- lives in it.
+ * Region 16 is what measures that contract; Regions 10 to 15 measure that it is
+ * TRANSPARENT to every response the four endpoints actually contract for, which is a
+ * claim about the boundary as much as about the port.
  *
  * WHY `:path-info` IS NOT SET BY HAND
  * ==================================================================================
@@ -127,7 +136,10 @@
  *    none is discarded -- each is replaced, after its own assertion, by a token derived
  *    from the fixture entity it identifies.
  *  - CANONICALIZED: the `POST` row's surrogate `id` is asserted to be a positive
- *    integer and replaced by a position-derived token; `created_at` is first compared
+ *    integer and replaced by a position-derived token; a sanitized failure's `error_id`
+ *    is asserted to be a parseable UUID and to be the identifier the protected log
+ *    record carries, then replaced by a token, because it is fresh per failure by
+ *    design; `created_at` is first compared
  *    LEXICALLY across the legs (JSON type, separator, fractional-second precision, zone
  *    representation) and only then normalized, because the two legs genuinely execute at
  *    two different moments; response headers are compared over the named allow-list --
@@ -144,9 +156,20 @@
  * Two legs that broke identically would agree. Every scenario therefore also asserts
  * the status the RETAINED contract requires, on both legs, independently of the
  * comparison; every fixture-bearing scenario asserts its relational fields against its
- * own fixture ids; the callback wrappers box their result so a fixture that never ran
- * its body is a failure rather than a silent pass; and the accepted-deviation cases
- * assert the two DIFFERENT documented bodies, so a leg that changed either way fails.
+ * own fixture ids; and the callback wrappers box their result so a fixture that never
+ * ran its body is a failure rather than a silent pass.
+ *
+ * NO CASE IS EXEMPT FROM THE EQUALITY GATE
+ * ==================================================================================
+ * There is no per-leg expected value anywhere in this class. A factory that pinned
+ * seven `PUT /ordering` validation bodies to one value for the retained leg and another
+ * for the ported one was removed at this checkpoint, together with its case data, and
+ * those seven now sit in `putOrderingAgreesOnEveryMeasuredIdenticalCase` under the same
+ * `compare(...)` as every other row -- the divergences themselves having been closed at
+ * their root cause in `web/BookmarkExceptionHandler`. AAP 0.10.2 compares `message`,
+ * `errors` and `specific-errors` by equality and AAP 0.2.4 freezes the wire format, so a
+ * pinned divergence was a green gate over a known mismatch. If a comparison here fails,
+ * the retained leg is the authority and the Kotlin side is what changes.
  *
  * WHAT IT DOES NOT COVER
  * ==================================================================================
@@ -196,7 +219,9 @@ import org.junit.jupiter.api.TestInstance
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.util.zip.GZIPInputStream
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -294,6 +319,97 @@ class BookmarkDifferentialResponseTest {
         const val CONTENT_TYPE_HEADER = "content-type"
         const val JSON_CONTENT_TYPE = "application/json"
 
+        /**
+         * The `Accept` header name, lower-cased as Ring delivers it.
+         *
+         * It names a REQUEST header the scenarios below set, and simultaneously a RESPONSE header
+         * neither leg may emit: Spring's 406 and 415 paths put the supported types into one, and the
+         * retained stack sets it nowhere, so [allowListedHeaders] admits it precisely so its
+         * appearance on one leg is a comparison failure rather than an invisible extra.
+         */
+        const val ACCEPT_HEADER = "accept"
+
+        /**
+         * The four `Accept` values every operation must answer identically, on both legs.
+         *
+         * A concrete type no Jackson converter writes, a concrete type nothing in this context
+         * writes, the wildcard, and the type the module actually emits. The first two are the values
+         * that produced a Kotlin 406 before `config/WebConfig.configureContentNegotiation` existed
+         * (QA F4-1); the last two are the controls that show negotiation was fixed rather than
+         * broken for everyone.
+         */
+        val ACCEPT_VALUES = listOf("text/plain", "application/xml", "*/*", "application/json")
+
+        /**
+         * Request content types the retained parse rule REFUSES, and the absent case beside them.
+         *
+         * `parse-json-or-exc` parses `:body` only when the raw header matches
+         * `^application/(.+?\+)?json` (`src/metabase/server/middleware/json.clj:93-103`); the regex
+         * carries no case-insensitive flag and is anchored only at the start. `null` here means the
+         * header is omitted entirely, which fails the match for the simplest possible reason: there
+         * is nothing to match against.
+         */
+        val NON_JSON_CONTENT_TYPES = listOf("text/plain", "text/plain;charset=UTF-8", "application/xml", null)
+
+        /**
+         * Request content types the retained parse rule ADMITS, so the body is still decoded.
+         *
+         * The `(.+?\+)?` group is what makes a vendor `+json` type parse, and the prefix anchoring is
+         * what makes a trailing `;charset=` parameter irrelevant.
+         */
+        val JSON_CONTENT_TYPES = listOf(
+            "application/json",
+            "application/json;charset=UTF-8",
+            "application/vnd.api+json",
+        )
+
+        /**
+         * Transport-compression negotiation, which the composed stack performs for both legs.
+         *
+         * `wrap-gzip` is mounted in the host's middleware onion (`src/metabase/server/handler.clj:110`)
+         * and `composeStack` builds each leg through `make-handler`, which applies that whole onion
+         * (`:121-127,143-148`) -- so the compression decision below is the production one for both
+         * legs, not something this harness simulates.
+         */
+        const val ACCEPT_ENCODING_HEADER = "accept-encoding"
+        const val CONTENT_ENCODING_HEADER = "content-encoding"
+        const val GZIP_ENCODING = "gzip"
+
+        /** GZIP's two magic bytes, so a "compressed" body can be verified rather than assumed. */
+        const val GZIP_MAGIC_FIRST = 0x1f
+        const val GZIP_MAGIC_SECOND = 0x8b
+
+        /**
+         * The gzip scenario's fixture: twelve rows, each carrying [COMPRESSIBLE_DESCRIPTION].
+         *
+         * Twelve rather than the thousand the performance measurement used, because the assertion here
+         * is agreement on the negotiated encoding and not a throughput number: `wrap-gzip` applies no
+         * size threshold to an `InputStream` body, so the compression decision is identical at twelve
+         * rows and at a thousand, and twelve `with-temp` cards cost this suite a fraction of what a
+         * thousand would.
+         */
+        const val COMPRESSIBLE_ROW_COUNT = 12
+
+        /**
+         * Long, highly repetitive text, so the compressed payload is unambiguously smaller than the
+         * JSON. `description` is a projection every target kind carries
+         * (`src/metabase/bookmarks/models/bookmark.clj:131-151`), so it reaches the response body
+         * verbatim.
+         */
+        const val COMPRESSIBLE_DESCRIPTION =
+            "compressible bookmark description compressible bookmark description " +
+                "compressible bookmark description compressible bookmark description " +
+                "compressible bookmark description compressible bookmark description"
+
+        /**
+         * The compression ratio below which the gzip scenario refuses to call a response compressed.
+         *
+         * Deliberately far below what GZIP achieves on this fixture -- the text above repeats every few
+         * words -- so the assertion fails on "not compressed at all" rather than on a change in GZIP's
+         * output between JDK versions.
+         */
+        const val GZIP_MIN_RATIO = 2
+
         /** The five targets, in the order `src/metabase/bookmarks/api.clj:14-17` declares them. */
         val TARGETS = listOf("card", "dashboard", "collection", "document", "exploration")
 
@@ -323,6 +439,41 @@ class BookmarkDifferentialResponseTest {
 
         /** `+auth`'s answer for a caller with no session (`src/metabase/api/response.clj`). */
         const val UNAUTHENTICATED_BODY = "Unauthenticated"
+
+        /**
+         * The `specific-errors` message for an `orderings` key the schema never saw.
+         *
+         * `mu/humanize-include-value` renders `missing required key` and appends the `pr-str` of the
+         * value, which for an absent key is `nil` (`src/metabase/util/malli.cljc:23-27`). It is the
+         * retained answer both for a literal `{}` and for every media type
+         * [refusedMediaTypeCases] lists, which is the whole point of those rows.
+         */
+        const val MISSING_ORDERINGS_MESSAGE = "missing required key, received: nil"
+
+        /**
+         * A syntactically valid ordering body, used where the body must be well formed and must NOT
+         * be decoded. The item id is irrelevant by construction: every request carrying this body is
+         * one whose media type means the body is never read.
+         */
+        const val VALID_ORDERING_BODY = """{"orderings":[{"type":"card","item_id":1}]}"""
+
+        /**
+         * The form-encoded media type, which is the one refused type with a SECOND retained path:
+         * `wrap-params` parses it into `:form-params` before the JSON middleware runs. See
+         * [putOrderingDeviationCases] for what that produces and why it is recorded rather than
+         * reproduced.
+         */
+        const val FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+
+        /**
+         * An item id no fixture creates, for the delete that must match nothing.
+         *
+         * Safe to hard-code because the delete performs no existence or permission check at all
+         * (`src/metabase/bookmarks/api.clj:64-74`, AAP 0.9.3 C-7): the statement is scoped by
+         * `user_id` and `item_id`, so an id belonging to nothing is exactly the input under test, and
+         * the case that uses it runs in an EMPTY fixture.
+         */
+        const val ABSENT_ITEM_ID = 999_999L
 
         /** The host's terminal 404 body (`src/metabase/api_routes/routes.clj:151-156`). */
         const val ENDPOINT_MISSING_BODY = "API endpoint does not exist."
@@ -355,6 +506,172 @@ class BookmarkDifferentialResponseTest {
          */
         const val SCOPE_NS = "metabase.api.macros.scope"
         const val UNRESTRICTED_SCOPE_NAME = "unrestricted"
+
+        // ------------------------------------------------------------------------------------------
+        // Region 17 -- the route error boundary (QA P6-1 and P7-1).
+        // ------------------------------------------------------------------------------------------
+
+        /** `app-db` -- the application database, as the `DataSource` the DDL below executes against. */
+        const val APP_DB_NS = "metabase.app-db.core"
+        const val APP_DB_VAR = "app-db"
+
+        /** `execute!` -- how every retained test issues raw DDL (`test/metabase/testing_api/api_test.clj:91-94`). */
+        const val NEXT_JDBC_NS = "next.jdbc"
+        const val EXECUTE_VAR = "execute!"
+
+        const val EX_INFO_VAR = "ex-info"
+        const val VECTOR_VAR = "vector"
+        const val PR_STR_VAR = "pr-str"
+        const val THROWABLE_TO_MAP_VAR = "Throwable->map"
+        const val EX_DATA_VAR = "ex-data"
+
+        /**
+         * The host's logging surface, reached through the host's own vars.
+         *
+         * `for-ns` installs a real Log4j 2 appender on a `LoggerConfig` named for one logger and hands
+         * back an `AutoCloseable` that removes it again (`src/metabase/logger/core.clj:148-170`), which
+         * is how these assertions read what the boundary emitted.
+         *
+         * `metabase.logger.core/messages` -- the 250-entry ring buffer `/api/logger/logs` serves -- was
+         * tried first and is NOT usable here, which is worth recording because it is the obvious
+         * choice. Measured in this JVM, mid-class: the `metabase` `LoggerConfig` reports
+         * `getAppenders={}` and the buffer's newest 250 entries come from three unrelated loggers, so
+         * something in the run reconfigures Log4j 2 after `metabase.logger.core` has attached its
+         * appender -- and `has-added-appender?` is a `defonce` atom, so it is never re-attached. A
+         * control emission through `clojure.tools.logging/log*` therefore arrives nowhere, and every
+         * assertion built on the buffer fails while the boundary logs perfectly. `for-ns` creates its
+         * own `LoggerConfig` at the exact logger name, so it is immune to the state of any ancestor.
+         *
+         * `clojure.tools.logging` and `clojure.tools.logging.impl` remain for the failure diagnostic
+         * only: naming the selected factory is what distinguishes "the boundary did not log" from
+         * "logging is not wired the way this test assumes".
+         */
+        const val LOGGER_CORE_NS = "metabase.logger.core"
+        const val FOR_NS_VAR = "for-ns"
+        const val EFFECTIVE_NS_LOGGER_VAR = "effective-ns-logger"
+        const val TOOLS_LOGGING_NS = "clojure.tools.logging"
+        const val TOOLS_LOGGING_IMPL_NS = "clojure.tools.logging.impl"
+        const val LOGGER_FACTORY_VAR = "*logger-factory*"
+
+        /** The logger name `backend/README.md` tells an operator to grep for. */
+        const val ERROR_BOUNDARY_LOGGER = "metabase.compat.error-boundary"
+
+        /**
+         * The two renderings of a throwable a layout can produce, either of which proves one arrived.
+         *
+         * `for-ns` borrows whichever layout the nearest ancestor appender carries
+         * (`src/metabase/logger/core.clj:108-113`), and `test_config/log4j2-test.xml` attaches a
+         * `PatternLayout` and a `JsonLayout` to the root, so the assertion must accept both: a pattern
+         * layout writes the stack as `\n\tat ...` and a JSON layout as a `thrown` member. Naming both
+         * is what keeps the assertion about the throwable rather than about the configuration.
+         */
+        val STACK_TRACE_MARKERS = listOf("\tat ", "thrown")
+
+        const val SERVER_ERROR = 500L
+
+        /**
+         * The status the returned-5xx scenario uses, and the status it must keep.
+         *
+         * The boundary replaces a 5xx entity but preserves the status the implementation chose, for the
+         * same reason it preserves a 4xx one: the status is a statement about the request that the
+         * caller is entitled to, and only the ENTITY was disclosing.
+         */
+        const val SERVICE_UNAVAILABLE = 503L
+
+        /**
+         * The two failure stages a record can name.
+         *
+         * `module-dispatch` is a raise or a synchronous throw -- there is a throwable, and it is
+         * attached to the record. `module-response` is a 5xx the implementation RETURNED, where there
+         * is no throwable at all, and a record that claimed one would be inventing it.
+         */
+        const val MODULE_DISPATCH_STAGE = "module-dispatch"
+        const val MODULE_RESPONSE_STAGE = "module-response"
+
+        /**
+         * The client-visible text of a sanitized failure, identical to the retained `hide-stacktraces`
+         * branch (`src/metabase/server/middleware/exceptions.clj:46-49`).
+         *
+         * Written as a literal rather than read from the implementation, so a change on either side
+         * fails here instead of agreeing quietly.
+         */
+        const val SANITIZED_MESSAGE_TEXT = "Something went wrong"
+        const val MESSAGE_KEY = "message"
+        const val ERROR_ID_KEY = "error_id"
+
+        /**
+         * What the two legs' `error_id` values are replaced by before the structural comparison.
+         *
+         * Canonicalized for the same reason the `POST` row's surrogate id is: it is a fresh UUID per
+         * failure, so cross-leg equality is not merely absent but meaningless. It is asserted to be a
+         * parseable UUID, and asserted to be the SAME identifier the protected record carries, before
+         * being replaced -- so nothing about it is discarded unchecked.
+         */
+        const val ERROR_ID_TOKEN = "<error-id>"
+
+        /**
+         * The bookmark table both list queries read, and the name it is parked under while a scenario
+         * needs both of them to fail against the real application database.
+         *
+         * `card_bookmark` is one of the five branches of the `UNION ALL`
+         * (`src/metabase/bookmarks/models/bookmark.clj:72-125`) and of its Exposed counterpart, so
+         * renaming it away breaks `GET /api/bookmark` on BOTH legs -- which is the closest reachable
+         * analogue of the QA reproduction, where the table was present but unreadable.
+         *
+         * `ALTER TABLE ... RENAME TO ...` is accepted by all three supported application databases, so
+         * the scenario is engine-neutral like the rest of this file.
+         */
+        const val FAILING_TABLE = "card_bookmark"
+        const val PARKED_TABLE = "card_bookmark_error_boundary_parked"
+
+        /** The measured shape of the P6-1 leak, reproduced as an injected failure. */
+        const val LEAKY_MESSAGE = "ERROR: permission denied for table card_bookmark"
+        const val LEAKY_SQL =
+            "SELECT card_bookmark.id, card_bookmark.card_id FROM card_bookmark WHERE card_bookmark.user_id = ?"
+        const val LEAKY_UNCOMPILED = "{:select [:card_bookmark.id], :from [:card_bookmark]}"
+        const val LEAKY_BOUND_ARGUMENT = 1L
+        const val LEAKY_BOUND_ARGUMENT_COUNT = 6
+
+        /**
+         * Everything the two measured 500 bodies disclosed, and nothing a sanitized body legitimately
+         * contains.
+         *
+         * The `Throwable->map` keys (`trace`, `via`, `cause`), Toucan's ex-data (`sql`, `args`,
+         * `uncompiled`), the `SQLException` defmethod's addition (`sql-exception-chain`), the table the
+         * query touched, the refusal text, the exception class names, the package prefixes that name
+         * either implementation, and a Kotlin or Clojure source-file fragment from any stack frame.
+         * Compared case-insensitively against the bytes the client would read.
+         */
+        val FORBIDDEN_DISCLOSURES = listOf(
+            "trace",
+            "via",
+            "cause",
+            "sql",
+            "args",
+            "uncompiled",
+            "sql-exception-chain",
+            "card_bookmark",
+            "permission denied",
+            "not found",
+            "ExceptionInfo",
+            "SQLException",
+            "RuntimeException",
+            "metabase.bookmarks.",
+            "org.jetbrains.exposed.",
+            "jakarta.servlet.",
+            "toucan2.",
+            ".kt:",
+            ".clj:",
+        )
+
+        /**
+         * A generous ceiling on the sanitized entity.
+         *
+         * The QA baselines were 19,499 bytes on the ported leg and 72,021 on the retained one; the
+         * replacement is a fixed two-key object. This asserts the order of magnitude rather than a byte
+         * count that would move with the identifier's rendering.
+         */
+        const val MAX_SANITIZED_BODY_LENGTH = 200
     }
 
     // ----------------------------------------------------------------------------------------------
@@ -386,6 +703,18 @@ class BookmarkDifferentialResponseTest {
     private val sessionPrincipalFn: IFn by lazy { ClojureRuntime.fn(BRIDGE_NS, SESSION_PRINCIPAL_VAR) }
     private val countFn: IFn by lazy { ClojureRuntime.fn(TOUCAN_NS, COUNT_VAR) }
 
+    // Region 17's handles: raw DDL against the application database, the two throwable constructors
+    // whose leak shape the sanitized body has to hide, and the host's logging surface.
+    private val appDbFn: IFn by lazy { ClojureRuntime.fn(APP_DB_NS, APP_DB_VAR) }
+    private val executeFn: IFn by lazy { ClojureRuntime.fn(NEXT_JDBC_NS, EXECUTE_VAR) }
+    private val exInfoFn: IFn by lazy { ClojureRuntime.fn(CLOJURE_CORE_NS, EX_INFO_VAR) }
+    private val vectorFn: IFn by lazy { ClojureRuntime.fn(CLOJURE_CORE_NS, VECTOR_VAR) }
+    private val prStrFn: IFn by lazy { ClojureRuntime.fn(CLOJURE_CORE_NS, PR_STR_VAR) }
+    private val throwableToMapFn: IFn by lazy { ClojureRuntime.fn(CLOJURE_CORE_NS, THROWABLE_TO_MAP_VAR) }
+    private val exDataFn: IFn by lazy { ClojureRuntime.fn(CLOJURE_CORE_NS, EX_DATA_VAR) }
+    private val forNsFn: IFn by lazy { ClojureRuntime.fn(LOGGER_CORE_NS, FOR_NS_VAR) }
+    private val effectiveNsLoggerFn: IFn by lazy { ClojureRuntime.fn(LOGGER_CORE_NS, EFFECTIVE_NS_LOGGER_VAR) }
+
     /**
      * The host's terminal 404 handler, read out of the route namespace rather than rebuilt.
      *
@@ -409,6 +738,13 @@ class BookmarkDifferentialResponseTest {
     private val statusKey: Any by lazy { ClojureRuntime.keyword(null, "status") }
     private val userIdKey: Any by lazy { ClojureRuntime.keyword(null, "user_id") }
     private val tokenScopesKey: Any by lazy { ClojureRuntime.keyword(null, TOKEN_SCOPES_KEY_NAME) }
+
+    // Region 17's keywords: the next.jdbc connectable key, and the three Toucan ex-data keys whose
+    // disclosure P6-1 measured.
+    private val datasourceKey: Any by lazy { ClojureRuntime.keyword(null, "datasource") }
+    private val sqlKey: Any by lazy { ClojureRuntime.keyword(null, "sql") }
+    private val argsKey: Any by lazy { ClojureRuntime.keyword(null, "args") }
+    private val uncompiledKey: Any by lazy { ClojureRuntime.keyword(null, "uncompiled") }
 
     /**
      * The two `:token-scopes` values [aRestrictedTokenIsTreatedIdenticallyOnBothLegs]
@@ -467,10 +803,19 @@ class BookmarkDifferentialResponseTest {
     // Region 3 -- the two legs.
     // ==============================================================================================
 
-    /** Which implementation a dispatch went through. Only the mounted leaf differs. */
-    private enum class Leg(val label: String) {
-        RETAINED("retained"),
-        PORTED("ported"),
+    /**
+     * Which implementation a dispatch went through. Only the mounted leaf differs.
+     *
+     * [label] names the leg in a failure message. [implementation] is the label
+     * `src/metabase/api_routes/routes.clj:186-190` hands to `RingEntryPoint.errorBoundary` for that
+     * arm, and is what the boundary's protected ERROR record carries. The two are deliberately
+     * different strings: this file's vocabulary is retained/ported and production's is
+     * clojure/kotlin, so asserting a record against the PRODUCTION label is what proves the harness
+     * mounted the boundary the way the router mounts it rather than with a label of its own.
+     */
+    private enum class Leg(val label: String, val implementation: String) {
+        RETAINED("retained", "clojure"),
+        PORTED("ported", "kotlin"),
     }
 
     /** What the mounted handler answered, before the middleware onion saw it. */
@@ -563,13 +908,24 @@ class BookmarkDifferentialResponseTest {
      * mounted as it stands.
      *
      * The probe sits INSIDE `+auth`, in the position the retained route map's own composition puts
-     * the namespace handler (`src/metabase/api_routes/routes.clj:158-160,186-188`). Outside it, an
+     * the namespace handler (`src/metabase/api_routes/routes.clj:158-160,186-190`). Outside it, an
      * unauthenticated request would look like a leaf that answered 401; inside it, `+auth`'s refusal
      * is visibly a refusal that never reached either implementation -- which is the fact the
      * unauthenticated scenarios assert.
+     *
+     * `RingEntryPoint.errorBoundary` sits between `+auth` and the probe, because that is exactly
+     * where `src/metabase/api_routes/routes.clj:186-190` puts it on BOTH arms of the rollback
+     * switch: `(+auth (RingEntryPoint/errorBoundary <leaf> "/bookmark" <implementation>))`. Two
+     * consequences are deliberate. First, a stack composed without it would no longer be production's
+     * stack, so every scenario in this file would be comparing a shape no client can reach -- and the
+     * 500 cases in Region 16 could not exist at all. Second, the probe stays INSIDE the boundary
+     * rather than outside it: `declined` and `reachedLeaf` are statements about what the
+     * IMPLEMENTATION did, and a probe outside the boundary would record the boundary's sanitized
+     * answer instead, silently changing what every fall-through case asserts.
      */
-    private fun composeStack(leaf: IFn): IFn {
-        val mounted = plusAuthFn.invoke(Probe(leaf)) as? IFn
+    private fun composeStack(leaf: IFn, leg: Leg): IFn {
+        val bounded = RingEntryPoint.errorBoundary(Probe(leaf), PREFIX, leg.implementation)
+        val mounted = plusAuthFn.invoke(bounded) as? IFn
             ?: fail("`$ROUTES_COMMON_NS/$PLUS_AUTH_VAR` did not return a Ring handler.")
         val routeMap = hashMapFn.invoke(PREFIX, mounted)
         val apiRoutes = routesFn.invoke(routeMapHandlerFn.invoke(routeMap), notFoundHandler)
@@ -577,8 +933,8 @@ class BookmarkDifferentialResponseTest {
             ?: fail("`$SERVER_CORE_NS/$MAKE_HANDLER_VAR` did not return a Ring handler.")
     }
 
-    private val retainedStack: IFn by lazy { composeStack(retainedLeaf()) }
-    private val portedStack: IFn by lazy { composeStack(portedLeaf()) }
+    private val retainedStack: IFn by lazy { composeStack(retainedLeaf(), Leg.RETAINED) }
+    private val portedStack: IFn by lazy { composeStack(portedLeaf(), Leg.PORTED) }
 
     private fun stackFor(leg: Leg): IFn = when (leg) {
         Leg.RETAINED -> retainedStack
@@ -656,12 +1012,47 @@ class BookmarkDifferentialResponseTest {
      * @param session session token, or `null` for an unauthenticated caller -- in which case the
      *   header is OMITTED rather than present-and-null, so `wrap-session-key` finds nothing at all.
      * @param json request entity as JSON text, or `null` for a bodiless request.
+     * @param accept the `Accept` REQUEST header, or `null` to send none. Distinct from the `:accept`
+     *   Ring key above, which `build-mock-request` sets and which only
+     *   `test/metabase/test/http_client.clj` itself reads: a mounted handler sees the HTTP header and
+     *   nothing else, so a scenario about `Accept` has to set this one. The retained stack never
+     *   consults it (`src/metabase/server/middleware/json.clj:56-68`), which is the property the
+     *   [theAcceptHeaderIsIgnoredByEveryOperation] cases measure.
+     * @param contentType the `Content-Type` REQUEST header, or `null` to send none. Defaults to JSON
+     *   because that is what `build-mock-request` sends unconditionally, even bodiless. It is set
+     *   explicitly by the cases that exercise the retained parse rule at
+     *   `src/metabase/server/middleware/json.clj:93-103`.
+     * @param acceptEncoding the `Accept-Encoding` a client advertises, or `null` to advertise none --
+     *   in which case the header is OMITTED, which is what every other scenario here wants.
+     *   `wrap-gzip` reads it as `(get-in req [:headers "accept-encoding"] "")`
+     *   (`ring.middleware.gzip/gzip-response`), so a lower-cased name is required and an absent key is
+     *   read as the empty string. Only [gzipNegotiationAgreesOnBothLegs] passes a value.
      */
-    private fun request(method: String, uri: String, session: String?, json: String? = null): Any {
-        val headerPairs = mutableListOf<Any?>(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE)
+    private fun request(
+        method: String,
+        uri: String,
+        session: String?,
+        json: String? = null,
+        accept: String? = null,
+        contentType: String? = JSON_CONTENT_TYPE,
+        acceptEncoding: String? = null,
+    ): Any {
+        val headerPairs = mutableListOf<Any?>()
+        if (contentType != null) {
+            headerPairs += CONTENT_TYPE_HEADER
+            headerPairs += contentType
+        }
+        if (accept != null) {
+            headerPairs += ACCEPT_HEADER
+            headerPairs += accept
+        }
         if (session != null) {
             headerPairs += SESSION_HEADER
             headerPairs += session
+        }
+        if (acceptEncoding != null) {
+            headerPairs += ACCEPT_ENCODING_HEADER
+            headerPairs += acceptEncoding
         }
         val pairs = mutableListOf<Any?>(
             acceptKey, "json",
@@ -699,6 +1090,28 @@ class BookmarkDifferentialResponseTest {
         /** The entity parsed as JSON when the response said JSON, otherwise the text, else `null`. */
         val body: Any?,
         val bodyKind: String,
+        /**
+         * The throwable the mounted implementation produced, when it produced one.
+         *
+         * Recorded by the probe -- which sits INSIDE the error boundary -- so it is the failure as the
+         * implementation raised it, before anything sanitized it. Region 17 is what needs it: a
+         * sanitized body proves nothing on its own, because a failure that disclosed nothing in the
+         * first place would produce the same body. Comparing this against the response is what makes
+         * "the disclosure existed and was withheld" an assertion rather than an assumption.
+         */
+        val innerFailure: Throwable?,
+
+        /**
+         * The number of bytes that went ON THE WIRE, before any content decoding -- so a compressed
+         * response reports its compressed length and an uncompressed one its plain length.
+         *
+         * `null` when there was no entity. Deliberately not part of the cross-leg comparison: two
+         * independent JSON writers do not produce identical byte counts and gzip of two different byte
+         * sequences differs again, so the AAP's exact treatment does not apply to it. It exists so a
+         * gzip assertion can report the ratio it actually observed instead of asserting compression
+         * happened and reporting nothing.
+         */
+        val wireBytes: Int?,
     )
 
     /**
@@ -709,13 +1122,24 @@ class BookmarkDifferentialResponseTest {
      * comparable outcome -- `catch-api-exceptions` is inside the onion and is supposed to have
      * converted it -- so it is reported with the throwable rather than folded into a response.
      */
-    private fun dispatch(leg: Leg, request: Any): Capture {
+    private fun dispatch(leg: Leg, request: Any): Capture = dispatch(leg, stackFor(leg), request)
+
+    /**
+     * As [dispatch], over a stack the caller composed.
+     *
+     * Region 16's injected-failure scenario needs a stack whose leaf fails on demand, and it must be
+     * composed by [composeStack] so that everything ABOVE the leaf -- the boundary, `+auth`, the route
+     * map and the whole middleware onion -- is the production composition rather than a subset chosen
+     * for the occasion. Separating the stack from the leg is what lets that scenario reuse this
+     * function's Ring-contract enforcement and capture logic instead of duplicating them.
+     */
+    private fun dispatch(leg: Leg, stack: IFn, request: Any): Capture {
         val inner = InnerRecord()
         val responses = mutableListOf<Any?>()
         val raised = mutableListOf<Any?>()
         currentInner.set(inner)
         try {
-            stackFor(leg).invoke(
+            stack.invoke(
                 request,
                 object : AFn() {
                     override fun invoke(response: Any?): Any? {
@@ -755,7 +1179,8 @@ class BookmarkDifferentialResponseTest {
         val declined = inner.responses.size == 1 && inner.responses.single() == null
         val status = requireInteger(ringValue(response, statusKey), "${leg.label} response :status")
         val headers = readHeaders(leg, ringValue(response, headersKey))
-        val text = readBody(leg, ringValue(response, bodyKey))
+        val wire = readWireBody(leg, ringValue(response, bodyKey))
+        val text = decodeEntity(leg, headers, wire)
         val contentType = headers["content-type"]
         val isJson = contentType?.startsWith(JSON_CONTENT_TYPE) == true
         val body: Any?
@@ -783,7 +1208,18 @@ class BookmarkDifferentialResponseTest {
                 bodyKind = "text"
             }
         }
-        return Capture(leg, declined, reachedLeaf, status, headers, text, body, bodyKind)
+        return Capture(
+            leg = leg,
+            declined = declined,
+            reachedLeaf = reachedLeaf,
+            status = status,
+            headers = headers,
+            text = text,
+            body = body,
+            bodyKind = bodyKind,
+            innerFailure = inner.raised.firstOrNull() as? Throwable,
+            wireBytes = wire?.size,
+        )
     }
 
     /** Response headers, names lower-cased so two casings of one header cannot look like two headers. */
@@ -798,26 +1234,70 @@ class BookmarkDifferentialResponseTest {
     }
 
     /**
-     * The response entity as text.
+     * The response entity as the bytes that go on the wire, before any content decoding.
      *
      * The two legs deliver it differently and both are read here rather than normalized away: the
      * retained side's collection body has been turned into a `PipedInputStream` by
      * `wrap-streamed-json-response` (`src/metabase/server/middleware/json.clj:60-67`), and the ported
-     * side's is the `ByteArray` `RingTypes` produced. A `String` body -- every plain-text refusal --
-     * passes through untouched, and so does any other `CharSequence`, which is what a deferred i18n
-     * string is once `wrap-streamed-json-response` has declined to treat it as a collection.
+     * side's is the [InputStream] `RingTypes` wraps around the module's bytes. `wrap-gzip` may then have
+     * replaced either with a `PipedInputStream` of GZIP bytes, which is why this reads BYTES and leaves
+     * the decoding to [decodeEntity]: decoding here would have to guess at the encoding, and reading
+     * text would make the compressed length unobservable.
+     *
+     * A `String` body -- every plain-text refusal -- is taken as UTF-8, and so is any other
+     * `CharSequence`, which is what a deferred i18n string is once `wrap-streamed-json-response` has
+     * declined to treat it as a collection. Neither is ever compressed: `wrap-gzip`'s predicate
+     * requires a `String` longer than 200 characters, and every refusal body here is shorter.
      *
      * Anything else is a shape neither leg is supposed to produce, so it fails loudly rather than
      * being coerced: a `toString` fallback here would turn an unexpected body into text on BOTH legs
      * and the comparison would pass while nobody knew what had been compared.
      */
-    private fun readBody(leg: Leg, raw: Any?): String? = when (raw) {
+    private fun readWireBody(leg: Leg, raw: Any?): ByteArray? = when (raw) {
         null -> null
-        is String -> raw
-        is ByteArray -> String(raw, StandardCharsets.UTF_8)
-        is InputStream -> raw.use { String(it.readBytes(), StandardCharsets.UTF_8) }
-        is CharSequence -> raw.toString()
+        is String -> raw.toByteArray(StandardCharsets.UTF_8)
+        is ByteArray -> raw
+        is InputStream -> raw.use { it.readBytes() }
+        is CharSequence -> raw.toString().toByteArray(StandardCharsets.UTF_8)
         else -> fail("The ${leg.label} response's :body is ${render(raw)}, which is neither text, bytes nor a stream.")
+    }
+
+    /**
+     * The entity as text, gunzipped first when the response says it is compressed.
+     *
+     * `wrap-gzip` sets `Content-Encoding: gzip` and hands the compressed stream on
+     * (`ring.middleware.gzip/gzipped-response`), so a harness that read those bytes as UTF-8 would
+     * compare two blobs of binary noise -- which would agree only by accident and disagree for reasons
+     * that have nothing to do with the port. Decoding by the header the response itself carries keeps
+     * the structural comparison in [compare] operating on JSON on both legs, whether or not either was
+     * compressed, while [compareHeaders] holds the two legs to the same `Content-Encoding`.
+     *
+     * The magic-byte check is not belt-and-braces. It is what distinguishes "this leg compressed" from
+     * "this leg claimed to compress", and a `Content-Encoding` header over uncompressed bytes is a real
+     * failure mode for anything that sets the header by hand rather than letting the middleware do it.
+     */
+    private fun decodeEntity(leg: Leg, headers: Map<String, String>, wire: ByteArray?): String? {
+        if (wire == null) return null
+        val encoding = headers[CONTENT_ENCODING_HEADER]
+        if (encoding == null) return String(wire, StandardCharsets.UTF_8)
+        if (encoding != GZIP_ENCODING) {
+            fail(
+                "The ${leg.label} response declared `$CONTENT_ENCODING_HEADER: $encoding`. The composed " +
+                    "stack's only content encoding is gzip (`src/metabase/server/handler.clj:110`), so " +
+                    "this harness cannot decode the entity and must not guess.",
+            )
+        }
+        assertTrue(
+            wire.size >= 2 &&
+                wire[0].toInt() and 0xff == GZIP_MAGIC_FIRST &&
+                wire[1].toInt() and 0xff == GZIP_MAGIC_SECOND,
+            "The ${leg.label} response declared `$CONTENT_ENCODING_HEADER: $GZIP_ENCODING` but its " +
+                "${wire.size} body bytes do not begin with the GZIP magic number. The header and the " +
+                "entity disagree.",
+        )
+        return GZIPInputStream(ByteArrayInputStream(wire)).use {
+            String(it.readBytes(), StandardCharsets.UTF_8)
+        }
     }
 
     private fun ringValue(map: Any?, key: Any): Any? = when (map) {
@@ -832,7 +1312,15 @@ class BookmarkDifferentialResponseTest {
 
     /**
      * The headers AAP 0.10.2 compares: `Content-Type`, plus any `Cache-Control` or `X-`prefixed
-     * header the composed stack sets.
+     * header the composed stack sets -- and `Content-Encoding`, added here.
+     *
+     * `Content-Encoding` is compared because the two legs are required to negotiate transport
+     * compression identically, and because they once did not: with a bare `byte[]` response body the
+     * ported leg matched none of `wrap-gzip`'s four body types
+     * (`ring.middleware.gzip/gzip-response`), so it answered a gzip-advertising client with no
+     * `Content-Encoding` and 779,023 bytes where the retained leg answered `gzip` and 13,500 -- 57.7x
+     * on H2 and 58.3x on PostgreSQL and MySQL for identical decoded JSON. The header was outside this
+     * allow-list at the time, which is exactly why nothing here reported it. It is inside now.
      *
      * `Date`, `Content-Length` and `Server` are excluded because the AAP excludes them. Three more
      * are excluded for a reason of this harness's own, stated so the exclusion is not mistaken for
@@ -840,13 +1328,26 @@ class BookmarkDifferentialResponseTest {
      * (`src/metabase/server/middleware/security.clj:54`), `Content-Security-Policy` embeds a
      * per-request nonce (`:594`), and `Set-Cookie` carries a random browser id. All three differ
      * between two runs of the SAME leg, so comparing them would measure the clock rather than the
-     * port. None of the three is `Cache-Control`, `Content-Type` or `X-`prefixed, so the allow-list
-     * already excludes them; the filter states them anyway so a future reader does not have to
-     * re-derive why they are absent.
+     * port. None of the three is `Cache-Control`, `Content-Type`, `Content-Encoding` or `X-`prefixed,
+     * so the allow-list already excludes them; the filter states them anyway so a future reader does
+     * not have to re-derive why they are absent.
+     *
+     * `Accept` is admitted as a fourth name, and it is an addition of this harness's rather than the
+     * AAP's. Nothing in the retained stack sets an `Accept` RESPONSE header, but Spring's
+     * `HttpMediaTypeNotAcceptableException` and `HttpMediaTypeNotSupportedException` handling does,
+     * so admitting it makes a Kotlin 406 or 415 fail the comparison on its header as well as on its
+     * status. That redundancy is deliberate: it means a future change that turns one of those into a
+     * different status but keeps the header cannot pass unnoticed.
      */
     private fun allowListedHeaders(capture: Capture): Map<String, String> =
         capture.headers.filterKeys { name ->
-            (name == "content-type" || name == "cache-control" || name.startsWith("x-")) &&
+            (
+                name == "content-type" ||
+                    name == CONTENT_ENCODING_HEADER ||
+                    name == "cache-control" ||
+                    name == ACCEPT_HEADER ||
+                    name.startsWith("x-")
+                ) &&
                 name != "x-frame-options-nonce"
         }
 
@@ -1593,6 +2094,83 @@ class BookmarkDifferentialResponseTest {
         compare("GET $URI_ROOT (archived items excluded)", OK, normalized[0], normalized[1])
     }
 
+    /**
+     * A client advertising `Accept-Encoding: gzip` must be answered identically by both legs --
+     * including the transport compression the host's own middleware applies.
+     *
+     * This is the one scenario that exercises `wrap-gzip`, and it is here rather than in a unit test
+     * because only the composed stack can exercise it: `composeStack` builds each leg through
+     * `make-handler`, which applies the whole middleware onion including `wrap-gzip`
+     * (`src/metabase/server/handler.clj:110`, `:121-127,143-148`). Every other scenario in this file
+     * omits `Accept-Encoding` entirely, which is precisely why a 57.7x-58.3x wire-size divergence
+     * survived this harness once already: `gzip-response` compresses a `200` whose body is a long
+     * `String`, a flushable `seq?`, a `java.io.InputStream` or a `File` and nothing else, and the
+     * ported leg's `byte[]` body matched none of the four while the retained leg's collection body had
+     * already become a `PipedInputStream` (`src/metabase/server/middleware/json.clj:49-68`).
+     *
+     * Three assertions, and the first two are per leg rather than cross-leg on purpose -- two legs that
+     * both stopped compressing would agree, and agreement is not the contract:
+     *
+     *  1. each leg sets `Content-Encoding: gzip`, whose bytes [decodeEntity] then verifies begin with
+     *     the GZIP magic number, so a header set over uncompressed bytes fails too;
+     *  2. each leg's compressed payload is materially smaller than the JSON it carries, which is what
+     *     the client actually gains and what was lost;
+     *  3. [compare] holds the two legs to the same `Content-Encoding` -- now inside
+     *     [allowListedHeaders] -- and to the same decoded rows, so the compression cannot have altered
+     *     the entity.
+     *
+     * The fixture is twelve cards carrying [COMPRESSIBLE_DESCRIPTION], which makes the JSON large
+     * enough for the ratio to be meaningful and repetitive enough for it to be unambiguous. Size is
+     * not what triggers compression here -- an `InputStream` body has no threshold, so even the empty
+     * array is compressed -- but a ratio assertion needs a payload worth compressing.
+     */
+    @Test
+    @DisplayName("GET /api/bookmark with Accept-Encoding: gzip is compressed identically on both legs")
+    fun gzipNegotiationAgreesOnBothLegs() {
+        val specs = (0 until COMPRESSIBLE_ROW_COUNT).map { index ->
+            FixtureSpec(
+                kind = "card",
+                name = "gzip card $index",
+                createdAtOffset = 10L + index,
+                ordering = index.toLong(),
+                description = COMPRESSIBLE_DESCRIPTION,
+            )
+        }
+        val normalized = Leg.entries.map { leg ->
+            withListFixture(specs) { fixture ->
+                val capture = dispatch(
+                    leg,
+                    request("get", URI_ROOT, rastaToken, acceptEncoding = GZIP_ENCODING),
+                )
+                assertEquals(
+                    GZIP_ENCODING,
+                    capture.headers[CONTENT_ENCODING_HEADER],
+                    "${leg.label}: a 200 answered to a client advertising `$GZIP_ENCODING` must carry " +
+                        "`$CONTENT_ENCODING_HEADER: $GZIP_ENCODING`. `wrap-gzip` compresses only a " +
+                        "String longer than 200 characters, a flushable seq, a java.io.InputStream or a " +
+                        "File, so a body of any other type -- a bare byte[] among them -- silently " +
+                        "bypasses it. The response headers were ${capture.headers.keys.sorted()}.",
+                )
+                val wireBytes = capture.wireBytes
+                    ?: fail("${leg.label}: the gzip scenario's 200 carried no entity at all.")
+                val decodedBytes = capture.text.orEmpty().toByteArray(StandardCharsets.UTF_8).size
+                assertTrue(
+                    wireBytes * GZIP_MIN_RATIO < decodedBytes,
+                    "${leg.label}: $wireBytes wire bytes against $decodedBytes decoded bytes is a ratio " +
+                        "below ${GZIP_MIN_RATIO}x, so this response was not meaningfully compressed even " +
+                        "though it declared `$GZIP_ENCODING`.",
+                )
+                assertEquals(
+                    COMPRESSIBLE_ROW_COUNT,
+                    (capture.body as List<*>).size,
+                    "${leg.label}: decompression must yield every fixture row, unaltered.",
+                )
+                normalizeList(capture, fixture)
+            }
+        }
+        compare("GET $URI_ROOT (Accept-Encoding: gzip)", OK, normalized[0], normalized[1])
+    }
+
     // ==============================================================================================
     // Region 11 -- POST /api/bookmark/:model/:id
     // ==============================================================================================
@@ -2094,23 +2672,46 @@ class BookmarkDifferentialResponseTest {
         }
 
     /**
-     * The `PUT /ordering` bodies both implementations answer IDENTICALLY.
+     * Every `PUT /ordering` body the two implementations answer, compared by EQUALITY.
      *
-     * Every row is a measured baseline from `backend/bookmarks/PARITY.md` 10.6, including the one that
-     * section records as CLOSED: `item_id: 1.5` is rejected by both sides now that
-     * `config/JacksonConfig.kt` disables float-to-int coercion. Asserting them here is what stops
-     * either implementation drifting away from an agreement that was established by measurement rather
-     * than by construction.
+     * Every row is a measured baseline from `backend/bookmarks/PARITY.md` 10.6, including the ones
+     * that section records as CLOSED: `item_id: 1.5` is rejected by both sides now that
+     * `config/JacksonConfig.kt` disables float-to-int coercion, and the ten rows below the empty array
+     * are the QA F4-3 cases that were pinned here as DEVIATIONS until
+     * `web/BookmarkExceptionHandler` began recovering presence and value from the submitted document.
+     * Asserting them here is what stops either implementation drifting away from an agreement that was
+     * established by measurement rather than by construction.
+     *
+     * Full-body equality, not just the message: [exact] and [compare] hold the status, the
+     * allow-listed headers, the top-level key set, the `errors` map, the nesting of
+     * `specific-errors` and every value in it to equality. A row that only agreed on its humanized
+     * message would fail here, which is the point of folding these ten in rather than keeping a
+     * message-only assertion for them.
      */
     @TestFactory
-    @DisplayName("PUT /api/bookmark/ordering: the bodies PARITY 10.6 records as identical")
+    @DisplayName("PUT /api/bookmark/ordering: every measured validation body, compared by equality")
     fun putOrderingAgreesOnEveryMeasuredIdenticalCase(): List<DynamicNode> =
         listOf(
             Triple("an absent `orderings` key", "{}", BAD_REQUEST),
             Triple("an absent `item_id`", """{"orderings":[{"type":"card"}]}""", BAD_REQUEST),
             Triple("an absent `type`", """{"orderings":[{"item_id":1}]}""", BAD_REQUEST),
+            Triple("an explicit null `orderings`", """{"orderings":null}""", BAD_REQUEST),
+            Triple(
+                "an explicit null `item_id`",
+                """{"orderings":[{"type":"card","item_id":null}]}""",
+                BAD_REQUEST,
+            ),
+            Triple("an explicit null `type`", """{"orderings":[{"type":null,"item_id":1}]}""", BAD_REQUEST),
             Triple("a `type` outside the enum", """{"orderings":[{"type":"CARD","item_id":1}]}""", BAD_REQUEST),
+            Triple("a numeric `type`", """{"orderings":[{"type":7,"item_id":1}]}""", BAD_REQUEST),
+            Triple("a boolean `type`", """{"orderings":[{"type":true,"item_id":1}]}""", BAD_REQUEST),
+            Triple("a string where an array belongs", """{"orderings":"nope"}""", BAD_REQUEST),
             Triple("a fractional `item_id`", """{"orderings":[{"type":"card","item_id":1.5}]}""", BAD_REQUEST),
+            Triple(
+                "an `item_id` beyond Long",
+                """{"orderings":[{"type":"card","item_id":99999999999999999999}]}""",
+                BAD_REQUEST,
+            ),
             Triple("a string `item_id`, coerced", """{"orderings":[{"type":"card","item_id":"12"}]}""", NO_CONTENT),
             Triple(
                 "an undeclared key, dropped",
@@ -2118,6 +2719,18 @@ class BookmarkDifferentialResponseTest {
                 NO_CONTENT,
             ),
             Triple("an empty `orderings` array", """{"orderings":[]}""", NO_CONTENT),
+            // The remaining QA F4-3 cases: a container given something other than an array, where no
+            // Jackson exception carried the value at all so all three reported `nil` before the
+            // submitted document became the source of it. The other seven F4-3 cases -- an explicit
+            // `null` at each of the three levels, a numeric and a boolean `type`, a string where the
+            // array belongs, and an `item_id` beyond `Long` (bare digits, because the retained decoder
+            // yields `java.math.BigInteger` and Clojure suffixes `N` only for its own `BigInt`) --
+            // are rows of this same factory ABOVE, and are deliberately not repeated here: a dynamic
+            // case is reported as `(classname, display name)`, so a second row with the same label
+            // would give two executions one identity in the JUnit XML.
+            Triple("an empty object where an array belongs", """{"orderings":{}}""", BAD_REQUEST),
+            Triple("a populated object where an array belongs", """{"orderings":{"a":1}}""", BAD_REQUEST),
+            Triple("an array where an element map belongs", """{"orderings":[[1,2]]}""", BAD_REQUEST),
         ).map { (label, body, expected) ->
             DynamicTest.dynamicTest(label) {
                 val normalized = Leg.entries.map { leg ->
@@ -2130,23 +2743,41 @@ class BookmarkDifferentialResponseTest {
         }
 
     /**
-     * The four accepted deviations of `backend/bookmarks/PARITY.md` 10.3 to 10.5, asserted as the two
-     * DIFFERENT bodies each side is recorded as producing.
+     * The remaining accepted deviation of `backend/bookmarks/PARITY.md` 10.11, asserted as the
+     * bodies each side is measured as producing -- different for the two rows that carry an
+     * `orderings` form field, identical for the control that does not.
      *
-     * Skipping them would leave the harness silent about the one part of the wire format that is
-     * knowingly not identical; asserting equality would fail. So each case pins BOTH sides to what
-     * 10.3 to 10.5 record, which means a leg that changes -- in either direction, including one that
+     * Skipping it would leave the harness silent about the one part of the wire format that is
+     * knowingly not identical; asserting equality outright would fail. So each case pins BOTH sides to
+     * what 10.11 records, which means a leg that changes -- in either direction, including one that
      * "fixes" the deviation without updating the document -- fails here with the document cited.
      * Status, envelope shape and the `errors` map are compared for equality as usual; only the one
-     * recorded message differs.
+     * recorded message is allowed to differ, and only where 10.11 says it does.
+     *
+     * The three earlier entries this factory carried (PARITY 10.3 to 10.5, ten cases) are gone from
+     * here because they are no longer deviations: they now assert full-body EQUALITY in
+     * [putOrderingAgreesOnEveryMeasuredIdenticalCase]. Leaving them pinned as differences after
+     * closing them would have been the worst of both -- a green suite asserting the divergence it had
+     * just removed.
      */
     @TestFactory
-    @DisplayName("PUT /api/bookmark/ordering: the deviations PARITY 10.3-10.5 record, on both sides")
+    @DisplayName("PUT /api/bookmark/ordering: the form-encoded cases PARITY 10.11 records, on both sides")
     fun putOrderingDeviationsAreExactlyWhatParityRecords(): List<DynamicNode> =
         putOrderingDeviationCases.map { case ->
             DynamicTest.dynamicTest(case.label) {
                 val captures = Leg.entries.associateWith { leg ->
-                    withListFixture(emptyList()) { dispatch(leg, request("put", URI_ORDERING, rastaToken, case.body)) }
+                    withListFixture(emptyList()) {
+                        dispatch(
+                            leg,
+                            request(
+                                "put",
+                                URI_ORDERING,
+                                rastaToken,
+                                json = case.body,
+                                contentType = case.contentType,
+                            ),
+                        )
+                    }
                 }
                 captures.forEach { (leg, capture) ->
                     assertEquals(
@@ -2185,71 +2816,72 @@ class BookmarkDifferentialResponseTest {
         )
 
     /**
-     * The seven `PUT /ordering` bodies whose refusal PARITY.md 10.3-10.5 records as differing, as data.
+     * The three form-encoded `PUT /ordering` bodies PARITY.md 10.11 records, as data: two whose
+     * refusal differs between the legs, and one control that is identical on both.
      *
      * Held apart from the factory above so the case list and the assertion change for different
      * reasons: a reader checking WHICH deviations are pinned reads only this, and a reader checking
-     * HOW they are pinned reads only the factory. Each message below was measured on the leg it is
-     * attributed to, not read off a schema.
+     * HOW they are pinned reads only the factory. The messages below were measured on the leg each is
+     * attributed to, not read off a schema -- the second and third rows against two running instances
+     * on 2026-08-26, one per implementation, over the same PostgreSQL application database.
+     *
+     * The control matters as much as the deviations. Without it the pinned rows could be read as "the
+     * form media type diverges", which is not what was measured: the media type alone agrees, and the
+     * divergence appears only where `wrap-params` has an `orderings` field to hand the retained schema.
+     * Pinning the negative case is what makes that boundary an assertion instead of a claim.
+     *
+     * ## Why a form-encoded body diverges, and why closing it is not this module's to do
+     *
+     * `wrap-params` runs BEFORE `wrap-json-body` in the retained chain
+     * (`src/metabase/server/handler.clj`), so a form-encoded entity is parsed into `:form-params`
+     * whatever the JSON middleware then decides. `request-body` prefers those parameters over the
+     * body (`src/metabase/api/macros.clj:607-609`), so the retained endpoint is handed the form's
+     * own key/value pairs and the schema reports what it finds there.
+     *
+     * The ported seam has no equivalent: `servlet/HostServletRequest` reproduces
+     * `parse-json-or-exc`'s rule alone (`src/metabase/server/middleware/json.clj:93-103`), presenting
+     * a media type the rule refuses as an EMPTY JSON entity, so the schema reports an absent
+     * `orderings` key. Both legs answer 400 with the identical envelope and the identical `errors`
+     * map; only the humanized message differs, and only for this one media type.
+     *
+     * Reproducing `wrap-params` at the seam -- synthesizing a JSON object out of form fields -- would
+     * mean the adapter inventing a body the client did not send, for a media type no `/api/bookmark`
+     * client uses and which the OpenAPI document does not offer. That is a larger change than the
+     * divergence it removes, so it is recorded here rather than made. This row is not in the QA
+     * matrix; it was found while closing F4-2 and is measured rather than left as a suspicion.
      */
     private val putOrderingDeviationCases: List<DeviationCase> = listOf(
-            DeviationCase(
-                label = "an explicit null `orderings` (PARITY 10.3)",
-                body = """{"orderings":null}""",
-                path = listOf("orderings"),
-                retainedMessage = "invalid type, received: nil",
-                portedMessage = "missing required key, received: nil",
-            ),
-            DeviationCase(
-                label = "an explicit null `item_id` (PARITY 10.3)",
-                body = """{"orderings":[{"type":"card","item_id":null}]}""",
-                path = listOf("orderings", "0", "item_id"),
-                retainedMessage = "value must be an integer greater than zero., received: nil",
-                portedMessage = "missing required key, received: nil",
-            ),
-            DeviationCase(
-                label = "an explicit null `type` (PARITY 10.3)",
-                body = """{"orderings":[{"type":null,"item_id":1}]}""",
-                path = listOf("orderings", "0", "type"),
-                retainedMessage = "should be either \"card\", \"dashboard\", \"collection\", \"document\" or " +
-                    "\"exploration\", received: nil",
-                portedMessage = "missing required key, received: nil",
-            ),
-            DeviationCase(
-                label = "a numeric `type` (PARITY 10.4)",
-                body = """{"orderings":[{"type":7,"item_id":1}]}""",
-                path = listOf("orderings", "0", "type"),
-                retainedMessage = "should be either \"card\", \"dashboard\", \"collection\", \"document\" or " +
-                    "\"exploration\", received: 7",
-                portedMessage = "should be either \"card\", \"dashboard\", \"collection\", \"document\" or " +
-                    "\"exploration\", received: \"7\"",
-            ),
-            DeviationCase(
-                label = "a boolean `type` (PARITY 10.4)",
-                body = """{"orderings":[{"type":true,"item_id":1}]}""",
-                path = listOf("orderings", "0", "type"),
-                retainedMessage = "should be either \"card\", \"dashboard\", \"collection\", \"document\" or " +
-                    "\"exploration\", received: true",
-                portedMessage = "should be either \"card\", \"dashboard\", \"collection\", \"document\" or " +
-                    "\"exploration\", received: \"true\"",
-            ),
-            DeviationCase(
-                label = "a string where an array belongs (PARITY 10.5)",
-                body = """{"orderings":"nope"}""",
-                path = listOf("orderings"),
-                retainedMessage = "invalid type, received: \"nope\"",
-                portedMessage = "invalid type, received: nil",
-            ),
-            DeviationCase(
-                label = "an `item_id` beyond Long (PARITY 10.5)",
-                body = """{"orderings":[{"type":"card","item_id":99999999999999999999}]}""",
-                path = listOf("orderings", "0", "item_id"),
-                // PARITY.md §10.5 recorded `99999999999999999999N` for the retained side. The measured
-                // value has no `N` suffix, so the document -- not the implementation -- was wrong;
-                // §10.5 is corrected to the value asserted here.
-                retainedMessage = "value must be an integer greater than zero., received: 99999999999999999999",
-                portedMessage = "value must be an integer greater than zero., received: nil",
-            ),
+        DeviationCase(
+            label = "a form-encoded body carrying an `orderings` field (PARITY 10.11)",
+            body = "orderings=nope",
+            contentType = FORM_CONTENT_TYPE,
+            path = listOf("orderings"),
+            retainedMessage = "invalid type, received: \"nope\"",
+            portedMessage = "missing required key, received: nil",
+        ),
+        DeviationCase(
+            label = "a form-encoded body carrying an EMPTY `orderings` field (PARITY 10.11)",
+            body = "orderings=",
+            contentType = FORM_CONTENT_TYPE,
+            path = listOf("orderings"),
+            // `wrap-params` yields `{:orderings ""}` for a valueless field, so the retained schema
+            // reports the empty STRING it was handed -- a different message from the row above, which
+            // is why one pinned case would not have covered this one.
+            retainedMessage = "invalid type, received: \"\"",
+            portedMessage = "missing required key, received: nil",
+        ),
+        DeviationCase(
+            label = "a form-encoded body with NO `orderings` field -- the control, identical on both legs",
+            body = "zzz=1",
+            contentType = FORM_CONTENT_TYPE,
+            path = listOf("orderings"),
+            // Both messages are the same deliberately: this row asserts that the media type alone does
+            // NOT divide the two legs. What divides them is `wrap-params` finding an `orderings` field
+            // to hand over, so a form body that carries no such field agrees exactly -- which is what
+            // bounds the deviation above to the two rows that precede this one.
+            retainedMessage = "missing required key, received: nil",
+            portedMessage = "missing required key, received: nil",
+        ),
     )
 
     private class DeviationCase(
@@ -2259,6 +2891,8 @@ class BookmarkDifferentialResponseTest {
         val path: List<String>,
         val retainedMessage: String,
         val portedMessage: String,
+        /** The request media type. Defaults to JSON, which is what every case but the form one sends. */
+        val contentType: String = JSON_CONTENT_TYPE,
     )
 
     /**
@@ -2442,4 +3076,949 @@ class BookmarkDifferentialResponseTest {
         /** False where the host answers without an entity, i.e. `HEAD` and the CORS pre-flight. */
         val hostBody: Boolean = true,
     )
+
+    // ==============================================================================================
+    // Region 16 -- the wire contract: `Accept`, request `Content-Type`, and the 204's `Content-Type`
+    //
+    // Three properties of the envelope rather than of the payload, and each one was a QA finding
+    // whose whole content is a comparison between the two legs -- which makes this class, not a unit
+    // test, the instrument for all three.
+    //
+    //  - `Accept` (F4-1): the retained stack never reads it, and Boot's default manager did.
+    //  - request `Content-Type` (F4-2): the retained stack parses the body only when the header
+    //    matches `^application/(.+?\+)?json`, and Spring refused anything else outright.
+    //  - the 204's `Content-Type` (F4-5): both legs carry one, added ABOVE the route map, and the
+    //    measurement below is what keeps that agreement honest rather than assumed.
+    // ==============================================================================================
+
+    /**
+     * Every operation, under every `Accept` value: one answer, and the same one on both legs.
+     *
+     * ## What is being measured
+     *
+     * The retained stack decides a response's media type from the response. `wrap-streamed-json-response*`
+     * serializes a collection body and labels it `application/json; charset=utf-8`
+     * (`src/metabase/server/middleware/json.clj:56-68`); `add-content-type*` labels anything that
+     * arrives unlabelled (`src/metabase/server/middleware/misc.clj:36-41`). Neither reads the request's
+     * `Accept` header, and nothing between the Jetty adapter and `src/metabase/bookmarks/api.clj:37-87`
+     * does either. So `Accept` is not a weak signal in the retained implementation, it is an ignored
+     * one, and the ported leg has to ignore it just as completely.
+     *
+     * ## The failure this closes
+     *
+     * QA F4-1. With no `configureContentNegotiation` override, `WebMvcAutoConfiguration` gave the
+     * module a `HeaderContentNegotiationStrategy`, and the four handler methods declare no `produces`.
+     * `Accept: text/plain` and `Accept: application/xml` therefore left
+     * `AbstractMessageConverterMethodProcessor` with no compatible converter and it raised
+     * `HttpMediaTypeNotAcceptableException`: a **406**, with a Spring-authored `text/plain` body and an
+     * `Accept` RESPONSE header the retained stack never sets.
+     *
+     * On `POST` that is a correctness bug and not a formatting one, because the exception is raised on
+     * the way OUT -- after the handler returned and the insert committed. The caller was told a
+     * successful create had failed, and a caller that retried on 406 then met the duplicate-create
+     * 400, so no sequence of responses would ever have told it the truth. That is why the `POST` case
+     * below asserts the row state as well as the response: a 406 whose row was rolled back would be a
+     * different, smaller bug than the one that was measured.
+     *
+     * ## Why four values
+     *
+     * A concrete type no Jackson converter can write, a concrete type nothing in this context writes,
+     * the wildcard, and the type the module actually emits. The first two reproduce the finding; the
+     * last two are the controls that show negotiation was fixed rather than disabled into a different
+     * wrong answer. Each is sent as a real lower-cased HTTP header, because that is the only channel
+     * the mounted handler has -- `build-mock-request`'s `:accept` key is read by
+     * `test/metabase/test/http_client.clj` alone and never reaches either leg.
+     *
+     * The comparison is the ordinary [compare], so the `Accept` RESPONSE header is inside it too: it
+     * is on [allowListedHeaders] precisely so a 406's fingerprint cannot slip past on one leg.
+     */
+    @TestFactory
+    @DisplayName("The Accept header changes nothing: all four operations x four Accept values, both legs")
+    fun theAcceptHeaderIsIgnoredByEveryOperation(): List<DynamicNode> =
+        ACCEPT_VALUES.flatMap { accept ->
+            listOf(
+                DynamicTest.dynamicTest("GET under `Accept: $accept`") {
+                    val specs = listOf(FixtureSpec(kind = "card", name = "accept card $accept", createdAtOffset = 10))
+                    val normalized = Leg.entries.map { leg ->
+                        withListFixture(specs) { fixture ->
+                            val capture = dispatch(leg, request("get", URI_ROOT, rastaToken, accept = accept))
+                            assertEquals(
+                                OK,
+                                capture.status,
+                                "${leg.label}: `Accept: $accept` must not change the status of a list that " +
+                                    "the retained stack answers 200 regardless of what was asked for. It " +
+                                    "answered ${capture.status} with ${render(capture.text)}.",
+                            )
+                            assertEquals(
+                                listOf("accept card $accept"),
+                                (capture.body as List<*>).map { asJsonObject(it, "${leg.label} row")["name"] },
+                                "${leg.label}: `Accept: $accept` must not change the body either.",
+                            )
+                            normalizeList(capture, fixture)
+                        }
+                    }
+                    compare("GET $URI_ROOT (Accept: $accept)", OK, normalized[0], normalized[1])
+                },
+                DynamicTest.dynamicTest("POST under `Accept: $accept`") {
+                    val normalized = Leg.entries.map { leg ->
+                        withTargetFixture("card", "collection-read-granted") { targetId ->
+                            val capture = dispatch(
+                                leg,
+                                request("post", targetUri("card", targetId), rastaToken, accept = accept),
+                            )
+                            assertEquals(
+                                OK,
+                                capture.status,
+                                "${leg.label}: `Accept: $accept` on POST must answer 200. It answered " +
+                                    "${capture.status} with ${render(capture.text)}. A 406 here is raised " +
+                                    "AFTER the insert has committed, so the caller is told a successful " +
+                                    "create failed and no later response corrects it.",
+                            )
+                            assertEquals(
+                                setOf("id", "user_id", ITEM_ID_COLUMNS.getValue("card"), "created_at"),
+                                asJsonObject(capture.body, "${leg.label} POST body").keys,
+                                "${leg.label}: the raw inserted row's key set is part of the contract and " +
+                                    "cannot depend on `Accept`.",
+                            )
+                            // The row state, asserted per leg and relationally to its own fixture,
+                            // because the two fixtures disagree about every generated id (AAP 0.10.2).
+                            // This is what makes the case measure the FULL finding: the 406 it closes
+                            // came with a committed row, so a response fix that also lost the row would
+                            // satisfy a status-only assertion while breaking the create.
+                            val listed = dispatch(leg, request("get", URI_ROOT, rastaToken))
+                            val rows = (listed.body as List<*>).map { asJsonObject(it, "${leg.label} row") }
+                            assertEquals(
+                                listOf("card-$targetId"),
+                                rows.map { it["id"] },
+                                "${leg.label}: after a POST under `Accept: $accept` the caller must own " +
+                                    "exactly the one bookmark just created -- no row lost, and none " +
+                                    "written twice.",
+                            )
+                            normalizePostRow(capture, "card", targetId, 0)
+                        }
+                    }
+                    compare("POST ${targetUri("card", ":id")} (Accept: $accept)", OK, normalized[0], normalized[1])
+                },
+                DynamicTest.dynamicTest("DELETE under `Accept: $accept`") {
+                    val specs = listOf(FixtureSpec(kind = "card", name = "accept delete $accept", createdAtOffset = 10))
+                    val normalized = Leg.entries.map { leg ->
+                        withListFixture(specs) { fixture ->
+                            val itemId = fixture.items.single().itemId
+                            val capture = dispatch(
+                                leg,
+                                request("delete", targetUri("card", itemId), rastaToken, accept = accept),
+                            )
+                            assertEquals(
+                                NO_CONTENT,
+                                capture.status,
+                                "${leg.label}: `Accept: $accept` must not change the delete's 204.",
+                            )
+                            assertEquals(null, capture.text, "${leg.label}: a 204 carries no body at all.")
+                            exact(capture)
+                        }
+                    }
+                    compare(
+                        "DELETE ${targetUri("card", ":id")} (Accept: $accept)",
+                        NO_CONTENT,
+                        normalized[0],
+                        normalized[1],
+                    )
+                },
+                DynamicTest.dynamicTest("PUT /ordering under `Accept: $accept`") {
+                    val normalized = Leg.entries.map { leg ->
+                        withListFixture(emptyList()) {
+                            val capture = dispatch(
+                                leg,
+                                request("put", URI_ORDERING, rastaToken, """{"orderings":[]}""", accept = accept),
+                            )
+                            assertEquals(
+                                NO_CONTENT,
+                                capture.status,
+                                "${leg.label}: `Accept: $accept` must not change the reorder's 204.",
+                            )
+                            assertEquals(null, capture.text, "${leg.label}: a 204 carries no body at all.")
+                            exact(capture)
+                        }
+                    }
+                    compare("PUT $URI_ORDERING (Accept: $accept)", NO_CONTENT, normalized[0], normalized[1])
+                },
+            )
+        }
+
+    /**
+     * A request media type the retained rule refuses is answered by the SCHEMA, identically on both
+     * legs, and writes nothing.
+     *
+     * ## The retained chain, in three steps
+     *
+     *  1. `parse-json-or-exc` decodes the entity into `:body` only when there IS one and the raw
+     *     `content-type` matches `^application/(.+?\+)?json`
+     *     (`src/metabase/server/middleware/json.clj:93-103`).
+     *  2. `request-body` then takes `:form-params` if any, else `:body` -- but discards a `:body` that
+     *     is still a Jetty `HttpInput`, i.e. anything step 1 did not decode
+     *     (`src/metabase/api/macros.clj:607-612`).
+     *  3. `decode-and-validate-params` validates `(or params {})` (`:405`).
+     *
+     * So a refused media type never produces a media-type error on the retained leg: the endpoint is
+     * entered having seen no body, and the frozen schema answers the same 400 it answers for `{}`.
+     * Spring answered **415** before the handler was reached, with an `Accept` response header (QA
+     * F4-2), which is what `servlet/HostServletRequest.effectiveContentType` closes.
+     *
+     * ## Why these requests are bodiless
+     *
+     * Step 2 is the reason, and it is a property of PRODUCTION that this harness cannot reproduce: the
+     * `HttpInput` test only holds for an entity Jetty read off a socket, and a mock request's `:body`
+     * is a `ByteArrayInputStream`. So a body-present refused request would take a path here -- the
+     * undecoded stream reaching the validator AS the parameter map -- that no real request ever takes,
+     * and the retained leg would answer something production never answers.
+     *
+     * A bodiless request reaches the identical state by the other branch of step 2 (`(:body request)`
+     * is nil), so it measures the same contract without depending on the container. The body-present
+     * case is measured separately by [aBodyPresentRefusedMediaTypeMatchesTheRetainedRefusal], against
+     * the retained leg's answer for the state production would have put it in.
+     *
+     * ## What is asserted beyond the response
+     *
+     * Each leg lists its bookmarks before and after, so "writes nothing" is measured rather than
+     * assumed: an ordering row written by a refused request would reorder the list, and a `PUT` that
+     * reached `save-ordering!` at all would have deleted the caller's existing rows first. The
+     * cross-leg listing comparison catches a divergence on one leg only; the per-leg before/after
+     * assertion catches both legs writing.
+     */
+    @TestFactory
+    @DisplayName("A refused request media type is answered by the schema, identically, and writes nothing")
+    fun aRefusedRequestMediaTypeIsAnsweredByTheSchema(): List<DynamicNode> =
+        refusedMediaTypeCases.map { (label, contentType) ->
+            DynamicTest.dynamicTest(label) {
+                val specs = listOf(
+                    FixtureSpec(kind = "card", name = "refused card", createdAtOffset = 10),
+                    FixtureSpec(kind = "dashboard", name = "refused dashboard", createdAtOffset = 20),
+                )
+                val refusals = mutableListOf<Normalized>()
+                val listings = mutableListOf<Normalized>()
+                Leg.entries.forEach { leg ->
+                    withListFixture(specs) { fixture ->
+                        val before = dispatch(leg, request("get", URI_ROOT, rastaToken))
+                        val order = (before.body as List<*>).map { asJsonObject(it, "${leg.label} row")["name"] }
+
+                        val capture = dispatch(
+                            leg,
+                            request("put", URI_ORDERING, rastaToken, json = null, contentType = contentType),
+                        )
+                        assertEquals(
+                            BAD_REQUEST,
+                            capture.status,
+                            "${leg.label}: $label must answer 400 -- the schema's answer for an empty " +
+                                "parameter map -- and not a media-type refusal. It answered " +
+                                "${capture.status} with ${render(capture.text)}.",
+                        )
+                        assertEquals(
+                            MISSING_ORDERINGS_MESSAGE,
+                            specificError(capture, listOf("orderings")),
+                            "${leg.label}: $label must be reported as an ABSENT `orderings` key, because " +
+                                "that is exactly what the retained endpoint is handed.",
+                        )
+                        refusals += exact(capture)
+
+                        val after = dispatch(leg, request("get", URI_ROOT, rastaToken))
+                        assertEquals(
+                            order,
+                            (after.body as List<*>).map { asJsonObject(it, "${leg.label} row")["name"] },
+                            "${leg.label}: $label must write nothing. The list order changed, which means " +
+                                "an ordering row was written or deleted by a request that was refused.",
+                        )
+                        listings += normalizeList(after, fixture)
+                    }
+                }
+                compare("PUT $URI_ORDERING ($label)", BAD_REQUEST, refusals[0], refusals[1])
+                compare("GET $URI_ROOT after $label", OK, listings[0], listings[1])
+            }
+        }
+
+    /**
+     * The body-present half of the same rule: the ported leg's answer to a refused media type CARRYING
+     * an entity equals the retained leg's answer to the state production would have left it in.
+     *
+     * ## Why the two legs are sent different requests, and why that is still a measurement
+     *
+     * This is the one comparison in this file where the two legs are not handed the identical Ring
+     * map, so the reasoning is set out rather than assumed. In production a refused entity is a Jetty
+     * `HttpInput`, `request-body` discards it (`src/metabase/api/macros.clj:611`), and the endpoint is
+     * entered with `{}` -- provably the same state a bodiless request produces, by the other branch of
+     * the same `or`. This harness cannot build an `HttpInput`: it needs a live `HttpChannel`, and a
+     * mock request's `:body` is a `ByteArrayInputStream`, which `request-body` would hand to the
+     * validator AS the parameter map. So the retained leg is sent the request that reproduces
+     * production's STATE, and the ported leg the request production actually receives.
+     *
+     * The alternative -- sending both legs the body and comparing -- would compare the ported leg
+     * against a retained behaviour that exists only in this harness, which is worse than useless: it
+     * would fail on a correct port and pass on a broken one. Omitting the case would leave the half of
+     * F4-2 that QA actually reproduced unmeasured.
+     */
+    @TestFactory
+    @DisplayName("A refused media type carrying a body matches the retained refusal for the same state")
+    fun aBodyPresentRefusedMediaTypeMatchesTheRetainedRefusal(): List<DynamicNode> =
+        refusedMediaTypeCases.map { (label, contentType) ->
+            DynamicTest.dynamicTest("$label, carrying a body") {
+                val normalized = Leg.entries.map { leg ->
+                    withListFixture(emptyList()) {
+                        // RETAINED: bodiless, which is the state `request-body` leaves production in.
+                        // PORTED: the request as sent, entity included.
+                        val json = if (leg == Leg.RETAINED) null else VALID_ORDERING_BODY
+                        val capture = dispatch(
+                            leg,
+                            request("put", URI_ORDERING, rastaToken, json = json, contentType = contentType),
+                        )
+                        assertEquals(
+                            BAD_REQUEST,
+                            capture.status,
+                            "${leg.label}: $label with a body must answer 400, not 415. It answered " +
+                                "${capture.status} with ${render(capture.text)}.",
+                        )
+                        exact(capture)
+                    }
+                }
+                compare("PUT $URI_ORDERING ($label, with a body)", BAD_REQUEST, normalized[0], normalized[1])
+            }
+        }
+
+    /**
+     * Every media type the retained regex ADMITS still decodes the body, on both legs.
+     *
+     * The controls for the factories above, and one of them is a genuine boundary rather than a
+     * variation: `application/jsonx`. `parse-json-or-exc`'s regex is anchored only at its start, so the
+     * retained leg decodes that body -- while Spring's Jackson converter reads `application/json` and
+     * the wildcard `+json` family and nothing else. Presenting an admitted type verbatim would
+     * therefore have answered 415 for a body the retained leg accepts, which is why
+     * `effectiveContentType` canonicalizes the media-type token and keeps only the parameters. This
+     * row is what measures that; without it the canonicalization would be an untested claim.
+     */
+    @TestFactory
+    @DisplayName("Every media type the retained regex admits still decodes the body, on both legs")
+    fun anAdmittedRequestMediaTypeStillDecodesTheBody(): List<DynamicNode> =
+        (
+            JSON_CONTENT_TYPES.map { "an admitted media type ($it)" to it } +
+                listOf("an unanchored suffix the retained regex admits (application/jsonx)" to "application/jsonx")
+            ).map { (label, contentType) ->
+            DynamicTest.dynamicTest(label) {
+                val specs = listOf(FixtureSpec(kind = "card", name = "admitted card", createdAtOffset = 10))
+                val puts = mutableListOf<Normalized>()
+                val listings = mutableListOf<Normalized>()
+                Leg.entries.forEach { leg ->
+                    withListFixture(specs) { fixture ->
+                        val itemId = fixture.items.single().itemId
+                        val capture = dispatch(
+                            leg,
+                            request(
+                                "put",
+                                URI_ORDERING,
+                                rastaToken,
+                                json = orderingBody(listOf("card" to itemId)),
+                                contentType = contentType,
+                            ),
+                        )
+                        assertEquals(
+                            NO_CONTENT,
+                            capture.status,
+                            "${leg.label}: $label must still be decoded and answered 204. It answered " +
+                                "${capture.status} with ${render(capture.text)}.",
+                        )
+                        puts += exact(capture)
+                        // The ordering the body carried is asserted through the list, so "decoded" means
+                        // the value reached the database rather than merely that nothing complained.
+                        val listed = dispatch(leg, request("get", URI_ROOT, rastaToken))
+                        assertEquals(
+                            listOf("card-$itemId"),
+                            (listed.body as List<*>).map { asJsonObject(it, "${leg.label} row")["id"] },
+                            "${leg.label}: $label -- the decoded ordering must be the one that was sent.",
+                        )
+                        listings += normalizeList(listed, fixture)
+                    }
+                }
+                compare("PUT $URI_ORDERING ($label)", NO_CONTENT, puts[0], puts[1])
+                compare("GET $URI_ROOT after $label", OK, listings[0], listings[1])
+            }
+        }
+
+    /**
+     * Every null-bodied 204 carries the SAME `Content-Type` on both legs, and no body bytes.
+     *
+     * ## Why this is a measurement and not a fix
+     *
+     * QA F4-5 expected a 204 to carry no `Content-Type` at all. Both legs carry one --
+     * `application/json;charset=utf-8` -- and it is added ABOVE the route map: `add-content-type*`
+     * puts it on every `/api/` and `/auth/` response that lacks one, 204s included
+     * (`src/metabase/server/middleware/misc.clj:36-41`). The module contributes nothing to it;
+     * `web/BookmarkResponses.noContent` sets no media type, and the same header appears on
+     * `DELETE /api/session`, which has no Kotlin involvement whatsoever.
+     *
+     * Removing it would mean editing that middleware, which is outside the AAP §0.3.1 ten-file
+     * allow-list and would change every 204 in the product -- the AAP §0.9.2 MUST-NOT "no change to
+     * any endpoint outside `/api/bookmark`". So the finding is closed as *already at parity*, and this
+     * case is what keeps that true: it asserts the two legs agree, rather than asserting a value,
+     * because the value belongs to the retained middleware and may legitimately change there. A
+     * module-level change that started or stopped setting the header would fail here.
+     *
+     * All four bookmark 204s are covered, because they arrive by two different routes -- the delete
+     * returns from the service whether or not a row matched, and the reorder returns after writing --
+     * and a header set on one path only would otherwise be invisible.
+     */
+    @TestFactory
+    @DisplayName("Every 204 carries the same Content-Type on both legs, and no body (QA F4-5)")
+    fun theNoContentResponsesAgreeOnTheirContentType(): List<DynamicNode> =
+        listOf(
+            "DELETE of an existing bookmark" to true,
+            "DELETE of a bookmark that does not exist" to false,
+        ).map { (label, seeded) ->
+            DynamicTest.dynamicTest(label) {
+                val specs = if (seeded) {
+                    listOf(FixtureSpec(kind = "card", name = "204 card", createdAtOffset = 10))
+                } else {
+                    emptyList()
+                }
+                val contentTypes = Leg.entries.map { leg ->
+                    withListFixture(specs) { fixture ->
+                        val itemId = fixture.items.singleOrNull()?.itemId ?: ABSENT_ITEM_ID
+                        val capture = dispatch(leg, request("delete", targetUri("card", itemId), rastaToken))
+                        assertEquals(NO_CONTENT, capture.status, "${leg.label}: $label answers 204.")
+                        assertEquals(null, capture.text, "${leg.label}: $label carries no body bytes.")
+                        capture.headers[CONTENT_TYPE_HEADER]
+                    }
+                }
+                assertEquals(
+                    contentTypes[0],
+                    contentTypes[1],
+                    "$label: the two legs disagree about the 204's `Content-Type`. Whatever the value " +
+                        "is, it comes from `src/metabase/server/middleware/misc.clj:36-41` and must " +
+                        "reach both legs identically; a difference means the module started or stopped " +
+                        "setting one of its own.",
+                )
+                assertNotNull(
+                    contentTypes[0],
+                    "$label: neither leg carried a `Content-Type` on its 204. That is what QA F4-5 " +
+                        "expected to see and what neither implementation does -- `add-content-type*` " +
+                        "labels every unlabelled `/api/` response -- so its absence means the RETAINED " +
+                        "middleware changed and the PARITY.md 10.6 record needs revisiting, not that " +
+                        "this module regressed.",
+                )
+            }
+        } + listOf("[]", """[{"type":"card","item_id":1}]""").map { orderings ->
+            DynamicTest.dynamicTest("PUT /ordering with $orderings") {
+                val specs = listOf(FixtureSpec(kind = "card", name = "204 ordering card", createdAtOffset = 10))
+                val contentTypes = Leg.entries.map { leg ->
+                    withListFixture(specs) { fixture ->
+                        val itemId = fixture.items.single().itemId
+                        val body = if (orderings == "[]") {
+                            """{"orderings":[]}"""
+                        } else {
+                            orderingBody(listOf("card" to itemId))
+                        }
+                        val capture = dispatch(leg, request("put", URI_ORDERING, rastaToken, body))
+                        assertEquals(NO_CONTENT, capture.status, "${leg.label}: the reorder answers 204.")
+                        assertEquals(null, capture.text, "${leg.label}: the reorder carries no body bytes.")
+                        capture.headers[CONTENT_TYPE_HEADER]
+                    }
+                }
+                assertEquals(
+                    contentTypes[0],
+                    contentTypes[1],
+                    "PUT /ordering with $orderings: the two legs disagree about the 204's " +
+                        "`Content-Type`. See the factory's note: the header is the retained " +
+                        "middleware's, and only its EQUALITY across legs is this module's contract.",
+                )
+                assertNotNull(
+                    contentTypes[0],
+                    "PUT /ordering with $orderings: neither leg carried a `Content-Type` on its 204; " +
+                        "see the sibling case for why that indicates a retained-middleware change " +
+                        "rather than a module regression.",
+                )
+            }
+        }
+
+    /**
+     * The media types the retained rule refuses, as data, shared by the two factories above.
+     *
+     * `null` means the header is omitted entirely. `Application/json` is here because
+     * `parse-json-or-exc`'s regex carries no case-insensitive flag and is applied to the raw header,
+     * so the retained leg does not decode it either -- a case-insensitive match in the port would
+     * answer 204 where the retained leg answers 400. `application/x-www-form-urlencoded` is here
+     * because it is the one refused type whose retained handling has a second path
+     * (`wrap-params` populating `:form-params`), and a bodiless request is the form of it on which the
+     * two legs provably agree; see PARITY.md 10.11 for the body-present form, which does not.
+     */
+    private val refusedMediaTypeCases: List<Pair<String, String?>> =
+        NON_JSON_CONTENT_TYPES.map { contentType ->
+            (contentType?.let { "a refused media type ($it)" } ?: "no media type at all") to contentType
+        } + listOf(
+            "a casing variant of the JSON media type (Application/json)" to "Application/json",
+            "a form-encoded media type" to "application/x-www-form-urlencoded",
+        )
+
+    // Region 17 -- the route error boundary: the 500 contract (QA P6-1 and P7-1)
+    //
+    // Every scenario above measures a response the four endpoints CONTRACT for. This region measures
+    // the one response they do not: an unhandled failure. QA measured two of them through the full
+    // retained stack and found the same defect on both legs -- a 19,499-byte diagnostic body on the
+    // ported leg (`Throwable->map`'s `trace`, `via` and `cause`, 203 frames, the table name, the
+    // Exposed and PostgreSQL class names, the `jakarta.servlet` wrapper) and a 72,021-byte one on the
+    // retained leg (the same, plus Toucan's `sql`, `args` and `uncompiled` and the `SQLException`
+    // defmethod's `sql-exception-chain`) -- with nothing in the protected log but the generic
+    // `middleware.log :: GET /api/bookmark 500` line, so an operator could not tell WHAT failed.
+    //
+    // `RingEntryPoint.errorBoundary` closes both. The retained middleware is untouched: it is the
+    // error path of every endpoint in the product, and AAP 0.9.2 forbids changing behaviour outside
+    // `/api/bookmark`. So the fix is route-scoped, which means this file -- the only harness that
+    // composes the production stack around both legs -- is where it has to be measured.
+    //
+    // Each scenario asserts four things per leg and then compares the two legs:
+    //   1. the status is 500 and the entity is exactly `{message, error_id}`;
+    //   2. the entity discloses nothing on [FORBIDDEN_DISCLOSURES];
+    //   3. the failure the IMPLEMENTATION raised -- recorded by the probe, inside the boundary -- DID
+    //      disclose those things, so the sanitization is doing work rather than describing a failure
+    //      that was harmless to begin with;
+    //   4. exactly one ERROR record reached `metabase.compat.error-boundary`, carrying the throwable,
+    //      the production implementation label, the failure stage and the SAME `error_id` the client
+    //      was given -- and none of the request's secrets.
+    // ==============================================================================================
+
+    @Test
+    @DisplayName("A real application-database failure: one sanitized 500 and one protected record, identically")
+    fun aRealApplicationDatabaseFailureIsSanitizedIdenticallyOnBothLegs() {
+        // Both dispatches happen while the table is parked; the assertions happen after it is back.
+        // The captured log text and the captures outlive the rename, and no assertion helper below
+        // touches the database, so nothing is measured against a half-restored schema.
+        val observed = withCardBookmarkTableParked {
+            Leg.entries.map { leg ->
+                capturingBoundaryLog { dispatch(leg, request("get", URI_ROOT, rastaToken)) }
+            }
+        }
+        val normalized = observed.map { (capture, log) ->
+            assertTrue(
+                capture.reachedLeaf,
+                "${capture.leg.label}: the request must reach the implementation for the failure to be its own.",
+            )
+            assertSanitizedEntity(capture)
+            assertTheFailureItselfWasDisclosing(capture)
+            assertOneProtectedRecord(capture, log, MODULE_DISPATCH_STAGE, expectsThrowable = true)
+            normalizeSanitizedError(capture)
+        }
+        compare("GET $URI_ROOT (application-database failure)", SERVER_ERROR, normalized[0], normalized[1])
+    }
+
+    @Test
+    @DisplayName("Two differently disclosing failures produce one identical sanitized 500")
+    fun twoDifferentlyDisclosingFailuresProduceTheSameSanitizedResponse() {
+        val normalized = Leg.entries.map { leg ->
+            // A leaf that fails on invocation, composed by the SAME `composeStack` the two live legs
+            // use -- so the boundary, `+auth`, the route map and the whole middleware onion above it
+            // are production's, and only the failure is injected.
+            val stack = composeStack(FailingLeaf(injectedDisclosingFailure(leg)), leg)
+            val (capture, log) = capturingBoundaryLog {
+                dispatch(leg, stack, request("get", URI_ROOT, rastaToken))
+            }
+            assertTrue(capture.reachedLeaf, "${leg.label}: the injected failure must reach the boundary.")
+            assertSanitizedEntity(capture)
+            assertTheFailureItselfWasDisclosing(capture)
+            assertOneProtectedRecord(capture, log, MODULE_DISPATCH_STAGE, expectsThrowable = true)
+            normalizeSanitizedError(capture)
+        }
+        // The two injected throwables are deliberately DIFFERENT: an `ex-info` carrying Toucan's
+        // `sql`/`args`/`uncompiled` over a `SQLException` cause on the retained leg, a plain
+        // `RuntimeException` over the same cause on the ported one -- the two shapes QA measured. One
+        // identical sanitized response out of two unrelated failures is the property that matters.
+        compare("GET $URI_ROOT (injected disclosing failure)", SERVER_ERROR, normalized[0], normalized[1])
+    }
+
+    @Test
+    @DisplayName("A 5xx the implementation RETURNS is sanitized too, keeps its status, and names its own stage")
+    fun aServerErrorTheImplementationReturnsIsSanitizedOnBothLegs() {
+        val normalized = Leg.entries.map { leg ->
+            // A response rather than a throw: an implementation that answers 503 from a
+            // `@RestControllerAdvice`, or a retained handler that returns a 500 map, discloses through
+            // a different door and must be closed by the same boundary. The whole map is replaced, so
+            // the `Content-Length` the fixture sets alongside the body cannot survive either.
+            val stack = composeStack(RespondingLeaf(serverErrorResponse()), leg)
+            val (capture, log) = capturingBoundaryLog {
+                dispatch(leg, stack, request("get", URI_ROOT, rastaToken))
+            }
+            assertTrue(capture.reachedLeaf, "${leg.label}: the returned 5xx must reach the boundary.")
+            assertSanitizedEntity(capture, expectedStatus = SERVICE_UNAVAILABLE)
+            assertOneProtectedRecord(capture, log, MODULE_RESPONSE_STAGE, expectsThrowable = false)
+            normalizeSanitizedError(capture)
+        }
+        compare("GET $URI_ROOT (implementation returned 503)", SERVICE_UNAVAILABLE, normalized[0], normalized[1])
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // Region 17 -- the leaves, the failures, and the schema fault
+    // ----------------------------------------------------------------------------------------------
+
+    /** A mounted handler that fails on invocation, so the boundary's dispatch path is exercised. */
+    private class FailingLeaf(private val failure: Throwable) : AFn() {
+        override fun invoke(request: Any?, respond: Any?, raise: Any?): Any? = throw failure
+    }
+
+    /** A mounted handler that ANSWERS -- with whatever it is given -- so the response path is exercised. */
+    private class RespondingLeaf(private val response: Any?) : AFn() {
+        override fun invoke(request: Any?, respond: Any?, raise: Any?): Any? {
+            val respondFn = respond as? IFn ?: fail("Ring passes a function as `respond`.")
+            return respondFn.invoke(response)
+        }
+    }
+
+    /**
+     * A 503 Ring map with a header beside the body, as an implementation would return one.
+     *
+     * The extra header is the point: the boundary replaces the WHOLE map rather than assoc-ing a new
+     * body into it, so a stale `Content-Length` -- or anything else the implementation set for an
+     * entity that is no longer being sent -- cannot reach the client. The cross-leg header comparison
+     * is what would catch it surviving.
+     */
+    private fun serverErrorResponse(): Any =
+        applyFn.invoke(
+            hashMapFn,
+            listOf<Any?>(
+                statusKey, 503L,
+                headersKey, applyFn.invoke(hashMapFn, listOf<Any?>("content-length", "512")),
+                bodyKey, LEAKY_SQL,
+            ),
+        ) ?: fail("`$CLOJURE_CORE_NS/$HASH_MAP_VAR` produced nil for the 503 fixture response.")
+
+    /**
+     * The disclosing throwable injected into [leg], in the shape QA measured on that leg.
+     *
+     * Retained: `ex-info` whose ex-data is Toucan's -- `:sql`, `:args`, `:uncompiled` -- over a
+     * `java.sql.SQLException` cause, which is also what selects the retained `SQLException` defmethod
+     * and its `sql-exception-chain` addition (`src/metabase/server/middleware/exceptions.clj:64-68`).
+     * Ported: a plain `RuntimeException` over the same cause, which is what a Spring
+     * `DispatcherServlet` produces once it has wrapped an Exposed failure and `RingTypes.dispatch` has
+     * handed it to `raise`.
+     *
+     * Neither carries a `:status-code`, which is exactly why the retained middleware would fall to its
+     * last branch and merge `Throwable->map` into the body. That is the defect; the boundary's
+     * classification of "no status code" as a failure to sanitize is what closes it.
+     */
+    private fun injectedDisclosingFailure(leg: Leg): Throwable {
+        val cause = java.sql.SQLException(LEAKY_MESSAGE)
+        return when (leg) {
+            Leg.RETAINED -> {
+                val boundArguments = applyFn.invoke(
+                    vectorFn,
+                    List(LEAKY_BOUND_ARGUMENT_COUNT) { LEAKY_BOUND_ARGUMENT },
+                )
+                val data = applyFn.invoke(
+                    hashMapFn,
+                    listOf<Any?>(
+                        sqlKey, LEAKY_SQL,
+                        argsKey, boundArguments,
+                        uncompiledKey, LEAKY_UNCOMPILED,
+                    ),
+                )
+                exInfoFn.invoke(LEAKY_MESSAGE, data, cause) as? Throwable
+                    ?: fail("`$CLOJURE_CORE_NS/$EX_INFO_VAR` did not produce a Throwable.")
+            }
+            Leg.PORTED -> RuntimeException("Request processing failed: $LEAKY_MESSAGE", cause)
+        }
+    }
+
+    /**
+     * Rename `card_bookmark` away, run [body], and put it back on every exit path.
+     *
+     * This is the closest reachable analogue of the QA reproduction, which revoked `SELECT` on the
+     * table: both list implementations read it as one branch of a five-branch `UNION ALL`, so with the
+     * table gone both fail inside the database driver rather than at an injection point of this
+     * harness's choosing. That distinction is the whole reason the scenario exists -- an injected
+     * throwable proves the boundary classifies what it is handed, and only a real fault proves the
+     * failure a live query produces is a failure the boundary is handed at all.
+     *
+     * Three properties are deliberate:
+     *
+     *  - No fixture is open. DDL commits implicitly on MySQL, which would end a fixture's rollback-only
+     *    transaction, and [assertingNothingCommitted] reads `card_bookmark` -- so a fixture here would
+     *    either corrupt the measurement or fail on the parked table rather than on the assertion.
+     *  - The restore runs whether the body returned or threw, and a restore failure is either raised on
+     *    its own or attached as a suppressed cause to the body's -- because a parked table would fail
+     *    every later bookmark test in this JVM, and the diagnosis must not be lost behind them.
+     *  - The rename happens BEFORE the `try`, so a rename that never succeeded is not followed by a
+     *    restore of a table that was never parked.
+     */
+    private fun <T> withCardBookmarkTableParked(body: () -> T): T {
+        executeDdl("ALTER TABLE $FAILING_TABLE RENAME TO $PARKED_TABLE", "parking $FAILING_TABLE")
+        val outcome = runCatching(body)
+        val restored = runCatching {
+            executeDdl("ALTER TABLE $PARKED_TABLE RENAME TO $FAILING_TABLE", "restoring $FAILING_TABLE")
+        }
+        outcome.exceptionOrNull()?.let { bodyFailure ->
+            restored.exceptionOrNull()?.let(bodyFailure::addSuppressed)
+            throw bodyFailure
+        }
+        restored.getOrThrow()
+        return outcome.getOrThrow()
+    }
+
+    /**
+     * Execute one DDL statement against the application database.
+     *
+     * `next.jdbc/execute!` over `{:datasource (mdb/app-db)}` is how the retained suite issues raw DDL
+     * (`test/metabase/testing_api/api_test.clj:91-94`), and `app-db` is the `ApplicationDB` record
+     * itself -- a `javax.sql.DataSource` -- so the statement lands on whichever engine the run is
+     * configured for without this file naming one.
+     */
+    private fun executeDdl(sql: String, what: String) {
+        val spec = applyFn.invoke(hashMapFn, listOf<Any?>(datasourceKey, appDbFn.invoke()))
+        try {
+            executeFn.invoke(spec, vectorFn.invoke(sql))
+        } catch (failure: Throwable) {
+            throw IllegalStateException("Failed while $what with: $sql", failure)
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // Region 17 -- the assertions
+    // ----------------------------------------------------------------------------------------------
+
+    /**
+     * P6-1: the response's entity is exactly `{message, error_id}` and discloses nothing.
+     *
+     * @param expectedStatus 500 for an unhandled failure -- the boundary's own default, since a
+     *   throwable with no `:status-code` names none -- and the implementation's own status where it
+     *   returned one, which the boundary preserves.
+     */
+    private fun assertSanitizedEntity(capture: Capture, expectedStatus: Long = SERVER_ERROR) {
+        assertEquals(
+            expectedStatus,
+            capture.status,
+            "${capture.leg.label}: the sanitized response must answer $expectedStatus. " +
+                "Body: ${render(capture.body)}",
+        )
+        val body = asJsonObject(capture.body, "${capture.leg.label} sanitized entity")
+        assertEquals(
+            setOf(MESSAGE_KEY, ERROR_ID_KEY),
+            body.keys,
+            "${capture.leg.label}: the sanitized entity must carry exactly `$MESSAGE_KEY` and `$ERROR_ID_KEY`. " +
+                "Any other key is a channel the failure can travel down, which is what P6-1 measured.",
+        )
+        assertEquals(
+            SANITIZED_MESSAGE_TEXT,
+            body[MESSAGE_KEY],
+            "${capture.leg.label}: the message must be the retained generic text.",
+        )
+        val errorId = body[ERROR_ID_KEY] as? String
+            ?: fail("${capture.leg.label}: `$ERROR_ID_KEY` is ${render(body[ERROR_ID_KEY])} rather than a string.")
+        java.util.UUID.fromString(errorId)
+        val text = capture.text
+            ?: fail("${capture.leg.label}: the sanitized response carries no entity at all.")
+        assertTrue(
+            text.length <= MAX_SANITIZED_BODY_LENGTH,
+            "${capture.leg.label}: the sanitized entity is ${text.length} bytes. QA measured 19,499 and 72,021; " +
+                "anything of that order means a diagnostic is still being written. Body: ${render(text)}",
+        )
+        FORBIDDEN_DISCLOSURES.forEach { forbidden ->
+            assertTrue(
+                !text.contains(forbidden, ignoreCase = true),
+                "${capture.leg.label}: the sanitized entity discloses '$forbidden'. Body: ${render(text)}",
+            )
+        }
+    }
+
+    /**
+     * The non-vacuity half of P6-1: what the implementation raised DID disclose what the client no
+     * longer sees.
+     *
+     * Read off the probe's recording -- which sits inside the boundary -- and rendered the way the
+     * retained middleware's last branch renders it, `Throwable->map` merged with the ex-data
+     * (`src/metabase/server/middleware/exceptions.clj:52-56`). Without this assertion a boundary that
+     * had accidentally been handed a harmless failure would produce an identically clean body and the
+     * scenario would pass having measured nothing.
+     */
+    private fun assertTheFailureItselfWasDisclosing(capture: Capture) {
+        val failure = capture.innerFailure
+            ?: fail(
+                "${capture.leg.label}: the implementation raised nothing, so there is no disclosure for the " +
+                    "boundary to have withheld and this scenario would pass vacuously.",
+            )
+        val asRetainedWouldRenderIt =
+            "${prStrFn.invoke(throwableToMapFn.invoke(failure))} ${prStrFn.invoke(exDataFn.invoke(failure))}"
+        assertTrue(
+            asRetainedWouldRenderIt.contains(FAILING_TABLE, ignoreCase = true),
+            "${capture.leg.label}: the raised failure does not name `$FAILING_TABLE`, so it is not the disclosing " +
+                "failure this scenario is about: ${render(asRetainedWouldRenderIt)}",
+        )
+        assertTrue(
+            asRetainedWouldRenderIt.contains("trace", ignoreCase = true),
+            "${capture.leg.label}: the raised failure carries no stack trace, so the body the retained middleware " +
+                "would have merged is not the body P6-1 measured: ${render(asRetainedWouldRenderIt)}",
+        )
+    }
+
+    /**
+     * P7-1: exactly one ERROR record, at the boundary's logger, joinable to the client's `error_id`.
+     *
+     * @param log everything the boundary's logger emitted while the dispatch ran, as the installed
+     *   appender formatted it.
+     * @param expectedStage `module-dispatch` for a raise or a throw, `module-response` for a 5xx the
+     *   implementation returned. Asserted because the two are different faults with different
+     *   remedies, and a record that named the wrong one would send an operator to the wrong place.
+     * @param expectsThrowable whether a throwable must be attached. True for a dispatch failure, where
+     *   withholding the trace from the client is the whole point of putting it here instead; false for
+     *   a returned 5xx, where there IS no throwable and a record that rendered one would be inventing
+     *   it.
+     */
+    private fun assertOneProtectedRecord(
+        capture: Capture,
+        log: String,
+        expectedStage: String,
+        expectsThrowable: Boolean,
+    ) {
+        val leg = capture.leg.label
+        val errorId = asJsonObject(capture.body, "$leg sanitized entity")[ERROR_ID_KEY] as String
+        assertTrue(
+            log.isNotBlank(),
+            "$leg: the boundary's logger emitted nothing for a failure the client was answered generically for. " +
+                "P7-1 is precisely that state: the throwable's only remaining destination would be nowhere. " +
+                loggingDiagnostics(),
+        )
+        val occurrences = Regex(Regex.escape("error_id=$errorId")).findAll(log).count()
+        assertEquals(
+            1,
+            occurrences,
+            "$leg: one failure must produce exactly one record naming its error_id. Found $occurrences in:\n$log",
+        )
+        listOf(
+            "ERROR",
+            ERROR_BOUNDARY_LOGGER,
+            "stage=$expectedStage",
+            "implementation=${capture.leg.implementation}",
+            "route-prefix=$PREFIX",
+            // Upper case because that is the form `RingTypes.requestMethod` normalizes to for the module
+            // SPI (`HostRequest.method` is documented as `GET | POST | PUT | DELETE`), so the record
+            // carries the value the module was handed rather than a second rendering of it.
+            "method=GET",
+            "uri=$URI_ROOT",
+            "operation=/",
+            "error_id=$errorId",
+        ).forEach { field ->
+            assertTrue(
+                log.contains(field),
+                "$leg: the record does not name `$field`, which P7-1 requires in order to identify the route, " +
+                    "operation, implementation, failure stage and severity. Record:\n$log",
+            )
+        }
+        listOf(SESSION_HEADER, rastaToken).forEach { secret ->
+            assertTrue(
+                !log.contains(secret, ignoreCase = true),
+                "$leg: the record carries '$secret'. A protected log is still not a place for a session key. " +
+                    "Record:\n$log",
+            )
+        }
+        if (expectsThrowable) {
+            assertTrue(
+                log.contains(FAILING_TABLE, ignoreCase = true),
+                "$leg: the record does not carry the original throwable -- nothing in it names `$FAILING_TABLE`, " +
+                    "which only the failure itself can supply, since the message the boundary builds deliberately " +
+                    "does not. P7-1's whole point is that the trace reaches the protected log even though the " +
+                    "client no longer sees it. Record:\n$log",
+            )
+            assertTrue(
+                STACK_TRACE_MARKERS.any { marker -> log.contains(marker) },
+                "$leg: the record carries no rendered stack trace: $STACK_TRACE_MARKERS are both absent. Record:" +
+                    "\n$log",
+            )
+        } else {
+            STACK_TRACE_MARKERS.forEach { marker ->
+                assertTrue(
+                    !log.contains(marker),
+                    "$leg: a 5xx the implementation RETURNED has no throwable, so the record must not render one, " +
+                        "and '$marker' says it did. Record:\n$log",
+                )
+            }
+        }
+    }
+
+    /**
+     * The sanitized response with its `error_id` replaced by a token.
+     *
+     * The identifier is asserted to be a UUID and asserted to be the one the protected record carries
+     * before it gets here, so nothing about it is discarded unchecked -- what is dropped is only the
+     * cross-leg comparison of two values that are fresh per failure by design.
+     */
+    private fun normalizeSanitizedError(capture: Capture): Normalized {
+        val body = asJsonObject(capture.body, "${capture.leg.label} sanitized entity")
+        return Normalized(
+            leg = capture.leg,
+            declined = capture.declined,
+            reachedLeaf = capture.reachedLeaf,
+            status = capture.status,
+            headers = allowListedHeaders(capture),
+            bodyKind = capture.bodyKind,
+            body = body + (ERROR_ID_KEY to ERROR_ID_TOKEN),
+            createdAt = null,
+        )
+    }
+
+    /**
+     * Run [body] with a real Log4j 2 appender installed on the boundary's logger, and return both its
+     * result and everything that logger emitted.
+     *
+     * `metabase.logger.core/for-ns` creates a `LoggerConfig` named exactly
+     * `metabase.compat.error-boundary`, attaches an `OutputStreamAppender` over [sink] carrying the
+     * layout of the nearest ancestor appender, and hands back an `AutoCloseable` that removes both
+     * again (`src/metabase/logger/core.clj:148-170`). Three properties are why this, and not the ring
+     * buffer `/api/logger/logs` serves:
+     *
+     *  - It is the real Log4j 2 path, not a stub. The boundary emits through
+     *    `clojure.tools.logging/log*` exactly as it does in production, the host's configured factory
+     *    routes the event, and what is asserted below is a formatted log record.
+     *  - It is scoped to one logger, so "exactly one record" is a count of what THIS failure produced
+     *    rather than a count against a fan-out that depends on how many `LoggerConfig`s happen to
+     *    carry the host's shared appender.
+     *  - It is immune to the reconfiguration recorded on [LOGGER_CORE_NS] above, which leaves the
+     *    shared buffer permanently detached mid-run.
+     *
+     * The appender is removed in a `finally`, so a failing body cannot leave a `LoggerConfig` behind
+     * for the next test to inherit.
+     */
+    private fun <T> capturingBoundaryLog(body: () -> T): Pair<T, String> {
+        ClojureRuntime.require(LOGGER_CORE_NS)
+        val sink = java.io.ByteArrayOutputStream()
+        val handle = forNsFn.invoke(sink, ERROR_BOUNDARY_LOGGER) as? AutoCloseable
+            ?: fail(
+                "`$LOGGER_CORE_NS/$FOR_NS_VAR` did not return an AutoCloseable, so the appender could not be " +
+                    "installed and no record could be read. ${loggingDiagnostics()}",
+            )
+        val result = try {
+            body()
+        } finally {
+            handle.close()
+        }
+        return result to String(sink.toByteArray(), StandardCharsets.UTF_8)
+    }
+
+    /**
+     * Why an emission did not arrive, in the terms a reader would otherwise have to reconstruct.
+     *
+     * Assembled only on failure, and reflectively, because `log4j-core` is on this module's test
+     * RUNTIME classpath but deliberately not on its compile classpath -- so the `LoggerConfig` that
+     * governs the boundary's logger can be interrogated but not imported. Two facts settle the question
+     * between them: which factory `clojure.tools.logging` selected, and which `LoggerConfig` the logger
+     * name resolves to, with which level, appenders and additivity.
+     */
+    private fun loggingDiagnostics(): String {
+        val factory = ClojureRuntime.deref(TOOLS_LOGGING_NS, LOGGER_FACTORY_VAR)
+        val factoryName = runCatching {
+            ClojureRuntime.fn(TOOLS_LOGGING_IMPL_NS, "name").invoke(factory)
+        }.getOrElse { failure -> "unreadable (${failure.javaClass.name})" }
+        val loggerConfig = runCatching { effectiveNsLoggerFn.invoke(ERROR_BOUNDARY_LOGGER) }.getOrNull()
+        val configDescription = if (loggerConfig == null) {
+            "no LoggerConfig resolved"
+        } else {
+            listOf("getName", "getLevel", "getAppenders", "isAdditive").joinToString(", ") { accessor ->
+                val value = runCatching {
+                    loggerConfig.javaClass.getMethod(accessor).invoke(loggerConfig)
+                }.getOrElse { failure -> "unreadable (${failure.javaClass.name})" }
+                "$accessor=$value"
+            }
+        }
+        return "Diagnostics: factory=$factoryName; loggerConfig[$configDescription]."
+    }
 }

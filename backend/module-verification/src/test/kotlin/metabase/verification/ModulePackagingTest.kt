@@ -98,6 +98,7 @@ import metabase.compat.ContentCheck
 import metabase.compat.HostRequest
 import metabase.compat.HostResponse
 import metabase.compat.HostServices
+import metabase.compat.ModuleArtifactCorruptException
 import metabase.compat.ModuleArtifactNotFoundException
 import metabase.compat.ModuleClassLoader
 import metabase.compat.ModuleHandler
@@ -119,10 +120,13 @@ import java.io.File
 import java.io.InputStream
 import java.io.PrintWriter
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.SQLException
@@ -325,6 +329,16 @@ class ModulePackagingTest {
 
         /** Prefix of the temporary file `ModuleClassLoader` extracts a NESTED embedded jar into. */
         const val EXTRACTED_JAR_PREFIX = "metabase-module-"
+
+        /**
+         * Where the corruption tests flip a byte: 1 MiB into the shaded jar.
+         *
+         * Deep inside compressed entry data and nowhere near either end -- the local headers of the
+         * first entries are behind it and the central directory, written last, is 25 MB ahead of it --
+         * so the damage lands where only a full inflate-and-close pass over every entry can see it.
+         * That is the shape of finding #7: a bad-CRC entry that opening the archive cannot detect.
+         */
+        const val DEEP_ENTRY_DATA_OFFSET = 1L shl 20
 
         /** The `SQLException` message every acquisition attempt on the exploding `DataSource` carries. */
         const val DATA_SOURCE_SENTINEL =
@@ -1421,9 +1435,11 @@ class ModulePackagingTest {
             listOf(BOOKMARKS_MODULE_CLASS_NAME),
             providerNames,
             "$MODULE_HANDLER_SERVICE_RESOURCE inside ${shadedJar.name} must name exactly one provider. " +
-                "Nothing references this file at compile time, so a typo here is invisible until " +
-                "discovery fails at run time with \"the artifact declares no provider at all\". Raw " +
-                "descriptor was: ${descriptor.trim().ifEmpty { "(empty)" }}"
+                "Nothing references this file at compile time, so a typo here is invisible until run " +
+                "time -- when it surfaces as a discovery failure reporting that the descriptor \"named no " +
+                "class this loader could instantiate\", or, if the entry is missing altogether, as the " +
+                "locator's packaging-fault diagnosis. Raw descriptor was: " +
+                "${descriptor.trim().ifEmpty { "(empty)" }}"
         )
         assertTrue(
             shadedJarEntryNames().contains(BOOKMARKS_MODULE_CLASS_ENTRY),
@@ -2524,7 +2540,7 @@ class ModulePackagingTest {
     }
 
     @Test
-    @DisplayName("4.5 A NESTED embedded jar is extracted, and a loader extracts it exactly once")
+    @DisplayName("4.5 A NESTED embedded jar is extracted and validated exactly once per JVM")
     fun aNestedEmbeddedJarIsExtractedOncePerLoader() {
         val repository = mavenRepositoryHoldingTheArtifact("nested-embedded-repo")
         val outerJar = workspace.resolve("nested-embedded-uberjar.jar")
@@ -2548,12 +2564,14 @@ class ModulePackagingTest {
             extracted.contains(repository.toString()),
             "The extracted copy must not be the local Maven repository's -- the embedded leg wins."
         )
-        assertNotEquals(
+        assertEquals(
             probe.field("locate1"),
             probe.field("locate2"),
-            "Two DIRECT calls to the locator extract twice, which is what `ModuleClassLoader` documents. " +
-                "Asserted so the next assertion is about the LOADER's caching rather than about the " +
-                "locator being idempotent by accident."
+            "Two DIRECT calls must give the SAME extracted copy. Extracting per call was the old " +
+                "behaviour; since QA finding #7 the locator validates what it extracts -- opening the jar " +
+                "and reading every entry in it -- and caches the verdict against the source's identity, " +
+                "so an unchanged artifact is copied and read once per JVM. Extracting again would mean " +
+                "either revalidating 26 MB per call or handing back an unvalidated copy."
         )
         assertEquals(
             probe.field("loader1"),
@@ -2571,28 +2589,149 @@ class ModulePackagingTest {
     }
 
     @Test
-    @DisplayName("4.5 With no embedded copy, the published coordinate in the local Maven repository resolves")
+    @DisplayName("4.5 With no embedded copy, the published coordinate resolves -- as a validated private copy")
     fun theLocalMavenRepositoryLegResolvesThePublishedCoordinate() {
         val repository = mavenRepositoryHoldingTheArtifact("repository-only-repo")
-        val expected = coordinate.resolveIn(repository)
+        val published = coordinate.resolveIn(repository)
 
         val probe = runLocateProbe("repository-only", emptyList(), repository)
 
         assertTrue(probe.succeeded, "The probe must resolve the artifact. It reported:\n$probe")
-        assertEquals(
-            expected.toUri().toURL().toExternalForm(),
-            probe.field("locate1"),
-            "With no embedded copy present the locator must fall through to `maven.repo.local`, in the " +
-                "standard layout ${coordinate.group.replace('.', '/')}/${coordinate.artifact}/" +
-                "${coordinate.version}/${coordinate.jarFileName}. The repository is a temporary one this " +
-                "test populated, so the result does not depend on the developer's own ~/.m2 state."
+        val located = probe.field("locate1")
+        assertNotEquals(
+            published.toUri().toURL().toExternalForm(),
+            located,
+            "The repository file itself must NOT be handed to a classloader (QA finding #9). It is the one " +
+                "file a concurrent `publishToMavenLocal` can rewrite between validation and use, so the " +
+                "locator copies it privately first: what was validated and what gets loaded are then the " +
+                "same file. It resolved to $located"
+        )
+        assertTrue(
+            located.startsWith("file:") && located.contains(EXTRACTED_JAR_PREFIX),
+            "The private copy must be a local file named \"$EXTRACTED_JAR_PREFIX...\", which is what makes " +
+                "it recognisable in a diagnostic. It resolved to $located"
         )
         assertEquals(
             probe.field("locate1"),
             probe.field("locate2"),
-            "A repository hit is a file already on disk, so nothing is extracted and two calls agree."
+            "The copy-and-validate pass runs once per JVM per artifact identity, so two calls agree."
         )
-        assertEquals(sha256(shadedJar), probe.field("sha256"), "It must be the artifact under test.")
+        assertEquals(
+            sha256(shadedJar),
+            probe.field("sha256"),
+            "The private copy must be byte-identical to the published artifact under test -- resolved from " +
+                "the standard layout ${coordinate.group.replace('.', '/')}/${coordinate.artifact}/" +
+                "${coordinate.version}/${coordinate.jarFileName} in a temporary repository this test " +
+                "populated, so the result does not depend on the developer's own ~/.m2 state."
+        )
+    }
+
+    @Test
+    @DisplayName("4.5 A corrupt NESTED embedded jar is reported as corruption, naming the coordinate and the fix")
+    fun aCorruptNestedEmbeddedJarIsReportedAsCorruption() {
+        val repository = mavenRepositoryHoldingTheArtifact("corrupt-embedded-repo")
+        // A HEALTHY copy is published at the same coordinate on purpose: the embedded leg wins, and a
+        // bad uberjar must fail loudly rather than quietly fall through to whatever the developer's
+        // repository happens to hold. Falling through would make a shipped artifact's behaviour depend
+        // on a machine's ~/.m2 -- the opposite of what embedding the module is for.
+        val damaged = workspace.resolve("corrupt-embedded-module.jar")
+        Files.copy(shadedJar.toPath(), damaged, StandardCopyOption.REPLACE_EXISTING)
+        flipOneByte(damaged, DEEP_ENTRY_DATA_OFFSET)
+        val outerJar = workspace.resolve("corrupt-embedded-uberjar.jar")
+        packageJarWithBinaryEntry(
+            jar = outerJar,
+            entryName = EMBEDDED_MODULE_DIRECTORY + coordinate.jarFileName,
+            source = damaged,
+            title = "synthetic-uberjar-with-a-bad-module",
+        )
+
+        val probe = runLocateProbe("corrupt-embedded", listOf(outerJar.toString()), repository)
+
+        assertFalse(
+            probe.succeeded,
+            "A nested embedded jar whose bytes are damaged must not be handed to a classloader. It " +
+                "reported:\n$probe"
+        )
+        assertCorruptionDiagnostic(probe, "the nested embedded copy")
+        val message = probe.field("message")
+        assertTrue(
+            message.contains("entry \"") || message.contains("central directory"),
+            "The diagnostic must localise the damage -- the failing entry, or the archive structure when " +
+                "it is the structure that is gone. It was: $message"
+        )
+    }
+
+    @Test
+    @DisplayName("4.5 A truncated published artifact is reported as corruption, not as a missing provider")
+    fun aTruncatedPublishedArtifactIsReportedAsCorruption() {
+        val repository = mavenRepositoryHoldingTheArtifact("truncated-repo")
+        val published = coordinate.resolveIn(repository)
+        val whole = Files.size(published)
+        // Exactly what a reader sees while a publisher is still writing: the entries are there and the
+        // central directory, which is written last, is not. This is the state QA caught 20 times in
+        // 3 129 reads with two publishes racing -- and the state that used to present as "the artifact
+        // declares no provider at all".
+        FileChannel.open(published, StandardOpenOption.WRITE).use { channel -> channel.truncate(whole / 2) }
+
+        val probe = runLocateProbe("truncated-repository", emptyList(), repository)
+
+        assertFalse(
+            probe.succeeded,
+            "A half-written published artifact must not be handed to a classloader. It reported:\n$probe"
+        )
+        assertCorruptionDiagnostic(probe, "the published coordinate")
+        val message = probe.field("message")
+        assertTrue(
+            message.contains("central directory"),
+            "Truncation destroys the central directory first, and the diagnostic must say so rather than " +
+                "leave an operator guessing. It was: $message"
+        )
+        assertTrue(
+            message.contains(published.toString()),
+            "The location searched must be named, so it is obvious WHICH artifact to republish. It was: " +
+                "$message"
+        )
+    }
+
+    /** The assertions every corruption diagnostic must satisfy, whichever leg found the artifact. */
+    private fun assertCorruptionDiagnostic(probe: ProbeResult, leg: String) {
+        assertEquals(
+            ModuleArtifactCorruptException::class.java.name,
+            probe.field("type"),
+            "Corruption has its own type, distinct from ${ModuleArtifactNotFoundException::class.java.name}: " +
+                "absent means \"publish it\" and unusable means \"republish it\", and $leg being unusable " +
+                "must not be reported as absent. It reported:\n$probe"
+        )
+        val message = probe.field("message")
+        listOf(
+            coordinate.gav,
+            "present but unusable",
+            "NOT A MISSING PROVIDER",
+            "backend-publish",
+        ).forEach { expected ->
+            assertTrue(
+                message.contains(expected),
+                "The corruption diagnostic must name \"$expected\" -- the coordinate, what is wrong, that it " +
+                    "is NOT the module's provider registration (QA finding #7), and how to recover. It was: " +
+                    "$message"
+            )
+        }
+    }
+
+    /** Flips one byte at [offset], leaving the file's length -- and so the zip's offsets -- intact. */
+    private fun flipOneByte(file: Path, offset: Long) {
+        assertTrue(
+            Files.size(file) > offset,
+            "The artifact under test must be larger than $offset bytes for this corruption to land inside " +
+                "entry data rather than past the end of the file."
+        )
+        FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE).use { channel ->
+            val buffer = ByteBuffer.allocate(1)
+            channel.read(buffer, offset)
+            buffer.flip()
+            val corrupted = ByteBuffer.wrap(byteArrayOf((buffer.get() + 1).toByte()))
+            channel.write(corrupted, offset)
+        }
     }
 
     @Test

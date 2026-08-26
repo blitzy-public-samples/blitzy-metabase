@@ -363,6 +363,18 @@ public class BookmarkService(
      * passed *as that callback* rather than called inline beforehand, and that is not a stylistic
      * choice -- see [collectionContentGuard] for the ordering it preserves.
      *
+     * ## A duplicate that arrives concurrently is the same duplicate
+     *
+     * The probe and the insert are two statements, so two simultaneous requests from the same user
+     * for the same item can both pass the probe and the loser's insert then violates the table's
+     * unique constraint. The repository translates exactly that conflict into
+     * `BookmarkCreateOutcome.AlreadyExists`, so the `when` below raises the same
+     * [BookmarkAlreadyExistsException] and the caller receives the same 400 body it receives
+     * sequentially -- one deliberate, narrow parity correction, recorded on
+     * `BookmarkRepository.create` with the reasoning and the QA finding (F9-1) that required it.
+     * Nothing in this method distinguishes the two arrivals, and nothing should: the translation is
+     * the repository's, and the observable contract is one duplicate response.
+     *
      * ## The response is the raw inserted row
      *
      * `t2/insert-returning-instances!` returns the row it wrote (`:58`), and two frozen consumers read
