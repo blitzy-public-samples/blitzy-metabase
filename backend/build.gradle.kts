@@ -238,6 +238,24 @@ val engineSelectionProperties: List<String> = listOf("mb.db.type", "mb.db.connec
 val compileClasspathName = "compileClasspath"
 val runtimeClasspathName = "runtimeClasspath"
 
+/**
+ * The Jackson 3 version the aligned core/databind/module set is held to, read from the
+ * version catalog once, here.
+ *
+ * It is read at the ROOT script scope on purpose and not inside the `subprojects { }`
+ * block that consumes it: the generated `libs` accessor belongs to the script whose
+ * project owns the catalog extension, and inside `subprojects { }` the receiver is a
+ * subproject, which registers no `libs` extension at all — that spelling fails
+ * configuration with "Extension with name 'libs' does not exist" (observed here on Gradle
+ * 9.5.1, and the reason this constant exists rather than an inline lookup).
+ *
+ * The catalog stays the single place the version is stated; the Scope A audit asserts the
+ * resolved result against a literal, so this is not a circular authority. See
+ * `jacksonRuntimePins` below for why the pin is needed at all
+ * (GHSA-5gvw-p9qm-jgwh / CVE-2026-59889 — QA finding S8-1).
+ */
+val jacksonPinnedVersion: String = libs.versions.jacksonKotlin.get()
+
 // -------------------------------------------------------------------------------------
 // Build knobs — every one is off-by-default and documented; none changes a gate silently
 // -------------------------------------------------------------------------------------
@@ -2124,9 +2142,65 @@ subprojects {
         "testCompileClasspath",
         "testRuntimeClasspath",
     )
+    // ---- The Jackson 3 security pin (QA finding S8-1) ---------------------------------
+    //
+    // Boot 4.1.0 MANAGES Jackson 3.1.4, and `tools.jackson.core:jackson-databind` 3.0.0
+    // through 3.1.4 is affected by GHSA-5gvw-p9qm-jgwh / CVE-2026-59889 (CVSS 6.5,
+    // CWE-863): `@JsonView` authorization is bypassed for an `@JsonUnwrapped` container
+    // property during deserialization. Fixed in 3.1.5 — confirmed against OSV, which gives
+    // the `tools.jackson.core:jackson-databind` range as introduced 3.0.0, fixed 3.1.5, and
+    // confirmed present on Central for all three coordinates below.
+    //
+    // WHY THE VERSION MOVES AND THE BOOT VERSION DOES NOT. Jackson is not one of the four
+    // versions the port request pins (Kotlin 2.3.20, Gradle 9.5.1, Spring Boot 4.1.0,
+    // Exposed 1.3.0); AAP §0.6.1 records 3.1.4 only as the version Boot 4.1.0 manages. The
+    // obvious-looking alternative — moving to Boot 4.1.1, which manages 3.1.5 — would break
+    // a request pin in order to fix a dependency that can be pinned directly, so it is
+    // rejected. Boot stays at 4.1.0 and the Scope A audit below asserts that literally.
+    //
+    // WHY A SEPARATE BUCKET AND NOT THE CATALOG ENTRY. Exactly the reason AAP §0.6.2 gives
+    // for Kotlin, and it applies verbatim: a catalog entry is not a constraint, and only
+    // `jackson-module-kotlin` is DECLARED — `jackson-core` and `jackson-databind` arrive
+    // transitively through `spring-boot-jackson`, at Boot's managed version, so the catalog
+    // key alone would move one coordinate of three and leave the vulnerable databind in
+    // place. `strictly` on all three is what binds RESOLUTION, which is the only evidence a
+    // pin has any force here (the shaded module's POM is intentionally empty).
+    //
+    // WHY IT IS ITS OWN dependencyScope BUCKET rather than constraints on the classpaths, or
+    // entries added to `kotlinRuntimePins`: Gradle 9 rejects a constraint declared directly
+    // against `compileClasspath`, a publishable bucket would copy the constraints into the
+    // published POM as <dependencyManagement> and into module metadata as
+    // dependencyConstraints (the defect `verifyPublishedPomShape` exists to catch), and
+    // keeping the two pins in separate buckets keeps each one's `because` reason and its
+    // failure message about a single subject. The bucket is inherited by every module, like
+    // the Kotlin one: only `bookmarks` resolves Jackson at all, and a constraint adds no
+    // dependency, so it is inert everywhere else — including `module-verification`, whose
+    // classpath gate forbids `tools.jackson` outright.
+    //
+    // The version is read from the catalog rather than restated, because the catalog is where
+    // this fact is stated once (see `jacksonPinnedVersion` in the shared constants, which is
+    // where the read has to happen — the `libs` accessor does not exist on a subproject); the
+    // Scope A audit asserts the resolved result against a literal 3.1.5, which is what would
+    // catch a catalog moved back to an affected version.
+    val pinnedJacksonArtifacts = listOf(
+        // The vulnerable artifact itself.
+        "tools.jackson.core:jackson-databind",
+        // Streaming core: Jackson requires the aligned set at one version, and a 3.1.4 core
+        // beside a 3.1.5 databind is an unsupported combination rather than a smaller change.
+        "tools.jackson.core:jackson-core",
+        // The one Jackson coordinate this tree declares; it must not be the artifact that
+        // drags the managed 3.1.4 back in through its own databind requirement.
+        "tools.jackson.module:jackson-module-kotlin",
+    )
+    val jacksonRuntimePins = moduleProject.configurations.dependencyScope("jacksonRuntimePins") {
+        description = "Jackson 3 version pins (strictly $jacksonPinnedVersion, the fix for " +
+            "GHSA-5gvw-p9qm-jgwh / CVE-2026-59889). A dependency-scope bucket for the same reason as " +
+            "kotlinRuntimePins: the four resolvable classpaths extend it, so the pin binds resolution, " +
+            "while no published variant does, so nothing reaches the POM or the module metadata."
+    }
     moduleProject.configurations
         .matching { candidate -> candidate.name in pinnedClasspathNames }
-        .configureEach { extendsFrom(kotlinRuntimePins.get()) }
+        .configureEach { extendsFrom(kotlinRuntimePins.get(), jacksonRuntimePins.get()) }
     dependencies {
         constraints {
             pinnedKotlinArtifacts.forEach { artifactName ->
@@ -2138,8 +2212,27 @@ subprojects {
                     )
                 }
             }
+            pinnedJacksonArtifacts.forEach { coordinate ->
+                add(jacksonRuntimePins.name, coordinate) {
+                    version { strictly(jacksonPinnedVersion) }
+                    because(
+                        "Spring Boot 4.1.0 manages Jackson 3.1.4, and tools.jackson.core:jackson-databind " +
+                            "3.0.0-3.1.4 is affected by GHSA-5gvw-p9qm-jgwh / CVE-2026-59889 (@JsonView " +
+                            "bypass on an @JsonUnwrapped container during deserialization). $jacksonPinnedVersion " +
+                            "carries the fix; the aligned core/databind/module set moves together, and the " +
+                            "request-pinned Spring Boot 4.1.0 does not move (QA finding S8-1)."
+                    )
+                }
+            }
         }
     }
+    // `com.fasterxml.jackson.core:jackson-annotations` is deliberately NOT pinned here. It is
+    // the one Jackson type shared across the seam — the child loader delegates it parent-first
+    // — so its version is the HOST's, transitively resolved 2.21 (`deps.edn` pins jackson-core
+    // and jackson-databind at 2.21.5 but not annotations, and no 2.21.5 annotations release
+    // exists). jackson-bom 3.1.5 keeps `jackson.version.annotations` at 2.21, so the upgrade
+    // above does not move it; a constraint here could only ever move it away from the host's
+    // version, which is the one thing that must not happen.
 
     // ---- Detekt ----------------------------------------------------------------------
     val detektConfigTask = if (isPortedModule) generateDetektConfigPortedModule else generateDetektConfigExempt
@@ -2518,8 +2611,9 @@ subprojects {
         val resolvedPinAudit = tasks.register<VerifyResolvedClasspath>("verifyResolvedClasspathPins") {
             group = "verification"
             description = "Scope A conflict audit of ${moduleProject.path}'s resolved runtimeClasspath: no " +
-                "Clojure, no Tomcat servlet container, no Logback, exactly one Jakarta Servlet API at 6.1.0, " +
-                "and the pinned Kotlin, Spring Boot and Exposed versions."
+                "Clojure, no Tomcat artifact of any kind (container or EL), no Logback, exactly one Jakarta " +
+                "Servlet API at 6.1.0, the pinned Kotlin, Spring Boot and Exposed versions, and the aligned " +
+                "Jackson 3 set at the version that fixes GHSA-5gvw-p9qm-jgwh."
             scopeDescription.set("Scope A conflict audit for ${moduleProject.path}")
             componentIds.addAll(resolvedComponentIds(moduleProject, runtimeClasspathName))
             // Exactly the assertions AAP §0.6.2 states, and no stricter: no Clojure, no
@@ -2530,23 +2624,37 @@ subprojects {
             // the aggregator is on the graph. Forbidding the aggregator as well would fail
             // a module that is compliant with the plan.
             //
-            // The Tomcat entries name the SERVLET CONTAINER artifacts rather than the whole
-            // `org.apache.tomcat.embed` group, because what AAP §0.4.4 forbids is a real
-            // `ServletWebServerFactory` being auto-configured in place of
-            // `NoOpWebServerFactory`, and a second listener beside the host's Jetty. Only
-            // `tomcat-embed-core` (and `tomcat-embed-websocket`, which drags it in) can do
-            // that. `org.apache.tomcat.embed:tomcat-embed-el` is the Jakarta EL engine that
-            // `spring-boot-starter-validation` depends on directly and that Hibernate
-            // Validator needs for message interpolation — it registers no servlet, binds no
-            // port, and removing it would break the validation-400 bodies the REST parity
-            // gate compares. Banning the group wholesale would therefore fail a module that
-            // is exactly compliant with the plan.
+            // The Tomcat entries ban the WHOLE `org.apache.tomcat.embed` group, and that is a
+            // correction of this audit rather than a tightening of the plan (QA finding S7-2).
+            // An earlier revision named only the servlet-container artifacts — `tomcat-embed-core`
+            // and `tomcat-embed-websocket` — and argued in this very comment that
+            // `org.apache.tomcat.embed:tomcat-embed-el` had to be allowed because Hibernate
+            // Validator needs Jakarta EL for message interpolation and removing it "would break
+            // the validation-400 bodies the REST parity gate compares". Both halves of that
+            // argument were wrong. AAP §0.10.3 states the assertion without a carve-out — this
+            // module's `runtimeClasspath` "contains no Tomcat artifact, no Logback artifact, and
+            // exactly one Jakarta Servlet API at 6.1.0" — so the narrowing was the deviation. And
+            // the module never used EL interpolation: every constraint declares a literal
+            // `message`, so `config/WebConfig.kt` now fixes an EL-free
+            // `ParameterMessageInterpolator` (which ships inside hibernate-validator, adding no
+            // dependency) and the 400 bodies are unchanged, as `BookmarkControllerTest` and the
+            // differential suite measure.
+            //
+            // What the narrowing cost while it stood: 107 `org/apache/el/**` classes shaded into
+            // the child artifact, where child-first delegation made `ExpressionFactoryImpl` the
+            // copy that loads — an expression-language engine inside the module, reachable from
+            // request validation, that nothing in the module needed. This audit passed throughout,
+            // because it was asked the wrong question; the class-entry gate in
+            // `backend/bookmarks/build.gradle.kts` (`verifyShadedModuleArtifact`) is the other
+            // half, and it reads the produced jar's entries rather than the resolved coordinates.
             forbiddenModules.set(
                 listOf(
                     "org.clojure:*",
                     "org.apache.tomcat:*",
-                    "org.apache.tomcat.embed:tomcat-embed-core",
-                    "org.apache.tomcat.embed:tomcat-embed-websocket",
+                    // Group-wide: the container, the EL engine and anything else Tomcat ever
+                    // publishes under it. Named coordinates are deliberately NOT listed
+                    // alongside — a list of exceptions is what let tomcat-embed-el through.
+                    "org.apache.tomcat.embed:*",
                     "org.springframework.boot:spring-boot-starter-tomcat",
                     "ch.qos.logback:*",
                     "*:logback-*",
@@ -2559,6 +2667,13 @@ subprojects {
                     "org.springframework.boot:spring-boot",
                     "org.jetbrains.exposed:exposed-core",
                     "jakarta.servlet:jakarta.servlet-api",
+                    // Jackson 3 (QA finding S8-1). Present in `requiredModules` as well as in
+                    // `requiredVersions` because an absent artifact and a wrong version are
+                    // different regressions: dropping `spring-boot-jackson` would silently take
+                    // databind off the classpath, and a version-only assertion cannot see that.
+                    "tools.jackson.core:jackson-databind",
+                    "tools.jackson.core:jackson-core",
+                    "tools.jackson.module:jackson-module-kotlin",
                 )
             )
             requiredVersions.set(
@@ -2567,6 +2682,16 @@ subprojects {
                     "org.jetbrains.kotlin:kotlin-reflect" to "2.3.20",
                     "org.springframework.boot:spring-boot" to "4.1.0",
                     "org.jetbrains.exposed:exposed-core" to "1.3.0",
+                    // The whole aligned Jackson 3 set at the fix for GHSA-5gvw-p9qm-jgwh /
+                    // CVE-2026-59889 (affected: databind 3.0.0-3.1.4). Boot 4.1.0 manages
+                    // 3.1.4, so these three assert that `jacksonRuntimePins`' strictly()
+                    // constraints actually bound resolution — and, read together with the
+                    // spring-boot 4.1.0 line above, that the fix was taken WITHOUT moving the
+                    // request-pinned Boot version to 4.1.1. Stated literally for the same
+                    // non-circularity reason as every other version here.
+                    "tools.jackson.core:jackson-databind" to "3.1.5",
+                    "tools.jackson.core:jackson-core" to "3.1.5",
+                    "tools.jackson.module:jackson-module-kotlin" to "3.1.5",
                 )
             )
             // Any second servlet API — including Jetty's `jetty-jakarta-servlet-api` —

@@ -108,9 +108,11 @@ import java.lang.reflect.Modifier
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -241,6 +243,43 @@ class RingEntryPointTest {
         override fun openApiSpec(prefix: String): Map<String, Any?> = noteOpenApiSpec(javaClass, prefix)
     }
 
+    /**
+     * Stands in for QA's `qa.tamper.UnexpectedProvider`: a provider that must never run.
+     *
+     * QA's marker recorded the static initialiser, the constructor, `routePrefix`, `operations`, `init`
+     * and `handle` all executing from a substituted artifact. This double carries the same marker, in
+     * the two places that fire earliest:
+     *
+     *  - a companion `init`, which Kotlin compiles into the class's `<clinit>` (the companion instance
+     *    is a static field of the outer class), so the marker is written the moment the class is
+     *    INITIALIZED -- before any constructor and before `ServiceLoader` can call anything; and
+     *  - the class's own `init`, so instantiation is recorded even if class initialisation somehow was
+     *    not.
+     *
+     * A test can therefore assert that a refusal happened before the class ran, rather than only that
+     * the mount failed. Naming the class in a test does not initialise it: `TamperProvider::class.java`
+     * is a class literal, which loads the class without running `<clinit>`.
+     */
+    class TamperProvider : ModuleHandler {
+
+        init {
+            noteConstruction(javaClass)
+            noteTamperCodeRan("constructor")
+        }
+
+        companion object {
+            init {
+                noteTamperCodeRan("static initialiser")
+            }
+        }
+
+        override val routePrefix: String get() = BOOKMARK_PREFIX
+        override val operations: List<String> get() = BOOKMARK_OPERATIONS
+        override fun init(host: HostServices) = noteInit(javaClass, host)
+        override fun handle(request: HostRequest): HostResponse? = noteHandle(javaClass, request)
+        override fun openApiSpec(prefix: String): Map<String, Any?> = noteOpenApiSpec(javaClass, prefix)
+    }
+
     // =============================================================================================
     // Fixture
     // =============================================================================================
@@ -309,6 +348,10 @@ class RingEntryPointTest {
             ?.let { previous -> System.setProperty(MAVEN_REPO_LOCAL_PROPERTY, previous) }
             ?: System.clearProperty(MAVEN_REPO_LOCAL_PROPERTY)
         Thread.currentThread().contextClassLoader = originalContextClassLoader
+        // The artifact-trust override every install in this class sets: process-wide, and this is one
+        // of three classes in a single test JVM, so leaving it installed would make the generated trust
+        // manifests stop being the trust source for `ModuleClassLoaderTest` too.
+        ModuleTrustAnchor.clear()
     }
 
     // =============================================================================================
@@ -744,6 +787,136 @@ class RingEntryPointTest {
             "init did not run with the module's own loader installed as the thread context classloader. " +
                 "Framework resource loading and the Jakarta Validation provider lookup consult the TCCL, and " +
                 "the calling thread arrives carrying the parent (AAP 0.4.4)."
+        )
+    }
+
+    @Test
+    @DisplayName("Trust: a rogue provider is refused before its class is loaded, so none of it runs")
+    fun aRogueProviderIsRefusedBeforeItsClassIsLoaded() {
+        // QA finding S7-1, end to end at the request layer: an artifact at the registered coordinate
+        // whose descriptor names a provider this build never recorded. QA's marker showed the static
+        // initialiser, the constructor, `routePrefix`, `operations`, `init` and `handle` all running
+        // from such an artifact, and the tampered release answering HTTP 418 -- arbitrary code under
+        // the service account before any legitimate module logic.
+        //
+        // Staged with the digest RIGHT and the descriptor wrong, which is the strongest form of the
+        // question: the artifact passes every structural check and the digest comparison, so the only
+        // thing standing between `TamperProvider` and execution is the descriptor being compared
+        // against the recorded provider while it is still text inside the zip.
+        val rogue = writeModuleArtifact(listOf(TamperProvider::class.java.name))
+        ModuleTrustAnchor.trustLiterally(
+            BOOKMARK_MANIFEST_KEY,
+            sha256Hex(rogue),
+            listOf(BookmarkModuleProvider::class.java.name),
+        )
+
+        val failure = dispatch(RingEntryPoint.ringHandler(BOOKMARK_PREFIX), ringRequest("get", RELATIVE_ROOT))
+            .assertRaisedOnce()
+
+        assertTrue(
+            failure is ModuleArtifactUntrustedException,
+            "Expected the mount to be refused as untrusted, got ${failure.javaClass.name}: ${failure.message}"
+        )
+        val message = failure.message.orEmpty()
+        assertTrue(
+            message.contains(TamperProvider::class.java.name) &&
+                message.contains(BookmarkModuleProvider::class.java.name),
+            "The refusal must name the class the artifact declares AND the class this build recorded, " +
+                "so an operator can tell a substitution from a legitimately changed descriptor. It said: $message"
+        )
+        assertTrue(
+            message.contains(BACKEND_PUBLISH_HINT),
+            "The refusal must name the republish command for the benign cause. It said: $message"
+        )
+
+        // The point of the finding, asserted observationally: NOTHING from the rogue provider ran.
+        // `tamperCodeRan` is written by the class's static initialiser and by its constructor, and is
+        // never reset, so an empty list here means the class was not initialised in this JVM at all --
+        // the descriptor was compared as text before any classloader was given the jar.
+        assertTrue(
+            tamperCodeRan.isEmpty(),
+            "The rogue provider's own code ran at: ${tamperCodeRan.joinToString()}. The descriptor must " +
+                "be compared before the artifact reaches ServiceLoader, or the static initialiser has " +
+                "already executed by the time anything can object."
+        )
+        assertEquals(
+            0,
+            recorderFor(TamperProvider::class.java).constructions.get() +
+                recorderFor(TamperProvider::class.java).inits.get() +
+                recorderFor(TamperProvider::class.java).handles.get(),
+            "The rogue provider must not have been constructed, initialized or dispatched to"
+        )
+        assertEquals(
+            0,
+            recorderFor(BookmarkModuleProvider::class.java).handles.get(),
+            "A refused mount must not fall back to some other provider either"
+        )
+    }
+
+    @Test
+    @DisplayName("Trust: the mount's own provider-identity gate rejects a class the manifest does not record")
+    fun theMountRejectsAProviderTheManifestDoesNotRecord() {
+        // The SECOND gate, tested on its own. `ModuleMount.verifyProviderIdentity` runs after
+        // `ServiceLoader` has selected by `routePrefix` and before `ModuleHandler.init`, and it exists
+        // because selection is by a value the provider itself supplies -- exactly what QA exploited.
+        //
+        // Reached reflectively, and that is a statement about the design rather than a convenience: on
+        // every public mount path the artifact-level descriptor comparison fires FIRST, because both
+        // checks read one trust record, so a mismatch cannot be presented to this gate through
+        // `ringHandler` at all. That ordering is the property [aRogueProviderIsRefusedBeforeItsClassIsLoaded]
+        // asserts. What is asserted here is that the gate is real and independent: it would refuse the
+        // mount even if the artifact-level check were bypassed, removed, or reached through a future
+        // artifact source that does not validate.
+        val mountType = Class.forName("metabase.compat.ModuleMount")
+        val mount = mountType.getDeclaredConstructor(String::class.java)
+            .apply { isAccessible = true }
+            .newInstance(BOOKMARK_PREFIX)
+        val verify = mountType
+            .getDeclaredMethod("verifyProviderIdentity", ModuleHandler::class.java, java.net.URL::class.java)
+            .apply { isAccessible = true }
+
+        // The trust record names one provider; the instance offered is a different class that claims
+        // the same prefix. No artifact is involved, so nothing here depends on the locator.
+        ModuleTrustAnchor.trustLiterally(
+            BOOKMARK_MANIFEST_KEY,
+            TRUSTWORTHY_LOOKING_DIGEST,
+            listOf(BookmarkModuleProvider::class.java.name),
+        )
+        val artifactUrl = java.net.URI.create("file:///nonexistent/bookmarks-substituted.jar").toURL()
+
+        val rejected = assertFailsWith<java.lang.reflect.InvocationTargetException> {
+            verify.invoke(mount, RivalBookmarkModuleProvider(), artifactUrl)
+        }.targetException
+        assertTrue(
+            rejected is ModuleArtifactUntrustedException,
+            "The gate must refuse with ModuleArtifactUntrustedException so both layers read alike, " +
+                "got ${rejected.javaClass.name}"
+        )
+        val message = rejected.message.orEmpty()
+        assertTrue(
+            message.contains(RivalBookmarkModuleProvider::class.java.name),
+            "The message must name the provider that was selected. It said: $message"
+        )
+        assertTrue(
+            message.contains(BookmarkModuleProvider::class.java.name),
+            "The message must name the provider the manifest records. It said: $message"
+        )
+        assertTrue(
+            message.contains("NOT BEEN INITIALIZED"),
+            "The message must state that the refusal precedes ModuleHandler.init. It said: $message"
+        )
+        assertTrue(
+            message.contains(artifactUrl.toString()),
+            "The message must name the artifact the provider came from. It said: $message"
+        )
+
+        // And the positive direction, so the gate is not merely "always throws": the provider the
+        // record names passes, and passing does not initialize anything either.
+        verify.invoke(mount, BookmarkModuleProvider(), artifactUrl)
+        assertEquals(
+            0,
+            recorderFor(BookmarkModuleProvider::class.java).inits.get(),
+            "verifyProviderIdentity must not initialize the module it accepts"
         )
     }
 
@@ -3080,9 +3253,29 @@ class RingEntryPointTest {
      * interface rather than a hand-written class because that interface is not on this module's
      * COMPILE classpath -- only its test runtime one -- and a proxy is what lets the assertion be
      * made against the real var rather than against a stub of it.
+     *
+     * ## Only the dispatch thread's increments are recorded, and that is a correctness requirement
+     *
+     * `set-reporter!` replaces the reporter for the whole JVM, so while it is installed this proxy
+     * sees every counter EVERY thread reports -- including the retained runtime's own background
+     * work. That is not hypothetical: a MySQL-leg run of this suite recorded
+     * `:metabase-mq/queue-poll-results`, incremented by the queue poller's own loop
+     * (`src/metabase/mq/queue/polling.clj:176`), inside the window of a case asserting that the
+     * boundary counts NOTHING -- so the case failed on another subsystem's timing rather than on
+     * anything the boundary did. The same noise would corrupt the positive case, which asserts the
+     * recorded list equals exactly one metric.
+     *
+     * Scoping to the thread that called this function is exact rather than approximate, because
+     * dispatch through the boundary is synchronous on the caller's thread by construction: AAP
+     * §0.7.3 forbids an executor, async servlet, future or pool between the Ring handler and the
+     * module, since the acting principal lives in a thread-local Clojure binding. An increment
+     * arriving on another thread therefore cannot be the boundary's, and the assertions keep their
+     * full strength -- any counter the boundary itself touches still lands here, whatever its name.
+     * It also removes a data race: [counted] is a plain list, and only one thread now appends to it.
      */
     private fun recordedCounterMetrics(body: () -> Unit): List<Any?> {
         val counted = mutableListOf<Any?>()
+        val dispatchThread = Thread.currentThread()
         // The interface is taken from the protocol map's own `:on-interface` rather than by name:
         // Clojure GENERATES it when the namespace loads, into its dynamic classloader, so
         // `Class.forName` from this class cannot see it (verified -- it fails with
@@ -3096,7 +3289,9 @@ class RingEntryPointTest {
             reporterInterface.classLoader,
             arrayOf(reporterInterface),
         ) { _, method, arguments ->
-            if (method.name == INC_INTERFACE_METHOD) {
+            // Thread-scoped on purpose -- see the note above. `body()` runs on this thread and the
+            // boundary never leaves it, so anything reported from elsewhere is another subsystem's.
+            if (method.name == INC_INTERFACE_METHOD && Thread.currentThread() === dispatchThread) {
                 counted += arguments?.firstOrNull()
             }
             null
@@ -3614,8 +3809,39 @@ class RingEntryPointTest {
     // recorders, that the assertions read.
     // =============================================================================================
 
-    /** Writes a descriptor jar naming [providers], in order, and points `maven.repo.local` at it. */
+    /**
+     * Writes a descriptor jar naming [providers], points `maven.repo.local` at it, and TRUSTS it.
+     *
+     * Trusting it is required, not convenient. Since QA finding S7-1 the locator refuses any artifact
+     * whose SHA-256 is not the one `metabase/compat/module-digests.properties` records, and that
+     * recorded digest belongs to the real shaded bookmarks jar -- which this module neither depends on
+     * nor may depend on (AAP 0.4.1). Every artifact this class writes is a descriptor-only jar built
+     * seconds earlier, so without an override no test here could mount anything.
+     *
+     * The override describes exactly what was written and nothing more: the digest is computed by
+     * `ModuleTrustAnchor.trust` from the bytes on disk, and the trusted provider list is the class
+     * names this call put in the descriptor, in order. So an artifact naming a class the descriptor
+     * does not name is still refused -- which is what [aRogueProviderIsRefusedBeforeItsClassIsLoaded]
+     * relies on -- and the multi-provider fixtures (the ambiguity and keyed-discovery cases) are
+     * trusted for the providers they legitimately declare rather than being refused a layer too early,
+     * which would test the wrong thing.
+     *
+     * @return the jar written, so a test can stage a digest or descriptor mismatch against it.
+     */
     private fun installModuleArtifact(vararg providers: Class<*>): Path {
+        val providerNames = providers.map { provider -> provider.name }
+        val jar = writeModuleArtifact(providerNames)
+        ModuleTrustAnchor.trust(BOOKMARK_MANIFEST_KEY, jar, providerNames)
+        return jar
+    }
+
+    /**
+     * Writes the artifact into a fresh repository WITHOUT installing trust for it.
+     *
+     * For the two refusal cases, where the trust record is then stated deliberately: an artifact whose
+     * descriptor names a provider this build never recorded.
+     */
+    private fun writeModuleArtifact(providerClassNames: List<String>): Path {
         val repository = freshRepository()
         val group = moduleCoordinate[0]
         val artifact = moduleCoordinate[1]
@@ -3625,9 +3851,15 @@ class RingEntryPointTest {
         group.split('.').forEach { segment -> directory = directory.resolve(segment) }
         val jar = directory.resolve(artifact).resolve(version).resolve("$artifact-$version.jar")
         Files.createDirectories(jar.parent)
-        writeProviderDescriptorJar(jar, providers.map { provider -> provider.name })
-        return repository
+        writeProviderDescriptorJar(jar, providerClassNames)
+        return jar
     }
+
+    /** Lower-case hex SHA-256 of [file], computed here so a test states a real digest. */
+    private fun sha256Hex(file: Path): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(Files.readAllBytes(file))
+            .joinToString("") { byte -> "%02x".format(byte) }
 
     /**
      * Points `maven.repo.local` at an EMPTY repository: the coordinate is registered and no jar
@@ -4043,6 +4275,15 @@ class RingEntryPointTest {
         const val MODULES_PROPERTIES_RESOURCE = "metabase/compat/modules.properties"
         const val COORDINATE_PART_COUNT = 3
         const val BACKEND_PUBLISH_HINT = "bb backend-publish"
+
+        /**
+         * A well-formed digest for the reflective gate test, which never touches an artifact.
+         *
+         * `trustLiterally` requires a digest to build a record; this one is syntactically a SHA-256 and
+         * is deliberately not the digest of anything, because the gate under test does not read bytes.
+         */
+        const val TRUSTWORTHY_LOOKING_DIGEST =
+            "0000000000000000000000000000000000000000000000000000000000000000"
         val SERVICE_DESCRIPTOR_ENTRY = "META-INF/services/" + ModuleHandler::class.java.name
 
         /** The host's own enums, as the keyword values the document must carry. */
@@ -4072,6 +4313,20 @@ class RingEntryPointTest {
         /** A provider was instantiated, which happens only when `ServiceLoader` actually ran. */
         fun noteConstruction(type: Class<*>) {
             recorderFor(type).constructions.incrementAndGet()
+        }
+
+        /**
+         * Every place [TamperProvider]'s own code ran, in order.
+         *
+         * A one-way latch, deliberately NEVER reset -- not even in `@BeforeEach`. Class initialisation
+         * happens once per JVM, so a reset would let a later assertion of "this never ran" pass on the
+         * strength of the reset rather than on the strength of the control, which is the exact false
+         * negative this list exists to prevent.
+         */
+        val tamperCodeRan: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+        fun noteTamperCodeRan(site: String) {
+            tamperCodeRan.add(site)
         }
 
         /** `init` -- recorded with the capabilities and the context classloader it was given. */

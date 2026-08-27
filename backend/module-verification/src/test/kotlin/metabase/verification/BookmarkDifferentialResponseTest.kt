@@ -380,6 +380,29 @@ class BookmarkDifferentialResponseTest {
         const val GZIP_MAGIC_SECOND = 0x8b
 
         /**
+         * The security header Region 18 is about, and the one header [allowListedHeaders] cannot admit.
+         *
+         * `add-security-headers` sets it on every response, and its value carries a `'nonce-...'`
+         * token generated FRESH per request (`src/metabase/server/middleware/security.clj:27-33,594`),
+         * so an ordinary cross-leg equality on it would compare two random strings. That is why QA
+         * P6-1 -- a module-reported 4xx keeping a nonce the retained leg's 4xx does not have -- was
+         * invisible to every other scenario in this file, and why Region 18 compares it explicitly
+         * with the nonce masked instead of admitting it to the allow-list.
+         */
+        const val SECURITY_POLICY_HEADER = "content-security-policy"
+
+        /**
+         * The nonce token inside that header, and the placeholder it is replaced with.
+         *
+         * `(format "'nonce-%s'" nonce)` is how the policy embeds it
+         * (`src/metabase/server/middleware/security.clj:249-250,279-280`), so the pattern matches the
+         * whole quoted token: whether one is present is what Region 18 asserts, and masking the value
+         * is what lets the rest of the policy be compared for equality.
+         */
+        val SECURITY_POLICY_NONCE = Regex("'nonce-[^']*'")
+        const val SECURITY_POLICY_NONCE_TOKEN = "'nonce-<masked>'"
+
+        /**
          * The gzip scenario's fixture: twelve rows, each carrying [COMPRESSIBLE_DESCRIPTION].
          *
          * Twelve rather than the thousand the performance measurement used, because the assertion here
@@ -474,6 +497,19 @@ class BookmarkDifferentialResponseTest {
          * the case that uses it runs in an EMPTY fixture.
          */
         const val ABSENT_ITEM_ID = 999_999L
+
+        /**
+         * The maximum JSON nesting depth the HOST accepts, which is the ceiling the module matches.
+         *
+         * Jackson 2.21.5's `StreamReadConstraints` default, reached through Cheshire in
+         * `mw.json/wrap-json-body` (`src/metabase/server/middleware/json.clj:93-103`). QA P5-2: the
+         * module carries Jackson 3.1.4, whose default is 500, so a body between the two was accepted
+         * by the host and then refused by the module; `config/JacksonConfig.kt` raises the module's
+         * limit to this number. Depths BELOW it are rows of [putOrderingAgreesAtEveryNestingDepth];
+         * a body nested this deep exceeds it -- the outer object counts as one level -- and is the
+         * subject of [hostRefusesADeeperBodyThanItsOwnLimitBeforeEitherLegIsEntered].
+         */
+        const val HOST_MAX_NESTING_DEPTH = 1000
 
         /** The host's terminal 404 body (`src/metabase/api_routes/routes.clj:151-156`). */
         const val ENDPOINT_MISSING_BODY = "API endpoint does not exist."
@@ -737,6 +773,15 @@ class BookmarkDifferentialResponseTest {
     private val bodyKey: Any by lazy { ClojureRuntime.keyword(null, "body") }
     private val statusKey: Any by lazy { ClojureRuntime.keyword(null, "status") }
     private val userIdKey: Any by lazy { ClojureRuntime.keyword(null, "user_id") }
+
+    /**
+     * `:item_id`, for reading back the value an accepted `PUT /ordering` actually STORED.
+     *
+     * `bookmark_ordering.item_id` is the one column whose value a response cannot show: a 204 carries
+     * no body, so [putOrderingAgreesOnEveryAcceptedItemIdForm] would be satisfied by a leg that
+     * decoded `1e3` to something other than `1000`.
+     */
+    private val itemIdKey: Any by lazy { ClojureRuntime.keyword(null, "item_id") }
     private val tokenScopesKey: Any by lazy { ClojureRuntime.keyword(null, TOKEN_SCOPES_KEY_NAME) }
 
     // Region 17's keywords: the next.jdbc connectable key, and the three Toucan ex-data keys whose
@@ -1172,6 +1217,66 @@ class BookmarkDifferentialResponseTest {
             )
         }
         return capture(leg, inner, responses.single())
+    }
+
+    /**
+     * Drive one request through one leg and return the failure that escaped the WHOLE composed stack.
+     *
+     * The counterpart to [dispatch], for the single outcome [dispatch] deliberately refuses to fold
+     * into a response: a throw no middleware converts. `mw.json/wrap-json-body` sits further OUT in
+     * the onion than `mw.exceptions/catch-uncaught-exceptions`
+     * (`src/metabase/server/handler.clj:82-89`), so a body the HOST's own parser refuses escapes
+     * `make-handler` unconverted, and the status a client sees for it is written by the servlet
+     * adapter above -- which this harness does not compose. Comparing the escaping failure leg to leg
+     * is what that case has instead of a response, and it is a real comparison: the two stacks differ
+     * only in the mounted leaf, so an identical escape with no leaf activity on either side is the
+     * assertion that the host refused and neither implementation was entered.
+     *
+     * Fails the test if the stack answered rather than threw, or if the mounted handler was reached:
+     * either would mean the case is no longer measuring a refusal that happens above the route map.
+     */
+    private fun escapingRefusal(leg: Leg, request: Any): Throwable {
+        val inner = InnerRecord()
+        val answered = mutableListOf<Any?>()
+        val raised = mutableListOf<Any?>()
+        currentInner.set(inner)
+        val escaped: Throwable? = try {
+            stackFor(leg).invoke(
+                request,
+                object : AFn() {
+                    override fun invoke(response: Any?): Any? {
+                        answered.add(response)
+                        return response
+                    }
+                },
+                object : AFn() {
+                    override fun invoke(throwable: Any?): Any? {
+                        raised.add(throwable)
+                        return throwable
+                    }
+                },
+            )
+            null
+        } catch (throwable: Throwable) {
+            throwable
+        } finally {
+            currentInner.remove()
+        }
+        if (escaped == null) {
+            val outcome = when {
+                answered.isNotEmpty() -> "responded ${render(answered.first())}"
+                raised.isNotEmpty() -> "raised ${render(raised.first())}"
+                else -> "neither responded nor raised"
+            }
+            fail("The ${leg.label} leg $outcome; this case exists for a refusal that escapes the stack.")
+        }
+        if (inner.responses.isNotEmpty() || inner.raised.isNotEmpty()) {
+            fail(
+                "The ${leg.label} leg's mounted handler was entered before the refusal, so the host " +
+                    "did not refuse the request above the route map as this case requires.",
+            )
+        }
+        return escaped
     }
 
     private fun capture(leg: Leg, inner: InnerRecord, response: Any?): Capture {
@@ -2672,6 +2777,235 @@ class BookmarkDifferentialResponseTest {
         }
 
     /**
+     * Every JSON nesting depth a client can reach, compared leg to leg.
+     *
+     * QA P5-2, and two independent limits meet on it. The host parses the body before the route map
+     * with Jackson 2.21.5 through Cheshire (`src/metabase/server/middleware/json.clj:93-103`), whose
+     * maximum nesting depth is 1000; Jackson 3.1.4, which the module carries, defaults to 500. A body
+     * between the two was accepted by the host, handed on, and then refused by the module -- with a
+     * body claiming a key was missing that was not. `config/JacksonConfig.kt` raises the module's
+     * limit to the host's; these rows are the measurement.
+     *
+     * ## The depths, and why each one is here
+     *
+     * Measured on a running retained instance: 499, 500 and 999 all answer 204, 999 with an invalid
+     * entry answers the ordinary validation 400, and 1000 is refused by the HOST -- an empty 500 --
+     * before any handler is reached. The first four are the rows here. 499 is the control that passed
+     * before the fix, 500 is the first depth that failed, 999 is the deepest a client can get through
+     * the host, and the invalid-entry row is the one that proves the diagnostic re-read reaches the
+     * value at that depth as well.
+     *
+     * ## Where depth 1000 is asserted instead, and why it cannot be a row here
+     *
+     * [hostRefusesADeeperBodyThanItsOwnLimitBeforeEitherLegIsEntered] carries it, because at that
+     * depth there is no response to compare. The host's own parser throws while reading the body, and
+     * `mw.json/wrap-json-body` sits further OUT in the onion than
+     * `mw.exceptions/catch-uncaught-exceptions` (`src/metabase/server/handler.clj:82-89`, whose list
+     * is entered bottom-to-top), so no Ring middleware converts that throw: it escapes `make-handler`
+     * unconverted and the empty 500 a client receives is written by the servlet adapter above it,
+     * which this harness does not compose. The comparable outcome there is the escaping refusal
+     * itself, which is what that test compares.
+     *
+     * ## The one thing this leg exercises that no unit test can
+     *
+     * The nesting is on an IGNORED member, so `orderings` stays valid and only the parser can refuse
+     * the request -- but on this path the module is not handed the client's bytes. `wrap-json-body`
+     * parses them and compat re-encodes the parsed value, and Cheshire's writer recurses once per
+     * level: at depth 999 that needs more stack than a JVM thread has by default, which is why the
+     * ported leg answered a sanitized 500 there before
+     * `backend/clojure-compat/src/main/kotlin/metabase/compat/RingTypes.kt` gained its deep-stack
+     * recovery. These rows run through that seam on the test worker's own thread, so a regression in
+     * either half -- the parser limit or the re-encode -- fails here.
+     */
+    @TestFactory
+    @DisplayName("PUT /api/bookmark/ordering: every JSON nesting depth, compared by equality")
+    fun putOrderingAgreesAtEveryNestingDepth(): List<DynamicNode> =
+        listOf(
+            Triple("nesting 499, below Jackson 3's old default", deeplyNestedBody(499, "[]"), NO_CONTENT),
+            Triple("nesting 500, Jackson 3's old default", deeplyNestedBody(500, "[]"), NO_CONTENT),
+            Triple("nesting 999, the deepest the host hands on", deeplyNestedBody(999, "[]"), NO_CONTENT),
+            Triple(
+                "nesting 999 with an invalid entry",
+                deeplyNestedBody(999, """[{"type":"card","item_id":1.5}]"""),
+                BAD_REQUEST,
+            ),
+        ).map { (label, body, expected) ->
+            DynamicTest.dynamicTest(label) {
+                val normalized = Leg.entries.map { leg ->
+                    withListFixture(emptyList()) {
+                        exact(dispatch(leg, request("put", URI_ORDERING, rastaToken, body)))
+                    }
+                }
+                compare("PUT $URI_ORDERING ($label)", expected, normalized[0], normalized[1])
+            }
+        }
+
+    /**
+     * Depth 1000: the HOST refuses the body, identically for both legs, before either is entered.
+     *
+     * QA P5-2's ceiling case. [HOST_MAX_NESTING_DEPTH] arrays inside the request object is 1001 levels,
+     * one past what Jackson 2.21.5 allows, so `parse*` throws a `StreamConstraintsException` inside
+     * `mw.json/wrap-json-body` while reading the bytes. That middleware is further OUT in the onion
+     * than `mw.exceptions/catch-uncaught-exceptions` (`src/metabase/server/handler.clj:82-89`), so the
+     * throw escapes `make-handler` unconverted; the empty 500 a client sees for it -- measured on a
+     * running retained instance -- is written by the servlet adapter this harness does not compose.
+     * The escaping refusal is therefore the outcome, and [escapingRefusal] is what captures it.
+     *
+     * ## What is asserted, which is the property the P5-2 fix could have broken
+     *
+     * `config/JacksonConfig.kt` raises the MODULE's `maxNestingDepth` from Jackson 3's default of 500
+     * to the host's 1000. Raising it too FAR would be invisible in a status, because the module would
+     * simply never be handed a body this deep -- so what is asserted here is where the refusal
+     * happens: the same failure class with the same message escapes both legs, and the probe recorded
+     * no activity at either mounted handler. A module whose ceiling had been left at 500 is caught by
+     * the 500 and 999 rows of [putOrderingAgreesAtEveryNestingDepth] instead; together the two cover
+     * the interval from below Jackson 3's old default to past the host's own.
+     *
+     * No fixture wraps this, and deliberately: neither implementation is entered, so there is nothing
+     * a leg could have written, and the leaf-activity assertion states that directly rather than
+     * inferring it from a row count.
+     */
+    @Test
+    @DisplayName("PUT /api/bookmark/ordering: a body deeper than the host allows never reaches either leg")
+    fun hostRefusesADeeperBodyThanItsOwnLimitBeforeEitherLegIsEntered() {
+        val body = deeplyNestedBody(HOST_MAX_NESTING_DEPTH, "[]")
+        val refusals = Leg.entries.associateWith { leg ->
+            escapingRefusal(leg, request("put", URI_ORDERING, rastaToken, body))
+        }
+        val retained = refusals.getValue(Leg.RETAINED)
+        val ported = refusals.getValue(Leg.PORTED)
+        assertEquals(
+            retained.javaClass.name,
+            ported.javaClass.name,
+            "The two legs were refused by different failures, so the refusal is no longer the host's.",
+        )
+        assertEquals(
+            retained.message,
+            ported.message,
+            "The two legs were refused with different messages, so the refusal is no longer the host's.",
+        )
+        assertTrue(
+            retained.javaClass.name.endsWith("StreamConstraintsException"),
+            "The refusal is ${retained.javaClass.name}: expected the host's JSON parser to refuse the " +
+                "depth, not something else to fail while handling it.",
+        )
+        val message = retained.message ?: fail("The host's nesting refusal carried no message.")
+        assertTrue(
+            message.contains("nesting depth") && message.contains("$HOST_MAX_NESTING_DEPTH"),
+            "The refusal message is \"$message\": expected the host's nesting limit of " +
+                "$HOST_MAX_NESTING_DEPTH, which is the ceiling `config/JacksonConfig.kt` matches.",
+        )
+    }
+
+    /**
+     * A `PUT /ordering` body with an undeclared member nested [depth] arrays deep.
+     *
+     * The nesting hangs off a member the schema ignores, so the depth is the only thing under test.
+     * Built with a `StringBuilder` because these bodies reach two thousand brackets.
+     *
+     * @param depth how many arrays to nest the ignored member inside.
+     * @param orderings the `orderings` value as JSON source text.
+     */
+    private fun deeplyNestedBody(depth: Int, orderings: String): String {
+        val builder = StringBuilder(2 * depth + orderings.length + 32)
+        builder.append("{\"orderings\":").append(orderings).append(",\"junk\":")
+        repeat(depth) { builder.append('[') }
+        builder.append('1')
+        repeat(depth) { builder.append(']') }
+        return builder.append('}').toString()
+    }
+
+    /**
+     * Every integral `item_id` form the retained decoder ACCEPTS: same 204, and the same row written.
+     *
+     * QA P5-1. `ms/PositiveInt` is `[:int {:min 1}]`, and `[:int]`'s DECODER runs before its
+     * validator: `mt/json-transformer` maps it to `-number->long` (`malli/transform.cljc:99-103`),
+     * composed into the endpoint's decode transformer at `src/metabase/api/macros.clj:305-319`, which
+     * rewrites any number equal to its own `Math/round` into that `Long`. So every form below is an
+     * integer to the retained schema, and the retained leg stores the rewritten value -- measured as
+     * 204 for all seven on a running retained instance.
+     *
+     * ## Why these seven are not rows of the equality factory below
+     *
+     * A 204 carries no body. Comparing responses would therefore pass for a leg that accepted `1e3`
+     * and wrote `1`, or `999`, or nothing at all -- which is precisely the failure mode a decoder
+     * introduces. Each leg's row is read back from `bookmark_ordering` inside its own fixture
+     * transaction, by `(user_id, item_id)`, and the count of the user's ordering rows is asserted as
+     * well so that a leg writing an EXTRA row fails here rather than in whatever later case first
+     * reads the ordering. The response comparison is kept on top of that, so acceptance parity and
+     * storage parity are both asserted rather than one standing in for the other.
+     *
+     * ## The seam, stated because two of these rows cannot survive it
+     *
+     * `wrap-json-body` parses the body before the route map and compat re-encodes the parsed value
+     * (`src/metabase/server/middleware/json.clj`, `RingTypes.reEncodedBody`), so the module never sees
+     * `1e3`: it sees Cheshire's rendering of the `Double`, which is `1000.0`. Both legs are fed the
+     * CLIENT's bytes here, so each spelling is still its own row -- the row is the client's contract,
+     * and whether the form reaches the module intact is the host's business, not the caller's.
+     */
+    @TestFactory
+    @DisplayName("PUT /api/bookmark/ordering: every accepted integral `item_id` form, response and stored row")
+    fun putOrderingAgreesOnEveryAcceptedItemIdForm(): List<DynamicNode> =
+        listOf(
+            Triple("an exponent `item_id`", "1e3", 1000L),
+            Triple("an exponent `item_id`, upper-case E", "1E3", 1000L),
+            Triple("an exponent `item_id`, explicit plus", "1e+3", 1000L),
+            Triple("an `item_id` with a zero fraction", "1000.0", 1000L),
+            Triple("an `item_id` of 1.0", "1.0", 1L),
+            Triple("an `item_id` whose exponent cancels its fraction", "0.0000001e7", 1L),
+            // The tail is already gone by the time any decoder sees the value, because Cheshire and
+            // Jackson both parse a JSON float into a `Double`. Reading it as a `BigDecimal` would see
+            // a fraction and answer 400, which is why the module reads it as a `Double`.
+            Triple("an `item_id` beyond Double's precision", "1.00000000000000001", 1L),
+        ).map { (label, literal, expectedItemId) ->
+            DynamicTest.dynamicTest(label) {
+                val body = """{"orderings":[{"type":"card","item_id":$literal}]}"""
+                val normalized = Leg.entries.map { leg ->
+                    withListFixture(emptyList()) {
+                        val capture = dispatch(leg, request("put", URI_ORDERING, rastaToken, body))
+                        assertEquals(
+                            1L,
+                            orderingRowCount(expectedItemId),
+                            "${leg.label}: `item_id: $literal` must be stored as $expectedItemId -- the " +
+                                "value the retained `[:int]` decoder produces, not the `Double` the " +
+                                "parser produced and not a truncation of it.",
+                        )
+                        assertEquals(
+                            1L,
+                            orderingRowCount(null),
+                            "${leg.label}: exactly one ordering row, so a leg that also wrote a row " +
+                                "under some other id fails here.",
+                        )
+                        exact(capture)
+                    }
+                }
+                compare("PUT $URI_ORDERING ($label)", NO_CONTENT, normalized[0], normalized[1])
+            }
+        }
+
+    /**
+     * The acting user's `bookmark_ordering` row count, inside the ambient fixture transaction.
+     *
+     * The counterpart of [ownedRowCounts], and deliberately not the same function: that one reads
+     * OUTSIDE any transaction, because its job is to notice a fixture that committed. This one reads
+     * inside, because its job is to see what the request under test just wrote and then let the
+     * fixture roll it back. `AppDbDataSource` joins the ambient connection
+     * (`backend/clojure-compat/src/main/kotlin/metabase/compat/AppDbDataSource.kt:265-267`), so both
+     * legs' writes are visible here whichever implementation produced them.
+     *
+     * @param itemId the id to restrict to, or `null` to count every ordering row for the user.
+     */
+    private fun orderingRowCount(itemId: Long?): Long {
+        val model: Any = ClojureRuntime.keyword("model", "BookmarkOrdering")
+        val count: Any? = if (itemId == null) {
+            countFn.invoke(model, userIdKey, rastaId)
+        } else {
+            countFn.invoke(model, userIdKey, rastaId, itemIdKey, itemId)
+        }
+        return requireInteger(count, "the acting user's bookmark_ordering row count")
+    }
+
+    /**
      * Every `PUT /ordering` body the two implementations answer, compared by EQUALITY.
      *
      * Every row is a measured baseline from `backend/bookmarks/PARITY.md` 10.6, including the ones
@@ -2687,6 +3021,14 @@ class BookmarkDifferentialResponseTest {
      * `specific-errors` and every value in it to equality. A row that only agreed on its humanized
      * message would fail here, which is the point of folding these ten in rather than keeping a
      * message-only assertion for them.
+     *
+     * The fifteen `item_id` lexical rows are QA P5-1, and they measure two things one factory can
+     * hold together because both are decided by the same retained decoder: which forms are ACCEPTED
+     * (an integral value in exponent or fraction form, stored decoded -- seven rows answering 204),
+     * and how a form the decoder rewrites is REPORTED (`-1e3` as `-1000`, the string `"-5"` as `-5`
+     * -- eight rows answering 400 whose full body, humanized clause included, must match). The
+     * one family that CANNOT be asserted for equality is the non-finite pair, and it is pinned as a
+     * measured deviation in [putOrderingDeviationsAreExactlyWhatParityRecords] rather than omitted.
      */
     @TestFactory
     @DisplayName("PUT /api/bookmark/ordering: every measured validation body, compared by equality")
@@ -2713,6 +3055,52 @@ class BookmarkDifferentialResponseTest {
                 BAD_REQUEST,
             ),
             Triple("a string `item_id`, coerced", """{"orderings":[{"type":"card","item_id":"12"}]}""", NO_CONTENT),
+            // ------------------------------------------------------------------------------------
+            // QA P5-1: `[:int]` DECODES before it validates, so an integral value written in
+            // floating-point form is ACCEPTED and stored decoded, and a value the decoder rewrites is
+            // REPORTED in its rewritten form. `mt/json-transformer`'s `-number->long`
+            // (`malli/transform.cljc:99-103`) composed at `src/metabase/api/macros.clj:305-319`;
+            // every status and every `received:` clause below was measured on a running retained
+            // instance before it was written here.
+            //
+            // The rows here are the eight the decoder LEAVES ALONE, so both legs answer 400 and the
+            // whole body -- humanized clause included -- must be identical. The seven forms the
+            // decoder rewrites answer 204, where a response comparison alone would be satisfied by a
+            // leg that decoded to the wrong number, so they live in
+            // [putOrderingAgreesOnEveryAcceptedItemIdForm], which reads the row back.
+            // ------------------------------------------------------------------------------------
+            Triple(
+                "an `item_id` outside Long, in exponent form",
+                """{"orderings":[{"type":"card","item_id":1e19}]}""",
+                BAD_REQUEST,
+            ),
+            Triple(
+                "a negative exponent `item_id`",
+                """{"orderings":[{"type":"card","item_id":-1e3}]}""",
+                BAD_REQUEST,
+            ),
+            Triple("a zero exponent `item_id`", """{"orderings":[{"type":"card","item_id":0e0}]}""", BAD_REQUEST),
+            Triple(
+                "an `item_id` too small to be non-zero",
+                """{"orderings":[{"type":"card","item_id":1e-400}]}""",
+                BAD_REQUEST,
+            ),
+            Triple(
+                "a negative string `item_id`",
+                """{"orderings":[{"type":"card","item_id":"-5"}]}""",
+                BAD_REQUEST,
+            ),
+            Triple("a zero string `item_id`", """{"orderings":[{"type":"card","item_id":"0"}]}""", BAD_REQUEST),
+            Triple(
+                "a non-numeric string `item_id`",
+                """{"orderings":[{"type":"card","item_id":"abc"}]}""",
+                BAD_REQUEST,
+            ),
+            Triple(
+                "a fractional string `item_id`",
+                """{"orderings":[{"type":"card","item_id":"1.5"}]}""",
+                BAD_REQUEST,
+            ),
             Triple(
                 "an undeclared key, dropped",
                 """{"orderings":[{"type":"card","item_id":1,"junk":2}]}""",
@@ -2759,9 +3147,15 @@ class BookmarkDifferentialResponseTest {
      * [putOrderingAgreesOnEveryMeasuredIdenticalCase]. Leaving them pinned as differences after
      * closing them would have been the worst of both -- a green suite asserting the divergence it had
      * just removed.
+     *
+     * The two non-finite `item_id` rows are the same kind of entry for a divergence the module cannot
+     * close from inside itself: the host's own re-encode destroys the distinction the retained
+     * humanizer prints, and each case says exactly where and why. They are measured, not inherited --
+     * `PARITY.md` is outside the file set this change may write to, so the measurement and the
+     * reasoning live here and in the group's resolution report rather than in that document.
      */
     @TestFactory
-    @DisplayName("PUT /api/bookmark/ordering: the form-encoded cases PARITY 10.11 records, on both sides")
+    @DisplayName("PUT /api/bookmark/ordering: the recorded deviations, pinned on both sides")
     fun putOrderingDeviationsAreExactlyWhatParityRecords(): List<DynamicNode> =
         putOrderingDeviationCases.map { case ->
             DynamicTest.dynamicTest(case.label) {
@@ -2869,6 +3263,34 @@ class BookmarkDifferentialResponseTest {
             // is why one pinned case would not have covered this one.
             retainedMessage = "invalid type, received: \"\"",
             portedMessage = "missing required key, received: nil",
+        ),
+        DeviationCase(
+            label = "a non-finite `item_id`, which the host's re-encode makes unobservable (QA P5-1)",
+            body = """{"orderings":[{"type":"card","item_id":1e400}]}""",
+            path = listOf("orderings", "0", "item_id"),
+            // The retained handler receives the PARSED value, a `Double` infinity, and `pr-str` spells
+            // it `##Inf`. The module receives BYTES, and the bytes it receives are not the client's:
+            // `wrap-json-body` parses `1e400` into that same infinity and compat re-encodes it with the
+            // host's own Cheshire, whose `QUOTE_NON_NUMERIC_NUMBERS` renders a non-finite `Double` as
+            // the JSON STRING `"Infinity"` -- verified against cheshire 6.2.0 and jackson 2.21.5. So
+            // the module is handed a string, indistinguishable from a client that sent one, and reports
+            // it as the string it is. Closing this would mean either emitting non-standard JSON at the
+            // seam or mapping three specific strings to numbers, and the second would BREAK the
+            // genuine-string rows that agree today (`item_id: "Infinity"` is measured identical on both
+            // legs). Both sides are pinned instead: the status, the envelope and the `errors` map are
+            // still compared for equality, and only this one diagnostic clause differs.
+            retainedMessage = "value must be an integer greater than zero., received: ##Inf",
+            portedMessage = "value must be an integer greater than zero., received: \"Infinity\"",
+        ),
+        DeviationCase(
+            label = "a negative non-finite `item_id`, the same seam in the other direction (QA P5-1)",
+            body = """{"orderings":[{"type":"card","item_id":-1e400}]}""",
+            path = listOf("orderings", "0", "item_id"),
+            // Both spellings are pinned because they are produced by different branches of `pr-str` and
+            // of Cheshire's non-numeric handling; a leg that got one right and the other wrong would
+            // pass a single-row assertion.
+            retainedMessage = "value must be an integer greater than zero., received: ##-Inf",
+            portedMessage = "value must be an integer greater than zero., received: \"-Infinity\"",
         ),
         DeviationCase(
             label = "a form-encoded body with NO `orderings` field -- the control, identical on both legs",
@@ -4020,5 +4442,149 @@ class BookmarkDifferentialResponseTest {
             }
         }
         return "Diagnostics: factory=$factoryName; loggerConfig[$configDescription]."
+    }
+
+    // ==============================================================================================
+    // Region 18 -- Content-Security-Policy: the nonce, per outcome (QA P6-1)
+    // ==============================================================================================
+
+    /**
+     * One outcome, and whether its `Content-Security-Policy` is supposed to carry a nonce.
+     *
+     * @param capture produces the response for one leg, inside whatever fixture the outcome needs.
+     *   A lambda rather than a request, because the 403 and the 404 need a target fixture and the
+     *   others do not.
+     */
+    private class PolicyCase(
+        val label: String,
+        val expectedStatus: Long,
+        /** True where the policy must carry a `'nonce-...'` token, false where it must not. */
+        val nonced: Boolean,
+        val capture: (Leg) -> Capture,
+    )
+
+    /**
+     * The nonce in `Content-Security-Policy`, per outcome, compared leg to leg.
+     *
+     * QA P6-1. A retained handler does not RETURN its 400, 403 or 404 -- it throws, and
+     * `mw.exceptions/api-exception-response` builds the response with
+     * `:headers (mw.security/security-headers)`, called with NO arguments
+     * (`src/metabase/server/middleware/exceptions.clj:59`). `add-security-headers*` then merges
+     * response-first -- `(update response :headers #(merge %2 %1 cors-headers) headers)`
+     * (`src/metabase/server/middleware/security.clj:566-587`) -- so on every retained 4xx it is that
+     * nonce-less copy that survives. A module that simply RETURNS a 4xx sets no security header, so
+     * the request-derived nonce-BEARING policy survived instead, and the ported leg's error responses
+     * carried a nonce the retained leg's did not.
+     *
+     * ## Why this is a region of its own rather than rows of the equality factories
+     *
+     * [allowListedHeaders] cannot admit this header: the nonce is regenerated per request
+     * (`security.clj:27-33,594`), so two legs, dispatched separately, can never agree on its value.
+     * That is exactly why the divergence survived every other scenario in this file. Here the token
+     * is measured for PRESENCE against the retained expectation, and then masked so the remainder of
+     * the policy -- every directive and every source -- is still compared for equality. A change that
+     * dropped `frame-ancestors`, or that answered a 4xx with the cache-far-future policy, fails on
+     * that second comparison even though the nonce matched.
+     *
+     * ## The rows, and why the last three are as important as the first four
+     *
+     * The four client errors are the finding. The 200, the 204 and the host's own 404 are the control:
+     * a fix that seeded security headers onto every response, or that reached the declined path where
+     * the module returns no response at all, would take the nonce off responses that are measured as
+     * MATCHING today. `RingTypes.toRingResponse` seeds the host's error headers in the `400..499`
+     * window only, and these rows are what holds it to that.
+     */
+    @TestFactory
+    @DisplayName("Content-Security-Policy: the nonce matches the retained leg on every outcome")
+    fun securityPolicyNonceMatchesTheRetainedLegOnEveryOutcome(): List<DynamicNode> =
+        listOf(
+            PolicyCase("404 for an absent target", NOT_FOUND, nonced = false) { leg ->
+                withTargetFixture("card", "target-absent") { targetId ->
+                    dispatch(leg, request("post", targetUri("card", targetId), rastaToken))
+                }
+            },
+            PolicyCase("403 for a denied target", FORBIDDEN, nonced = false) { leg ->
+                withTargetFixture("card", "present-no-permissions") { targetId ->
+                    dispatch(leg, request("post", targetUri("card", targetId), rastaToken))
+                }
+            },
+            // The `{id}` validation 400, using the one id the route patterns ADMIT and the schema
+            // refuses: `[1-9]\d*` matches it, and neither decoder can hold it. Measured as 400 on
+            // both legs by [idsThatTheRoutePatternAdmitsAreAnsweredIdentically], which is why it is
+            // the validation row here -- a non-positive id is DECLINED by the route pattern instead
+            // and answered by the host, so it would measure the host's policy rather than the
+            // module's.
+            PolicyCase("400 for an id wider than Long", BAD_REQUEST, nonced = false) { leg ->
+                withListFixture(emptyList()) {
+                    dispatch(leg, request("post", "$URI_ROOT/card/99999999999999999999", rastaToken))
+                }
+            },
+            // A fractional `item_id`, which both legs refuse: the retained decoder rewrites only a
+            // number equal to its own round (AAP 0.10.2's validation contract), so this is the
+            // validation 400 rather than a decode.
+            PolicyCase("400 for an invalid ordering entry", BAD_REQUEST, nonced = false) { leg ->
+                withListFixture(emptyList()) {
+                    dispatch(
+                        leg,
+                        request("put", URI_ORDERING, rastaToken, """{"orderings":[{"type":"card","item_id":1.5}]}"""),
+                    )
+                }
+            },
+            PolicyCase("200 for the list", OK, nonced = true) { leg ->
+                withListFixture(emptyList()) {
+                    dispatch(leg, request("get", URI_ROOT, rastaToken))
+                }
+            },
+            PolicyCase("204 for an empty ordering", NO_CONTENT, nonced = true) { leg ->
+                withListFixture(emptyList()) {
+                    dispatch(leg, request("put", URI_ORDERING, rastaToken, """{"orderings":[]}"""))
+                }
+            },
+            PolicyCase("the host's 404 for an unmatched path", NOT_FOUND, nonced = true) { leg ->
+                withListFixture(emptyList()) {
+                    dispatch(leg, request("get", "$URI_ROOT/nope", rastaToken))
+                }
+            },
+        ).map { case ->
+            DynamicTest.dynamicTest(case.label) {
+                val policies = Leg.entries.associateWith { leg -> policyOf(case, leg) }
+                assertEquals(
+                    policies.getValue(Leg.RETAINED),
+                    policies.getValue(Leg.PORTED),
+                    "The two legs' Content-Security-Policy differ beyond the nonce on ${case.label}.",
+                )
+            }
+        }
+
+    /**
+     * One leg's `Content-Security-Policy` for one outcome, nonce asserted and then masked.
+     *
+     * The status is asserted first, because a policy read off the wrong response would compare two
+     * headers that happen to agree. The nonce assertion is per leg rather than cross-leg for the same
+     * reason the equality factories assert per-leg facts: two legs agreeing on a WRONG answer is
+     * still a failure, and here the retained expectation is known from the measurement QA recorded.
+     */
+    private fun policyOf(case: PolicyCase, leg: Leg): String {
+        val capture = case.capture(leg)
+        assertEquals(
+            case.expectedStatus,
+            capture.status,
+            "${leg.label} (${case.label}): the outcome is not the one this row is about. " +
+                "Body: ${render(capture.body)}",
+        )
+        val policy = capture.headers[SECURITY_POLICY_HEADER]
+            ?: fail(
+                "${leg.label} (${case.label}): the response carries no $SECURITY_POLICY_HEADER, and " +
+                    "`add-security-headers` sets one on every response.",
+            )
+        assertEquals(
+            case.nonced,
+            SECURITY_POLICY_NONCE.containsMatchIn(policy),
+            "${leg.label} (${case.label}): the policy ${if (case.nonced) "must" else "must not"} carry a " +
+                "nonce. `security-headers` called with no arguments produces the nonce-less policy, which " +
+                "is what a retained 4xx carries and what a module-reported 4xx must carry too " +
+                "(`src/metabase/server/middleware/exceptions.clj:59`). Policy: ${render(policy)}",
+        )
+        return SECURITY_POLICY_NONCE.replace(policy, SECURITY_POLICY_NONCE_TOKEN)
     }
 }

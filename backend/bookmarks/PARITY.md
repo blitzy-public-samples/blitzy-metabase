@@ -472,6 +472,7 @@ possible".
 | `ModulePackagingTest` | `:module-verification:test` | Keyed `ServiceLoader` discovery, child-loader isolation over two shaded provider jars, and thread-context-classloader behaviour at `init` and during dispatch. Entirely new infrastructure. |
 | `BookmarksUnionQueryTest`'s golden-dataset methods | `:module-verification:test` | Row 35 is one `some?` assertion; AAP §0.7.1 extends the same class into a six-bookmark, five-archived-item fixture compared per engine. Everything beyond row 35 is new coverage, not a ported assertion. |
 | `BoundaryFacadeParityTest`, `RingEntryPointTest`, `ModuleClassLoaderTest` | `:clojure-compat:test` | The facade allow/deny matrix, the entry-point ABI and scope guard, and the loader delegation table. They belong to `clojure-compat`, are counted by their own AAP gates (§0.9.1.1, §0.10.2), and are not part of this module's denominator. |
+| `BookmarkControllerTest`'s cascade-declaration case — `theElementCascadeIsDeclaredOnlyOnTheContainersTypeArgument` | `:bookmarks:test` | QA finding Issue 7. A structural assertion, not a behavioural one: it reflects over `ReorderRequest.orderings` and holds that the element cascade is declared exactly once, on the container's type argument, and never as a container-level `@field:Valid`. The behavioural cascade cases in §9 prove the cascade *fires* and cannot distinguish which declaration made it fire, which is how the deprecated pair survived. Its class does carry rows in §4; this one method does not. |
 
 The same rule applies in the other direction: the failure contracts in §9 are additional obligations
 on `BookmarkControllerTest`, and they are **not** rows in the 36 either.
@@ -504,6 +505,8 @@ all — while `frontend/src/metabase/api/bookmark.ts` is a fixed consumer that s
 | The request `Accept` header | **ignored for negotiation**, on all four operations. The retained response path never inspects it: `wrap-streamed-json-response*` serializes any collection body unconditionally, so a hostile or unsatisfiable `Accept` cannot change the status, the body or the `Content-Type`. A negotiating module would answer 406 *after* the handler returned, which on `POST` means a committed row and a failure to the caller | `src/metabase/server/middleware/json.clj:56-68`; reproduced by `config/WebConfig.configureContentNegotiation`, measured in §10.6 |
 | The request `Content-Type` | a body is decoded **only** when the content type matches `^application/(.+?\+)?json`; any other value — an absent one included — leaves the endpoint with no body parameter, so the frozen schema answers the same 400 it answers for `{}`. Never a 415, which the retained stack has no path to produce for these routes | `src/metabase/server/middleware/json.clj:93-103`, and `src/metabase/api/macros.clj:607-612` for what the endpoint then sees; reproduced at the seam by `servlet/HostServletRequest`, measured in §10.6 |
 | The `POST` row's shape | the complete top-level key set and the JSON type of every value — the surrogate `id`, `user_id`, the target's item-id column and `created_at`, and nothing else. Parity is on the whole key set, not merely on `id` being present | `api.clj:58`, and `bookmark.ts:30-35` as the consumer |
+| An ordering replacement refused by an unstorable `item_id` | the **database end state**, not only the response: the caller is left with **no** `bookmark_ordering` row. `BookmarkOrderings` constrains each element's `item_id` with `ms/PositiveInt` — `pos-int?` — so every positive `Long` passes validation and an id wider than the 32-bit column reaches the write path. `save-ordering!` then issues `t2/delete!` and `t2/insert!` as two independent statements with no surrounding transaction, so the delete has **committed** by the time the insert fails in the driver. The ported implementation must therefore narrow `user_id` before the delete (whose own predicate needs it, and which the retained delete would equally fail on) and every `item_id` after it — before any `INSERT` is issued, so no wrapped 32-bit value can be stored. The response contract is unaffected: both legs answer the sanitized 500 envelope of §10.6. §10.13 records the measurement | `src/metabase/bookmarks/models/bookmark.clj:180-187` and `src/metabase/bookmarks/api.clj:19-23`, via AAP §0.7.2; asserted by `BookmarkConcurrentCreateTest.anOverWideOrderingItemIdStillCommitsTheDelete` |
+| The `PUT /ordering` element cascade | a rejected ELEMENT is reported at `orderings[<index>].<member>` and **exactly once**, which requires the cascade into the container's elements to be declared exactly once. Jakarta Bean Validation defines that as `@Valid` on the container's **type argument**; the container-level form still cascades but is deprecated, and two declarations are two chances for the `specific-errors` map to carry a doubled entry. Kotlin emits type annotations into the bytecode only under `-Xemit-jvm-type-annotations`, so the declaration and the compiler argument are one obligation and are asserted together. §10.13 records the measurement | `src/metabase/bookmarks/api.clj:19-23` for the element schema; asserted behaviourally by `BookmarkControllerTest`'s indexed-path, wrong-type-table and fractional-`item_id` cases and structurally by `theElementCascadeIsDeclaredOnlyOnTheContainersTypeArgument` |
 | Response headers | equality over a named allow-list: `Content-Type` plus any `Cache-Control` or `X-`prefixed header the retained stack sets. `Date`, `Content-Length`, `Server` and session cookies are excluded. The allow-list also admits `Accept`, so a response header no retained leg emits cannot appear on the ported one unnoticed — a negotiating Spring stack emits one on its 406 and 415. The null-bodied 204s are held to the same equality, and what that measured is in §10.6 | the composed stack, captured |
 
 ### 9.1 The bodies come from captured baselines, not from judgement
@@ -555,7 +558,7 @@ asserted while the key set is.
 because a method nothing runs is a paragraph.
 
 `backend/module-verification/src/test/kotlin/metabase/verification/BookmarkDifferentialResponseTest.kt`
-— **128 JUnit cases**, in `:module-verification:test`. It is hosted there and not in `:bookmarks:test`
+— **163 JUnit cases**, in `:module-verification:test`. It is hosted there and not in `:bookmarks:test`
 for the reason that module exists: its test runtime classpath is the retained-Clojure classpath plus
 `clojure-compat` plus the **shaded** module jar, and deliberately not the bookmarks main output. That
 is the only classpath on which the retained implementation and the artifact the pilot actually ships
@@ -605,6 +608,9 @@ and recording only `respond` would have made the retained leg look unreached on 
 | `PUT /ordering` | 43 | a valid ordering and a replacement, each followed by a `GET` that asserts the order just written; **eighteen** validation and coercion bodies, every one now asserted as full-response **equality** — the seven `PUT`-body rows §10.6 tabulates as measured-identical (its six-row table plus the closed `item_id: 1.5` row), the ten §10.3 to §10.5 closed on 2026-08-26, and an empty `orderings` array; the one remaining divergence of §10.11, pinned to the two bodies each side is measured as producing; the sixteen request-media-type rows of §10.6 (six refused bodiless, six refused carrying a body, four admitted); the four `Accept` values; two of the four 204 `Content-Type` rows; and no session |
 | Fall-through | 8 | an unknown sub-path, an over-long path, `GET` on `/ordering`, `PUT` on a target, `PATCH`, `HEAD`, `TRACE` and the host-intercepted `OPTIONS`. Both legs must **decline** so the host's `not-found-handler` answers: no Kotlin-invented 404, no 405, and no `TRACE` echo |
 | Scope enforcement | 5 | a restricted-scope token on a route parameter the regex refuses, on `POST` and on `DELETE` — the two rows §10.9 records, now **identical on both legs** because the guard reads the patterns the module publishes; plus the three rows that bounded them, also identical: a matched operation refused for scope on both, a path outside the guard's grammar declined on both, and the `::unrestricted` sentinel every session and unscoped JWT carries passing both through |
+| `PUT /ordering` — JSON nesting depth | 5 | added 2026-08-27 for QA P5-2: an ignored field nested 499, 500 and 999 deep, 999 deep beside an invalid entry, and one body past the host's own ceiling, which must escape **both** legs as the same `StreamConstraintsException` with neither leaf entered. 500 and 999 are the two the module answered 400 and a sanitized 500 on before the fix |
+| `PUT /ordering` — accepted integral `item_id` forms | 7 | added 2026-08-27 for QA P5-1: `1e3`, `1E3`, `1e+3`, `1000.0`, `1.0`, `0.0000001e7` and `1.00000000000000001`. Each asserts the response **and** the `bookmark_ordering` row each leg stored, read back inside that leg's own fixture, because a 204 that stored a different id would otherwise pass |
+| Content-Security-Policy | 7 | added 2026-08-27 for QA P6-1: the four module-reported 4xx (absent target 404, denied target 403, and two 400s), where the retained policy carries **no** style nonce because `api-exception-response` sets the zero-arg security headers and the response's copy wins the outer merge; and the three that must keep their nonce — the 200 list, the 204 empty ordering, and the host's 404 for an unmatched path |
 
 **Two properties that make it non-vacuous, both established by deliberate perturbation rather than by
 inspection.** Every ordinary case asserts the retained status against an expected value as well as
@@ -665,12 +671,13 @@ in §11.
 ## 10. Accepted deviations from retained behaviour
 
 **These are not rows in the 36 either, and they are not obligations like §9's — they are the places
-where the Kotlin implementation is knowingly *not* identical to the retained one.** **Four** remain
-after this checkpoint, and **none is open**: three accepted and on the wire — §10.2, four English
-strings where the retained stack localizes; §10.11, a form-encoded `PUT /ordering` body, which was
-*found* at this checkpoint rather than closed; and §10.12, the lost duplicate-create race, which is a
-deliberate correction *towards* the AAP's stated contract and away from what the retained leg does —
-and one accepted and not on the wire, §10.7.
+where the Kotlin implementation is knowingly *not* identical to the retained one.** **Five** remain
+after this checkpoint, and **none is open**: four accepted and on the wire — §10.2, four English
+strings where the retained stack localizes; §10.11, a form-encoded `PUT /ordering` body; §10.12, the
+lost duplicate-create race, which is a deliberate correction *towards* the AAP's stated contract and
+away from what the retained leg does; and §10.14, a non-finite numeric `item_id`, which was *found* at
+the 2026-08-27 checkpoint while QA P5-1 was being closed rather than closed with it — and one accepted
+and not on the wire, §10.7.
 **There is no open entry in this section.**
 
 Five entries are kept as closed records rather than deleted, which is this section's convention:
@@ -683,8 +690,8 @@ published, compat-owned grammar, and a later module author publishing an operati
 has the shape it has.
 
 **The letters are stable identifiers, not a sequence.** A closed entry keeps the letter it was
-recorded under, so the live ones read A (§10.2), E (§10.7), F (§10.11) and G (§10.12) with B, C and D retired to
-§10.3, §10.4 and §10.5. Renumbering would break every citation in the Kotlin sources and in the review
+recorded under, so the live ones read A (§10.2), E (§10.7), F (§10.11), G (§10.12) and H (§10.14) with B, C and D
+retired to §10.3, §10.4 and §10.5. Renumbering would break every citation in the Kotlin sources and in the review
 notes that point at them, which is the opposite of what a record is for. **§10.10 is deliberately
 unused** for the same reason: the number `10.11` was already cited by
 `BookmarkDifferentialResponseTest` — in five places, one of them a test display name — before the
@@ -948,10 +955,14 @@ keywordized keys and `, ` between entries for an object. It is Kotlin rather tha
 printer because AAP §0.2.4's seam gates forbid any `clojure.*` reference *or string literal* inside
 `backend/bookmarks`.
 
-Two branches of that renderer — `##Inf` / `##-Inf` / `##NaN` — are defensive and **not** exercised by
-any measured case, because JSON cannot express those values. They are there so a future non-JSON
-source cannot produce a Java-shaped `Infinity`, and they are named here rather than left to look
-measured.
+Three branches of that renderer — `##Inf` / `##-Inf` / `##NaN` — are unit-exercised by name in
+`BookmarkControllerTest` and **unreachable from the wire**, which is not the same claim this paragraph
+made before 2026-08-27. It said JSON cannot express those values; JSON can — `1e400` is a legal token
+that parses to a `Double` infinity, and the retained leg answers `received: ##Inf` for it. What the
+module never receives is a non-finite *number*: the host parses the body and compat re-encodes it with
+the host's own Cheshire, which writes a non-finite double as the JSON **string** `"Infinity"`. So these
+branches are correct, are exercised where they can be, and are not what answers `1e400` on the wire.
+§10.14 records what does.
 
 **How it is asserted, and that the assertion is not vacuous.** All five rows are in
 `putOrderingAgreesOnEveryMeasuredIdenticalCase` under whole-response equality, and in
@@ -1463,9 +1474,10 @@ side, deliberately, and written down here rather than left to be discovered from
 
 It is scoped to bookmark creation. `BookmarkOrderingRepository`'s deliberately non-atomic
 two-transaction ordering replacement, and the 500 a duplicate ordering element produces (AAP §0.7.2,
-and §10.6's envelope row above), are unchanged and asserted so.
+and §10.6's envelope row above), are unchanged and asserted so — including, since §10.13, the
+delete-first end state a refused replacement leaves behind.
 
-Verified by `metabase.verification.BookmarkConcurrentCreateTest` (17 cases) on H2 and PostgreSQL
+Verified by `metabase.verification.BookmarkConcurrentCreateTest`'s 17 F9-1 cases on H2 and PostgreSQL
 14.24: 10 concurrent rounds for each of the five targets, with the loser's status, body bytes and
 `Content-Type` compared against that target's sequentially captured duplicate response; deterministic
 forced races in both the competitor-commits and competitor-rolls-back directions; a live two-connection
@@ -1473,7 +1485,114 @@ probe recording the engine's own exception class and SQLSTATE; and the untransla
 as narrowness evidence. The classifier's own matrix (`23505`, `23000`, `23503`, `23502`, `23514`
 recognised; `42601`, `42S22`, `08006`, `40001`, `90131`, `HYT00`, blank and null not) is unit-asserted
 in `BookmarkServiceTest`. Shown non-vacuous by running the same test file against a pristine clone of
-the pre-fix tree: 10 of its 17 cases failed there, each reporting a 500 loser.
+the pre-fix tree: 10 of its then-17 cases failed there, each reporting a 500 loser. The class has
+carried an eighteenth case since §10.13; it belongs to that section's finding rather than to this one,
+and the two do not interact — it asserts committed `bookmark_ordering` state and touches no bookmark
+table.
+
+### 10.13 CLOSED — an over-wide ordering `item_id` preserved the caller's ordering (QA Issue 6), and the element cascade was declared twice (QA Issue 7)
+
+Two findings against the `PUT /api/bookmark/ordering` path, closed together because both live on that
+one request and neither changes a response.
+
+**Issue 6 — the delete-first end state.** `PUT /ordering` with
+`{"orderings":[{"type":"dashboard","item_id":9223372036854775807}]}` answered the same sanitized 500
+on both legs, so the wire contract was never the defect. The database was.
+`ExposedBookmarkOrderingRepository.replaceOrdering` narrowed the `user_id` **and every submitted
+`item_id`** to `Int` before opening the delete's transaction, on the stated reasoning that a value too
+wide for the `integer` column should fail "before anything has been written". For an unstorable
+`item_id` that is the wrong end state: `ms/PositiveInt` is `pos-int?`
+(`src/metabase/bookmarks/api.clj:19-23`), so the value passes validation and reaches the write path on
+both implementations, and `save-ordering!` issues `t2/delete!` and then `t2/insert!` as two independent
+statements with no surrounding transaction (`src/metabase/bookmarks/models/bookmark.clj:180-187`) — so
+the retained leg **commits the delete** and then fails inside the driver, ending on zero ordering rows,
+while the ported leg raised first and left the caller's previous ordering intact. QA measured both
+legs: identical sanitized 500, `(0 rows)` retained against preserved rows ported.
+
+The width check for `item_id` now runs **after** the delete has committed and **before** any `INSERT`
+is issued. Three properties are deliberate and each is in the code's own comments. The `user_id`
+narrowing stays before the delete, because the `WHERE user_id = ?` predicate needs it and the retained
+delete would equally fail on an out-of-range `user_id` before writing anything — so that half was
+already faithful. Raising rather than letting the driver raise also stays: an unchecked `toInt()` would
+*wrap* a 33-bit id into a plausible-looking small one and store a row pointing at nothing, which is
+strictly worse than any error, and the check still precedes every `INSERT` so no wrapped value can be
+stored. And `IllegalArgumentException` is deliberately matched by no `@ExceptionHandler`, so it escapes
+the module and reaches `RingEntryPoint.errorBoundary` exactly as before — the response QA measured as
+already matching is untouched.
+
+Everything else about the method is unchanged: two separately committed transactions and never one, the
+`user_id`-only DELETE predicate, zero-based `ordering` from list position, no sort, dedupe, upsert,
+`ON CONFLICT`, savepoint or lock, the empty-list case still issuing the DELETE and no `INSERT`, and
+constraint violations still propagating untranslated.
+
+Asserted by `metabase.verification.BookmarkConcurrentCreateTest.anOverWideOrderingItemIdStillCommitsTheDelete`,
+against a live application database through the composed retained stack, because committed state is
+the only thing that can see this. It seeds one ordering row through the endpoint itself and asserts
+the row exists — without that the final "zero rows" is satisfied vacuously by a caller who had none —
+then submits an element whose `type` differs from the seed's, so a collision on
+`unique_bookmark_user_id_type_item_id` cannot be what fails it, then asserts the 500, the unchanged
+`{message, error_id}` envelope, and zero remaining rows. Shown non-vacuous by restoring the pre-fix
+source under the new test: it failed with `1 row(s) survived here`, and passes with
+`ordering rows left: 0`. The case is deliberately **not** in `BookmarkDifferentialResponseTest`: that
+harness's fixtures are rollback-only, so committed end state is invisible there, and on PostgreSQL the
+retained leg's refused `INSERT` aborts the ambient transaction, which would fail a follow-up read for a
+reason unrelated to the measurement. The retained end state is QA's captured baseline; what is asserted
+here is that the ported implementation now reaches it.
+
+**Issue 7 — the element cascade, declared once.** `web/dto/ReorderRequest.orderings` carried both a
+container-level `@field:Valid` and the type-use `List<@Valid BookmarkOrderingDto>`, and Hibernate
+Validator 9.1.0.Final reported the container form whenever it built the class's constraint metadata:
+`HV000271: Using @Valid on a container (java.util.List) is deprecated. You should apply the annotation
+on the type argument(s). Affected element: orderings`. QA saw it on a MySQL `PUT`; it is not
+engine-specific and was present in the H2 `:bookmarks:test` output too.
+
+The pair was not carelessness — it was documented, and the documented reason was correct: Kotlin emits
+JVM type annotations only under `-Xemit-jvm-type-annotations`, and `javap -v` confirmed the field
+carried `RuntimeVisibleAnnotations` for `NotNull` and `Valid` and **no** `RuntimeVisibleTypeAnnotations`
+at all, so the type-use form was invisible to the validator and the container form was the declaration
+that fired. The argument is now set for this module in `backend/bookmarks/build.gradle.kts`, and only
+for this module: this annotation is the sole type-use annotation site in the whole `backend/` tree, so
+the argument's blast radius is exactly that one line. `@field:Valid` is removed; `@field:NotNull` stays,
+because a cascade over a `null` container traverses nothing.
+
+Measured, in both directions. After the change `javap -v` shows `RuntimeVisibleAnnotations` carrying
+`NotNull` alone and `RuntimeVisibleTypeAnnotations` carrying
+`0: FIELD, location=[TYPE_ARGUMENT(0)] jakarta.validation.Valid`; the argument itself emits no compiler
+warning; `HV000271` appears zero times across all five `:bookmarks:test` result files, where it
+previously appeared once; and every behavioural cascade case passes unchanged with the same `errors` and
+`specific-errors` bodies and no doubled entry — the indexed-path case, the twelve-row submitted-value
+table (ten measured plus two renderer extensions), both fractional-`item_id` cases, the absent-key
+control at all three levels, the missing-key case and the empty-list case. That the argument is load-bearing rather than cosmetic was measured by removing
+it: four `BookmarkControllerTest` cases then fail, the structural guard plus three behavioural cascade
+cases, so without it the cascade genuinely stops firing.
+
+### 10.14 Deviation H — a non-finite numeric `item_id` is reported as `"Infinity"`, not `##Inf`
+
+Found on 2026-08-27 while QA P5-1 was being closed, by extending the differential suite to the whole
+exponent matrix rather than to the one form the finding named. It is the only row of that matrix the two
+legs do not agree on, and it is a *diagnostic clause*, not a status or an envelope.
+
+| Request body | Retained | Ported | Equal |
+| --- | --- | --- | --- |
+| `{"orderings":[{"type":"card","item_id":1e400}]}` | 400, `… received: ##Inf` | 400, `… received: "Infinity"` | status, both top-level keys, the whole `errors` map, `Content-Type` — everything except the `specific-errors` clause |
+| `{"orderings":[{"type":"card","item_id":-1e400}]}` | 400, `… received: ##-Inf` | 400, `… received: "-Infinity"` | as above |
+
+**Why it is not closable inside the module.** The host parses every request body before the route map
+(`src/metabase/server/middleware/json.clj:93-103`), so `1e400` has already become a `Double` infinity by
+the time compat sees it; compat re-encodes that value with the host's own encoder
+(`src/metabase/util/json.clj:64-69`), and Cheshire writes a non-finite double as the JSON **string**
+`"Infinity"` — standard JSON has no other legal spelling. The module is therefore handed a body that is
+byte-identical to one from a client that literally sent `item_id: "Infinity"`, and **that** case is
+measured identical on both legs today (`putOrderingAgreesOnEveryMeasuredIdenticalCase`, the
+non-numeric-string row). Mapping the three strings back to numbers inside the module would close this row
+and break that one. The alternative — teaching the seam to emit and accept bare `Infinity` — means
+non-standard JSON between compat and the module plus `ALLOW_NON_NUMERIC_NUMBERS` on the module's parser,
+which widens what the module accepts in every position to fix a clause no client can observe.
+
+**So both sides are pinned rather than left to drift.** `putOrderingDeviationsAreExactlyWhatParityRecords`
+asserts each leg's exact body for both bodies, so the day either side changes, the pin fails and this
+entry is what the failure points at. The seven accepted forms and the other four rejected forms of the
+same matrix are equal and are asserted by equality, not pinned.
 
 ## 11. Porting and verification are different things
 

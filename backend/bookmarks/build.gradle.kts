@@ -76,6 +76,47 @@ plugins {
 description = "Metabase backend module: bookmarks (/api/bookmark) — Kotlin, Spring Boot WebMVC and Exposed"
 
 // ---------------------------------------------------------------------------
+// Kotlin compilation — one added argument, and only this module gets it
+// ---------------------------------------------------------------------------
+//
+// The root build owns `jvmToolchain(25)`, `allWarningsAsErrors` and the Kotlin
+// `strictly("2.3.20")` constraints, and it deliberately sets no opt-in compiler
+// flags. This block ADDS to that rather than replacing it: extension-level
+// `compilerOptions` supply the defaults for every compilation in this project, and
+// `freeCompilerArgs.add` appends to whatever the root configured.
+//
+// WHY `-Xemit-jvm-type-annotations` (QA finding Issue 7)
+// ---------------------------------------------------------------------------
+// Jakarta Bean Validation cascades into the ELEMENTS of a container when `@Valid`
+// annotates the container's TYPE ARGUMENT — `List<@Valid Element>`. Hibernate
+// Validator reads that from the field's `RuntimeVisibleTypeAnnotations` attribute,
+// and Kotlin emits JVM type annotations only under this flag. Without it,
+// `web/dto/ReorderRequest`'s type-use `@Valid` was invisible in the bytecode
+// (measured: `javap -v` showed `RuntimeVisibleAnnotations` for `NotNull` and
+// `Valid` and NO `RuntimeVisibleTypeAnnotations` at all), so the class had to
+// declare the cascade a second time as a container-level `@field:Valid` — which
+// works, and which Hibernate Validator 9.1.0.Final reports as deprecated on every
+// run: `HV000271: Using @Valid on a container (java.util.List) is deprecated. You
+// should apply the annotation on the type argument(s). Affected element:
+// orderings`. Setting the flag makes the type-use form the one the validator reads,
+// so the deprecated declaration is gone rather than suppressed.
+//
+// SCOPE, deliberately narrow
+// ---------------------------------------------------------------------------
+// Module-scoped and not in the root script, because `ReorderRequest`'s `@Valid` is
+// the ONLY type-use annotation site in the whole `backend/` tree — so the blast
+// radius of this argument is exactly that one annotation, and `clojure-compat` and
+// `module-verification` keep compiling with the root's unmodified defaults. It
+// changes only which attribute the annotation lands in; it opts into no language
+// feature and relaxes no check. `BookmarkControllerTest` reads the emitted attributes
+// back through reflection, so this argument cannot be dropped without a test failing.
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.add("-Xemit-jvm-type-annotations")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dependencies — a closed set. Nothing is added that AAP section 0.6.1 did not
 // verify against Maven Central, and every deliberate omission is recorded so a
 // later reader does not "helpfully" restore it.
@@ -209,18 +250,67 @@ dependencies {
 // transitive path cannot quietly reintroduce them.
 //
 //  - Tomcat's servlet container: nothing may auto-configure a real
-//    `ServletWebServerFactory` in place of `NoOpWebServerFactory`. Only the
-//    *starter* is excluded, never `org.apache.tomcat.embed:tomcat-embed-el`,
-//    which `spring-boot-starter-validation` depends on directly and which
-//    Hibernate Validator needs for EL message interpolation.
+//    `ServletWebServerFactory` in place of `NoOpWebServerFactory`.
+//  - EVERY Tomcat artifact, group-wide — QA finding S7-2. An earlier revision of
+//    this file excluded only the *starter* and deliberately let
+//    `org.apache.tomcat.embed:tomcat-embed-el` through, on the grounds that
+//    Hibernate Validator needs Jakarta EL for message interpolation. That
+//    narrowing was the deviation, not the requirement: AAP §0.10.3 states the
+//    Scope A audit asserts this module's `runtimeClasspath` "contains no Tomcat
+//    artifact, no Logback artifact, and exactly one Jakarta Servlet API at
+//    6.1.0", with no carve-out. QA measured the consequence: 107
+//    `org/apache/el/**` classes (plus 63 `jakarta/el/**`) were shaded into the
+//    child artifact, where `org.apache.el.ExpressionFactoryImpl` loads
+//    child-first and instantiates — an expression-language engine inside the
+//    module, reachable from constraint-message interpolation, for no behaviour
+//    this module actually uses.
+//
+//    How it arrived, measured from the resolved POMs rather than recalled:
+//    `spring-boot-starter-validation:4.1.0` -> `spring-boot-validation:4.1.0`,
+//    whose POM declares `org.apache.tomcat.embed:tomcat-embed-el:11.0.22` at
+//    compile scope. Nothing else supplies EL:
+//    `hibernate-validator:9.1.0.Final` declares `jakarta.el:jakarta.el-api` as
+//    `provided` + `optional`, so it never joins the graph, and no other artifact
+//    on this classpath depends on either. Excluding the group therefore removes
+//    the EL API and its implementation together, and leaves the Jakarta
+//    Validation API and Hibernate Validator itself in place.
+//
+//    Why removing it is safe, and why it is not merely safe but correct: every
+//    constraint this module declares carries a LITERAL `message` — see the
+//    `MESSAGE_*` constants in `web/dto/BookmarkOrderingDto.kt` and
+//    `web/dto/ReorderRequest.kt` — so no `${...}` expression is ever
+//    interpolated, and `web/BookmarkExceptionHandler.kt` prefers its own
+//    per-path text over the constraint message in any case. Hibernate Validator
+//    9.1.0.Final references `jakarta.el` from exactly ten classes, all of them on
+//    the EL interpolation path (`ResourceBundleMessageInterpolator`,
+//    `ElTermResolver` and the internal `messageinterpolation.el` package); its
+//    bootstrap does not. `config/WebConfig.kt` therefore declares the validator
+//    itself with `ParameterMessageInterpolator`, which is EL-free by
+//    construction, so the removal is a decision this module states rather than a
+//    capability it silently loses. No replacement EL artifact is declared: with
+//    the interpolator fixed in code, an `org.glassfish.expressly` (or any other)
+//    EL implementation would add an unused expression evaluator to the artifact,
+//    which is the thing this exclusion exists to remove.
 //  - Logback, in every shape: the module's logs must reach Metabase's Log4j 2
 //    through the parent-first `org.slf4j.**` delegation, so no logging backend
 //    is shaded in. `spring-boot-starter-logging` is excluded as well because it
 //    is the only reason logback appears at all.
+//
+// Two gates hold this in place, and both are outside this block on purpose: the
+// GAV gate is `verifyResolvedClasspathPins` in `backend/build.gradle.kts`, which
+// forbids the whole `org.apache.tomcat.embed` group on the resolved
+// `runtimeClasspath`, and the CLASS-ENTRY gate is `verifyShadedModuleArtifact`
+// below, which reads the produced jar's entry list. The GAV gate alone was what
+// let this through: no task had ever looked at the entries.
 // ---------------------------------------------------------------------------
 configurations.configureEach {
     exclude(group = "org.springframework.boot", module = "spring-boot-starter-tomcat")
     exclude(group = "org.springframework.boot", module = "spring-boot-tomcat")
+    // Group-wide rather than `module = "tomcat-embed-el"`: the artifact reached this
+    // classpath through a transitive path nobody declared, and `tomcat-embed-core` or
+    // `tomcat-embed-websocket` could arrive the same way. One exclusion covers every
+    // member of the group, present and future.
+    exclude(group = "org.apache.tomcat.embed")
     exclude(group = "org.springframework.boot", module = "spring-boot-starter-logging")
     exclude(group = "ch.qos.logback")
 }
@@ -321,6 +411,18 @@ val embeddedArtifactLabel: (ResolvedArtifactResult) -> String = { artifact ->
  * exclusions, because keeping two hand-maintained lists in step is precisely the
  * kind of drift that ends with a licence text quietly missing from the artifact.
  */
+/**
+ * Archive path the per-artifact legal texts are re-added under.
+ *
+ * Stated once because two things depend on it: `shadowJar` re-roots the extracted tree
+ * here, and the packaging self-check skips this tree when scanning entries for forbidden
+ * packages. The directory names beneath it are `<group>.<artifact>-<version>`,
+ * dot-separated, so they cannot match a slash-separated package prefix today — skipping it
+ * keeps that true if the label scheme ever changes, and keeps a NOTICE file from ever being
+ * reported as a class.
+ */
+val embeddedMetadataRoot = "META-INF/metabase-embedded"
+
 val perArtifactResourcePatterns = listOf(
     // Legal texts and notices: merging them into one file loses attribution and
     // dropping them is a compliance failure, so each artifact keeps its own.
@@ -468,7 +570,7 @@ tasks.named<ShadowJar>("shadowJar") {
     exclude("module-info.class", "META-INF/versions/*/module-info.class")
     exclude("META-INF/INDEX.LIST", "META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
 
-    from(extractEmbeddedArtifactMetadata) { into("META-INF/metabase-embedded") }
+    from(extractEmbeddedArtifactMetadata) { into(embeddedMetadataRoot) }
 
     // Nothing is relocated, deliberately: isolation is the child-first
     // classloader's job. Repackaging Spring, Exposed or Jackson package names
@@ -484,19 +586,89 @@ tasks.named<ShadowJar>("shadowJar") {
 // ---------------------------------------------------------------------------
 // Packaging self-check.
 //
-// Two invariants of the artifact cannot be expressed as configuration, and both
-// fail at runtime in ways that are hard to attribute: a missing provider
+// Three invariants of the artifact cannot be expressed as configuration, and each
+// fails at runtime in a way that is hard to attribute: a missing provider
 // descriptor makes the host's `ServiceLoader` find nothing (every `/api/bookmark`
-// request 404s), and a shaded copy of `metabase.compat` gives the module a
-// second `ModuleHandler` interface (the same symptom, from the opposite cause).
+// request 404s), a shaded copy of `metabase.compat` gives the module a second
+// `ModuleHandler` interface (the same symptom, from the opposite cause), and a
+// forbidden CLASS ENTRY is a dependency that reached the artifact even though the
+// exclusions above and the Scope A GAV audit both say it did not.
+//
+// That third assertion is QA finding S7-2's other half, and it is here because
+// this is the only task in the tree that reads the produced artifact's entry
+// list. The GAV gates were satisfied while 107 `org/apache/el/**` and 63
+// `jakarta/el/**` entries sat inside the jar, because a GAV gate answers "which
+// coordinates resolved" and never "what is in the file". A class-entry gate over
+// the artifact answers the second question directly, and it is also the only gate
+// that would catch a package arriving under a coordinate whose name says nothing
+// about it (a relocated, renamed or fat dependency).
 // ---------------------------------------------------------------------------
+
+/** How many offending entry names a violation message lists before the count speaks for itself. */
+val forbiddenEntrySampleSize = 5
+
+/**
+ * Package prefixes that must not appear as an entry in the shaded artifact, with the
+ * reason each is forbidden. Matched against `/`-separated entry paths, so a prefix
+ * covers every class and resource beneath it.
+ *
+ * Kept beside the exclusions it verifies rather than shared with
+ * `:module-verification`: that project gates its own *classpath* and cannot see this
+ * artifact's entries, and two gates over two different subjects are clearer than one
+ * abstraction over both.
+ */
+val forbiddenShadedPackages: Map<String, String> = linkedMapOf(
+    // QA finding S7-2. The Jakarta EL implementation `spring-boot-validation` used to
+    // drag in through `org.apache.tomcat.embed:tomcat-embed-el`. Child-first
+    // delegation means a shaded copy is the copy that loads, so
+    // `org.apache.el.ExpressionFactoryImpl` was instantiable inside the module.
+    "org/apache/el/" to
+        "the Tomcat Jakarta EL implementation (org.apache.el.**). AAP §0.10.3 requires no Tomcat " +
+        "artifact on this module's classpath, and config/WebConfig.kt fixes an EL-free " +
+        "ParameterMessageInterpolator, so no expression evaluator belongs in the artifact",
+    // The EL *API* travels in the same artifact as the implementation above. Forbidden
+    // separately because a different EL provider would bring the API under its own
+    // package path, and an API with no implementation is still an unused evaluator
+    // surface inside the child loader.
+    "jakarta/el/" to
+        "the Jakarta EL API, which tomcat-embed-el packages alongside its implementation. Hibernate " +
+        "Validator declares jakarta.el:jakarta.el-api provided+optional, so nothing on this " +
+        "classpath needs it once the interpolator is EL-free",
+    // Everything else Tomcat: the servlet container itself is the artifact AAP §0.4.4
+    // forbids outright, because a real ServletWebServerFactory would bind a second
+    // listener inside the host's JVM.
+    "org/apache/tomcat/" to
+        "Tomcat itself. Nothing in this module binds a port: NoOpWebServerFactory satisfies Boot's " +
+        "servlet lifecycle and dispatch happens on the caller's thread (AAP §0.4.4)",
+    "org/apache/catalina/" to
+        "the Tomcat servlet container's own package, which arrives with tomcat-embed-core",
+    "org/apache/coyote/" to
+        "Tomcat's connector layer, which exists only to accept connections on a port",
+    "org/apache/jasper/" to
+        "Tomcat's JSP engine, which would bring a second expression-language and compiler surface",
+    // Logging backends: the module's logs must reach the host's Log4j 2 through the
+    // parent-first org.slf4j.** delegation.
+    "ch/qos/logback/" to
+        "a Logback binding, which would capture the module's logs instead of letting them reach " +
+        "Metabase's Log4j 2 provider through the parent-first org.slf4j.** delegation (AAP §0.6.2)",
+    // The seam: compat resolves parent-first and both sides must see one Class.
+    "metabase/compat/" to
+        "compat classes, which resolve from the parent loader — a shaded copy would give this module " +
+        "a second ModuleHandler interface and the host's ServiceLoader would find no provider",
+)
+
 val verifyShadedModuleArtifact = tasks.register("verifyShadedModuleArtifact") {
     group = "verification"
-    description = "Asserts the shaded artifact keeps its provider descriptor and contains no compat classes."
+    description = "Asserts the shaded artifact keeps its provider descriptor and contains no compat, Tomcat, " +
+        "Jakarta EL or Logback class entries."
 
     val shadedArtifact = tasks.named<ShadowJar>("shadowJar").flatMap { it.archiveFile }
     val report = layout.buildDirectory.file("verification/shaded-module-artifact.txt")
+    val forbiddenPackages = forbiddenShadedPackages
     inputs.file(shadedArtifact).withPropertyName("shadedArtifact")
+    // An input, so a change to the forbidden list re-runs the gate instead of reporting
+    // UP-TO-DATE against an artifact it has never actually examined under this list.
+    inputs.property("forbiddenShadedPackages", forbiddenPackages.keys.toList())
     outputs.file(report).withPropertyName("report")
 
     doLast {
@@ -507,10 +679,33 @@ val verifyShadedModuleArtifact = tasks.register("verifyShadedModuleArtifact") {
         ZipFile(artifact).use { jar ->
             val entries = jar.entries().asSequence().map { it.name }.toList()
 
-            val leakedCompatClasses = entries.filter { it.startsWith("metabase/compat/") }
-            require(leakedCompatClasses.isEmpty()) {
-                "$artifact must not package compat classes (they resolve from the parent loader), found: " +
-                    leakedCompatClasses.joinToString()
+            // Every forbidden package is evaluated before anything is thrown, and each
+            // violation names a bounded sample plus the total: "107 entries under
+            // org/apache/el/" is the diagnosis, where the first name alone is a symptom.
+            // The per-artifact legal-text tree is excluded from the scan; see
+            // `embeddedMetadataRoot` for why.
+            val scanned = entries.filterNot { it.startsWith("$embeddedMetadataRoot/") }
+            val violations = forbiddenPackages.mapNotNull { (prefix, why) ->
+                val matches = scanned.filter { it.startsWith(prefix) }
+                if (matches.isEmpty()) {
+                    null
+                } else {
+                    "${matches.size} entry/entries under '$prefix' — $why. First: " +
+                        matches.take(forbiddenEntrySampleSize).joinToString()
+                }
+            }
+            require(violations.isEmpty()) {
+                buildString {
+                    append(artifact)
+                    appendLine(" packages ${violations.size} forbidden package(s):")
+                    violations.forEach { appendLine("  - $it") }
+                    append(
+                        "Exclusions are declared in this module's `configurations.configureEach` block; the " +
+                            "coordinate that carried these entries is also named by " +
+                            ":bookmarks:dependencies --configuration runtimeClasspath and by the licence " +
+                            "inventory, which lists every GAV Shadow folded in."
+                    )
+                }
             }
 
             val descriptor = jar.getEntry(providerDescriptor)
@@ -523,7 +718,16 @@ val verifyShadedModuleArtifact = tasks.register("verifyShadedModuleArtifact") {
             val reportFile = report.get().asFile
             reportFile.parentFile.mkdirs()
             reportFile.writeText(
-                "artifact=${artifact.name}\nentries=${entries.size}\nprovider=$handlerName\n",
+                buildString {
+                    appendLine("artifact=${artifact.name}")
+                    appendLine("entries=${entries.size}")
+                    appendLine("scanned=${scanned.size} (excludes $embeddedMetadataRoot/**, which holds legal texts)")
+                    appendLine("provider=$handlerName")
+                    appendLine("# forbidden package -> entry count in this artifact (all must be 0)")
+                    forbiddenPackages.keys.forEach { prefix ->
+                        appendLine("$prefix\t${scanned.count { it.startsWith(prefix) }}")
+                    }
+                },
             )
         }
     }

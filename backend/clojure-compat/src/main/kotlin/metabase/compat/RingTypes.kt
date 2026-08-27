@@ -51,8 +51,9 @@
  * (AAP 0.4.1). It uses that permission for the stable interop surface only: `IFn` to invoke the
  * continuations and the host's JSON encoder, `IPersistentMap` and `IPersistentVector` as the shapes
  * Ring middleware expects, `Keyword` to read one that arrives in a request map, and `RT` to build a
- * map or a vector. No Var is resolved by this file itself: the one function it invokes by name is
- * resolved through [ClojureRuntime], as keywords are interned through it, so there is no second,
+ * map or a vector. No Var is resolved by this file itself: the two functions it invokes by name --
+ * the host's JSON encoder, and on a module-reported 4xx the host's own security-header builder --
+ * are resolved through [ClojureRuntime], as keywords are interned through it, so there is no second,
  * parallel lookup path to audit -- and `respond` and `raise` are not resolved at all, being handed
  * in as arguments.
  *
@@ -84,6 +85,7 @@ import clojure.lang.IPersistentMap
 import clojure.lang.IPersistentVector
 import clojure.lang.Keyword
 import clojure.lang.RT
+import clojure.lang.Var
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 
@@ -187,6 +189,30 @@ public object RingTypes {
      * about a request is retained between requests.
      */
     private val jsonEncodeFn: Lazy<Any> = lazy { ClojureRuntime.fn(JSON_NAMESPACE, JSON_ENCODE_VAR) }
+
+    /**
+     * The host's security-header builder, resolved on first use -- the second Var this file names.
+     *
+     * Invoked with NO arguments, on a module-reported 4xx only, by [hostErrorHeaders]; the whole of
+     * the reasoning is on [toRingResponse], under the client-error section. Held as `Lazy<Any>` for
+     * the same seam reason as [jsonEncodeFn]: the field's own type and the lambda's descriptor name
+     * no Clojure class, so this object still initializes on a classpath without Clojure, and the
+     * value is cast to `IFn` inside a function body.
+     *
+     * ## This deliberately adds one name to the production allow-list
+     *
+     * AAP 0.5.2 enumerates the retained vars shipped code may reach, and
+     * `metabase.server.middleware.security/security-headers` was not among them. It is added here
+     * rather than avoided, for the reason that list exists: the alternative is to write the host's
+     * Content-Security-Policy, cache and frame policy into Kotlin, which would replicate a decision
+     * the AAP's own transformation rules say to delegate ("Delegate decisions, never replicate
+     * them", AAP 0.2.4) and would drift the moment the host's policy changed. Delegating to the
+     * host's own builder is a one-name addition that cannot drift, and the var is public, is called
+     * for exactly this purpose by `src/metabase/server/middleware/exceptions.clj:59`, and is
+     * invoked here with the same arity the retained call site uses.
+     */
+    private val securityHeadersFn: Lazy<Any> =
+        lazy { ClojureRuntime.fn(SECURITY_NAMESPACE, SECURITY_HEADERS_VAR) }
 
     // =============================================================================================
     // Phase 1 -- Ring request to HostRequest
@@ -452,7 +478,7 @@ public object RingTypes {
      */
     private fun reEncodedBody(decoded: Any): ByteArray {
         val encoded: Any? = try {
-            (jsonEncodeFn.value as IFn).invoke(decoded)
+            encodeWithHostEncoder(decoded)
         } catch (@Suppress("TooGenericExceptionCaught") failure: RuntimeException) {
             // Deliberately broad: Cheshire reports an unwritable value as an assortment of
             // unchecked exceptions and `ClojureRuntime.fn` reports an unresolvable var as another,
@@ -476,6 +502,135 @@ public object RingTypes {
             )
     }
 
+    /**
+     * Invokes the host's encoder on the calling thread, and -- only if that exhausts the stack --
+     * once more on a thread with one deep enough for the deepest body the host can deliver.
+     *
+     * ## Why an encode can exhaust a request thread's stack, and why only this leg can
+     *
+     * Cheshire's writer recurses once per level of the value
+     * (`cheshire.generate/generate`, reached through `metabase.util.json/encode`), so a legally deep
+     * body costs stack in proportion to its nesting. Measured against the host's own
+     * cheshire 6.2.0 and jackson 2.21.5, a body nested 999 deep needs more than 1 MiB and less than
+     * 2 MiB to write with a cold, interpreted generator -- and a JVM's default thread stack is about
+     * 1 MiB. A `PUT /api/bookmark/ordering` carrying an ignored field nested 999 deep therefore
+     * answered a sanitized 500 from [RingEntryPoint]'s error boundary, where the retained
+     * implementation answers 204 (QA P5-2).
+     *
+     * The divergence belongs to this seam and to nothing else. The retained handler is called with
+     * the value the host's middleware already parsed and never writes it back, so it pays no such
+     * cost. The module's own work at that depth is safe: its parser is iterative, and data binding
+     * and `readTree` at depth 999 both succeed on a 512 KiB stack. Only the re-encode this seam adds
+     * -- the price of handing a module bytes when the middleware has consumed the stream
+     * ([requestBody]) -- recurses, so only this leg has a depth limit the host does not.
+     *
+     * ## The retry is bounded, and by the host rather than by hope
+     *
+     * `#'mw.json/wrap-json-body` parses the entity before the route map with the host's Jackson,
+     * whose `StreamReadConstraints` default limits nesting to 1000 -- a request nested 1001 deep is
+     * refused by the host and never reaches a mounted handler at all. So the recursion this method
+     * protects is bounded at 1000 levels, and [DEEP_ENCODE_STACK_BYTES] is eight times the depth-999
+     * measurement above. The retry is a sufficient answer to a bounded problem, not an unbounded
+     * escalation, and there is no second retry: a value that overflows even that stack is reported
+     * with the ORIGINAL error, so the caller sees exactly what it would have seen without this
+     * method.
+     *
+     * ## What the helper thread does and does not change
+     *
+     * It is started and joined inside this call, so the request is still served synchronously by the
+     * thread the host bound: nothing is queued, no work outlives the response, and AAP 0.7.3's
+     * prohibition on an executor "between the Ring handler and the controller" is untouched -- the
+     * module has not been entered yet and is not entered here. The thread runs one pure function of
+     * one in-memory value: no I/O, no lock, no database. Three properties of the calling thread are
+     * carried across regardless, because the encoder is host code and must behave as it would in
+     * place:
+     *
+     *  - the Clojure thread-binding frame, so any `binding` in effect -- Cheshire's own
+     *    `*json-factory*`, or a test's rebinding of it -- applies to the retry as well;
+     *  - the context classloader, which is what the host's own code resolves resources against;
+     *  - the daemon flag, set so a helper cannot delay JVM shutdown if the join is abandoned.
+     *
+     * The join is unbounded, deliberately: an in-line encode has no timeout either, so bounding it
+     * here would introduce a failure mode that does not exist today rather than remove one. An
+     * interrupt while joining restores the flag and reports the original overflow.
+     *
+     * @param decoded the already-parsed `:body` value to write.
+     * @return whatever the host's encoder returned, unexamined -- [reEncodedBody] owns the contract
+     *   that it is a `String`.
+     */
+    private fun encodeWithHostEncoder(decoded: Any): Any? {
+        val encoder = jsonEncodeFn.value as IFn
+        return try {
+            encoder.invoke(decoded)
+        } catch (overflow: StackOverflowError) {
+            encodeOnDeepStack(encoder, decoded, overflow)
+        }
+    }
+
+    /**
+     * Runs `encoder` over `decoded` on a fresh [DEEP_ENCODE_STACK_BYTES] thread, synchronously.
+     *
+     * Separated from [encodeWithHostEncoder] so the recovery path is readable on its own and so the
+     * decision table below sits next to the code that implements it. Every outcome is accounted for:
+     *
+     *  - the thread cannot be created (the JVM cannot reserve the stack) -> report `overflow`, the
+     *    failure the caller already had;
+     *  - the retry overflows too -> report `overflow`, with the retry's own error attached as
+     *    suppressed so the second attempt is visible in the log;
+     *  - the retry fails for any other reason -- an unwritable value, an unresolvable var -> report
+     *    THAT failure, so [reEncodedBody]'s diagnosis is the one the reader sees;
+     *  - the retry succeeds -> its value, which is the whole point.
+     *
+     * @param encoder the host's `encode`, already resolved.
+     * @param decoded the value to write.
+     * @param overflow the failure the in-line attempt raised, reported unchanged if the retry cannot
+     *   improve on it.
+     */
+    private fun encodeOnDeepStack(encoder: IFn, decoded: Any, overflow: StackOverflowError): Any? {
+        val callerBindings: Any? = Var.getThreadBindingFrame()
+        val callerLoader: ClassLoader? = Thread.currentThread().contextClassLoader
+        var encoded: Any? = null
+        var failure: Throwable? = null
+        val worker = Runnable {
+            Var.resetThreadBindingFrame(callerBindings)
+            try {
+                encoded = encoder.invoke(decoded)
+            } catch (@Suppress("TooGenericExceptionCaught") thrown: Throwable) {
+                // Every throwable is captured rather than allowed to kill the helper silently: this
+                // thread has no other reporting channel, and an uncaught failure here would surface
+                // as a null result with no explanation of why.
+                failure = thrown
+            }
+        }
+        val thread: Thread = try {
+            Thread(null, worker, DEEP_ENCODE_THREAD_NAME, DEEP_ENCODE_STACK_BYTES)
+        } catch (@Suppress("SwallowedException") exhausted: OutOfMemoryError) {
+            // A machine that cannot reserve the stack cannot serve this request either way; the
+            // caller is told what actually failed, and the allocation failure is not conflated with
+            // the encode.
+            overflow.addSuppressed(exhausted)
+            throw overflow
+        }
+        thread.isDaemon = true
+        thread.contextClassLoader = callerLoader
+        thread.start()
+        try {
+            thread.join()
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            overflow.addSuppressed(interrupted)
+            throw overflow
+        }
+        when (val thrown = failure) {
+            null -> return encoded
+            is StackOverflowError -> {
+                overflow.addSuppressed(thrown)
+                throw overflow
+            }
+            else -> throw thrown
+        }
+    }
+
     // =============================================================================================
     // Phase 2 -- HostResponse to a Ring response map
     // =============================================================================================
@@ -484,10 +639,13 @@ public object RingTypes {
      * Converts a module's [HostResponse] into the Ring response map the host's middleware expects.
      *
      * Exactly three keys -- `:status`, `:headers` and `:body` -- which is the shape every retained
-     * handler produces and the shape the outer stack is written against. Nothing is validated and
-     * nothing is rewritten beyond the two conversions documented below: the status a module reports
-     * is the status the client receives, and no transport header is invented here (`Content-Length`,
-     * `Date` and `Server` belong to the container, and session cookies to the session middleware).
+     * handler produces and the shape the outer stack is written against. The status a module reports
+     * is the status the client receives, no transport header is invented here (`Content-Length`,
+     * `Date` and `Server` belong to the container, and session cookies to the session middleware),
+     * and the module's own headers are never overwritten. On a 4xx the map is SEEDED with the
+     * host's own error-response security headers before the module's are laid over it, which is the
+     * one thing this conversion adds rather than converts; the section on it below is where that is
+     * justified.
      *
      * ### The body is an [InputStream] over the module's bytes, and never a Clojure collection
      *
@@ -544,6 +702,43 @@ public object RingTypes {
      * zero-length entity that is present -- and becomes a zero-length [ByteArrayInputStream] rather than
      * `nil`: collapsing the two would turn a `200` with an empty body into a bodiless response.
      *
+     * ### A module-reported 4xx is seeded with the host's error-response security headers
+     *
+     * QA P6-1. A retained handler does not RETURN its 400, 403 or 404 -- it THROWS, and
+     * `mw.exceptions/api-exception-response` builds the response for it with
+     * `:headers (mw.security/security-headers)`, called with NO arguments
+     * (`src/metabase/server/middleware/exceptions.clj:59`). The outer security middleware then
+     * merges, and the merge is deliberately response-first: `(update response :headers #(merge %2 %1
+     * cors-headers) headers)` (`src/metabase/server/middleware/security.clj:566-587`) puts the
+     * RESPONSE's headers over the ones it computed from the request. So on every retained 4xx it is
+     * the zero-argument copy that survives -- and the zero-argument copy has no `:nonce`, so its
+     * `Content-Security-Policy` carries no `'nonce-...'` token (`security.clj:249-250,279-280`).
+     *
+     * A module that simply returns a 4xx sets no security header at all, so the request-derived,
+     * NONCE-BEARING policy survives instead, and the ported leg's error responses carried a nonce
+     * where the retained leg's did not. A full header diff of both legs found that to be the only
+     * divergence on those responses; every other header already matched.
+     *
+     * The seeding reproduces the retained mechanism rather than its output: the same var, the same
+     * arity, called freshly per response, with the module's own headers laid over the result so
+     * `Content-Type` -- which only the module knows -- still wins. Three consequences are worth
+     * stating because they are what keeps the change from being wider than the finding:
+     *
+     *  - **Only 4xx.** A 2xx or a 3xx is a response the retained leg also RETURNS, so it carries no
+     *    security headers of its own and the request-derived nonce-ful policy is correct on both
+     *    legs -- `GET /api/bookmark`'s 200 and both 204s are measured as matching today, and seeding
+     *    them would introduce the divergence this removes. A 5xx is excluded for a different
+     *    reason: [RingEntryPoint]'s error boundary owns the 500 contract and answers it identically
+     *    on both legs, so this conversion must not reshape it.
+     *  - **A declined request is untouched,** because it never reaches this function: `handle`
+     *    returning `null` is answered as `(respond nil)` and the HOST produces the terminal 404, on
+     *    both legs alike ([dispatch]).
+     *  - **No policy is written here.** Cache, CSP, HSTS and frame policy all come from the host's
+     *    own builder, so a change to any of them reaches this path the same way it reaches the
+     *    retained path. That is also why the whole map is seeded rather than the one header the diff
+     *    named: taking only `Content-Security-Policy` would have been a Kotlin judgement about which
+     *    of the host's error-response headers matter.
+     *
      * ### Header names are canonicalised on the way out
      *
      * The SPI keys headers in lower case ([HostResponse.headers]), and Ring's own response
@@ -589,7 +784,7 @@ public object RingTypes {
         clojureMap(
             listOf(
                 statusKeyword.value to response.status.toLong(),
-                headersKeyword.value to ringHeaders(response.headers),
+                headersKeyword.value to ringHeaders(response.status, response.headers),
                 bodyKeyword.value to ringBody(response.body),
             ),
         )
@@ -610,15 +805,92 @@ public object RingTypes {
     /**
      * The `:headers` value of a Ring response map: canonical names, Ring-shaped values.
      *
-     * Empty in, empty out -- an empty Clojure map, never `nil`, for the reason [toRingResponse]
-     * records.
+     * Empty in, empty out for every status the host's own handlers answer by RETURNING -- an empty
+     * Clojure map, never `nil`, for the reason [toRingResponse] records.
+     *
+     * On a client error the map is seeded from [hostErrorHeaders] first and the module's headers are
+     * put over it, which is the merge direction `add-security-headers*` uses for the retained leg's
+     * thrown 4xx (`src/metabase/server/middleware/security.clj:566-587`, response-first). The status
+     * window is exactly `400..499`; [toRingResponse]'s client-error section is where that window,
+     * and each of the statuses deliberately left out of it, is justified.
+     *
+     * A seeded name is dropped when the module sets the same header under a different casing, so one
+     * header cannot leave here as two entries: `canonicalHeaderName` normalises the module's side,
+     * but the host writes its own map's keys and the two spellings must still resolve to one.
+     *
+     * @param status the status the module reported, which decides whether seeding applies.
+     * @param headers the module's own headers, lower-cased as the SPI keys them.
      */
-    private fun ringHeaders(headers: Map<String, List<String>>): IPersistentMap =
-        clojureMap(
-            headers.map { (name, values) ->
-                canonicalHeaderName(name) to ringHeaderValue(name, values)
-            },
-        )
+    private fun ringHeaders(status: Int, headers: Map<String, List<String>>): IPersistentMap {
+        val merged = LinkedHashMap<String, Any>()
+        if (status in CLIENT_ERROR_MIN..CLIENT_ERROR_MAX) {
+            for ((rawName, rawValue) in mapEntriesOf(hostErrorHeaders(), CONTEXT_SECURITY_HEADERS)) {
+                val name = textOf(rawName)
+                    ?: throw IllegalStateException(
+                        "$QUALIFIED_SECURITY_HEADERS returned a map keyed by ${describe(rawName)}; a " +
+                            "Ring response's header names are strings.",
+                    )
+                // A header the host declined to set is an absent key here, exactly as it is for a
+                // module ([ringHeaderValue]) -- `security-headers` builds its map with `when-let`
+                // and `merge`, so a nil never appears, and one appearing would mean the shape has
+                // changed rather than that a header should be emitted with no value.
+                if (name.isNotBlank() && rawValue != null) {
+                    merged[name] = rawValue
+                }
+            }
+        }
+        for ((rawName, values) in headers) {
+            val name = canonicalHeaderName(rawName)
+            merged.keys.firstOrNull { seeded -> seeded != name && seeded.equals(name, ignoreCase = true) }
+                ?.let(merged::remove)
+            merged[name] = ringHeaderValue(rawName, values)
+        }
+        return clojureMap(merged.toList())
+    }
+
+    /**
+     * The host's own error-response security headers: `(security-headers)`, no arguments.
+     *
+     * The same call `mw.exceptions/api-exception-response` makes when it builds a retained handler's
+     * 4xx (`src/metabase/server/middleware/exceptions.clj:59`), so what comes back is the map the
+     * retained leg's error responses carry -- including, and this is the point of the whole
+     * exercise, a `Content-Security-Policy` with no nonce in it. Called freshly for every response
+     * rather than memoized: `cache-prevention-headers` puts the current time in `Last-Modified` and
+     * the policy reads settings (`src/metabase/server/middleware/security.clj:49-54,482-504`), so a
+     * cached map would freeze a timestamp and a setting into every later error.
+     *
+     * A failure is raised with its diagnosis rather than swallowed. Falling back to "no seeding"
+     * would answer with the nonce-bearing policy and silently restore the divergence, and the
+     * retained leg fails on this same call in the same circumstances, so raising is both the honest
+     * and the faithful behaviour. It reaches the client through `raise`, like every other fault at
+     * this seam.
+     *
+     * @return the header map the host builds for an error response, never `null`.
+     * @throws IllegalStateException if the var cannot be resolved or invoked, or answers with
+     *   something that is not a map.
+     */
+    private fun hostErrorHeaders(): Any {
+        val produced: Any? = try {
+            (securityHeadersFn.value as IFn).invoke()
+        } catch (@Suppress("TooGenericExceptionCaught") failure: RuntimeException) {
+            // Deliberately broad, and for the same reason [reEncodedBody]'s catch is: an
+            // unresolvable var, a namespace that will not load and a policy that throws while
+            // reading a setting are three different unchecked exceptions that mean one thing here.
+            // `Error` is deliberately not caught.
+            throw IllegalStateException(
+                "$QUALIFIED_SECURITY_HEADERS could not be invoked, so a module-reported client error " +
+                    "cannot be given the security headers the retained implementation gives it " +
+                    "(`src/metabase/server/middleware/exceptions.clj:59`). The host's security " +
+                    "middleware has changed shape and this conversion must be updated with it.",
+                failure,
+            )
+        }
+        return produced
+            ?: throw IllegalStateException(
+                "$QUALIFIED_SECURITY_HEADERS returned nil; it is declared to return the header map " +
+                    "(`src/metabase/server/middleware/security.clj:482-504`).",
+            )
+    }
 
     /**
      * `content-type` becomes `Content-Type`; see [toRingResponse] for the policy and its two reasons.
@@ -1247,6 +1519,51 @@ public object RingTypes {
     /** Qualified rendering, so a re-encoding failure names the function that produced it. */
     private const val QUALIFIED_JSON_ENCODE = "$JSON_NAMESPACE/$JSON_ENCODE_VAR"
 
+    /**
+     * Stack size, in bytes, of the thread [encodeOnDeepStack] retries a re-encode on: 16 MiB.
+     *
+     * Sized from a measurement against the host's own cheshire 6.2.0 and jackson 2.21.5, not from a
+     * guess: writing a body nested 999 deep with a cold, interpreted generator overflows a 1 MiB
+     * stack -- roughly a JVM default -- and succeeds on 2 MiB. The depth is bounded at 1000 by the
+     * host's own parser, so this is eight times the worst case the host can deliver, and the margin
+     * covers the frames of whatever middleware is below the seam. Reserved rather than committed, so
+     * the cost of a thread that is never created is nothing at all.
+     */
+    private const val DEEP_ENCODE_STACK_BYTES = 16L * 1024L * 1024L
+
+    /**
+     * Name of that thread, so a stack dump taken during the retry says what the thread is for.
+     *
+     * A fixed name rather than a numbered one: only one such thread can exist per request and it is
+     * joined before the call returns, so a counter would add a shared mutable to buy nothing.
+     */
+    private const val DEEP_ENCODE_THREAD_NAME = "metabase-compat-deep-json-encode"
+
+    /** The host namespace holding the security-header builder this file borrows. Not a type name. */
+    private const val SECURITY_NAMESPACE = "metabase.server.middleware.security"
+
+    /**
+     * `security-headers`, whose zero-argument arity is the one an error response uses.
+     *
+     * Its parameter list is `[& {:keys [origin nonce frame-ancestors allow-cache? ...]}]`
+     * (`src/metabase/server/middleware/security.clj:482-488`), so calling it with no arguments
+     * applies every default -- no origin, NO NONCE, `frame-ancestors :none`, `allow-cache? false` --
+     * which is precisely what `mw.exceptions/api-exception-response` relies on at `:59`.
+     */
+    private const val SECURITY_HEADERS_VAR = "security-headers"
+
+    /** Qualified rendering, so a seeding failure names the function that produced it. */
+    private const val QUALIFIED_SECURITY_HEADERS = "$SECURITY_NAMESPACE/$SECURITY_HEADERS_VAR"
+
+    /**
+     * The status window in which a module's response is seeded with the host's error headers.
+     *
+     * Inclusive at both ends, and no wider: [toRingResponse]'s client-error section records why a
+     * 2xx, a 3xx and a 5xx are each deliberately outside it.
+     */
+    private const val CLIENT_ERROR_MIN = 400
+    private const val CLIENT_ERROR_MAX = 499
+
     /** The separator that delimits the tokens of an HTTP header name. */
     private const val HEADER_NAME_SEPARATOR = '-'
 
@@ -1337,6 +1654,7 @@ public object RingTypes {
 
     /** Named positions, used only to make a conversion failure say where it happened. */
     private const val CONTEXT_REQUEST_HEADERS = "the Ring request's :headers"
+    private const val CONTEXT_SECURITY_HEADERS = "the host's $QUALIFIED_SECURITY_HEADERS result"
     private const val CONTEXT_PATHS = "paths"
     private const val CONTEXT_PATH_ITEM = "a path item"
     private const val CONTEXT_OPERATION = "an operation"

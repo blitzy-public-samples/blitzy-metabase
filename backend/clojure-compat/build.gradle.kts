@@ -38,6 +38,7 @@
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import javax.inject.Inject
 
 // =====================================================================================
@@ -59,8 +60,43 @@ import javax.inject.Inject
 //     non-final for CGLIB proxying (that is a `:bookmarks` concern);
 //   * the Shadow plugin -- only `:bookmarks` is shaded; this module must stay a plain jar so the
 //     host classpath keeps seeing exactly one Kotlin runtime and no servlet API at all.
+//
+// `java-library` IS load-bearing and is not a stylistic upgrade of `java`. It is what breaks a task
+// cycle that would otherwise make the digest half of the artifact-trust manifest (QA finding S7-1,
+// "generated resource: the module trust manifest" below) impossible to generate at all:
+//
+//   * `:bookmarks` declares `compileOnly(project(":clojure-compat"))`. With only the `java` plugin
+//     applied here, that project dependency resolves to this module's JAR, so
+//     `:bookmarks:compileKotlin` depends on `:clojure-compat:jar`.
+//   * The recorded SHA-256 of the shaded module artifact can only be computed from
+//     `:bookmarks:shadowJar`'s output, and it has to travel INSIDE this jar -- it is the digest the
+//     host compares an artifact against, so it must not be co-located with the artifact it pins.
+//   * Those two together are a cycle. Measured in this checkout, with a probe task attached to
+//     `tasks.jar` and depending on `:bookmarks:shadowJar`:
+//
+//       Circular dependency between the following tasks:
+//       :bookmarks:classes
+//       \--- :bookmarks:compileJava
+//            +--- :bookmarks:compileKotlin
+//            |    \--- :clojure-compat:jar
+//            |         \--- :clojure-compat:probeDigest
+//            |              \--- :bookmarks:shadowJar
+//            |                   +--- :bookmarks:classes (*)
+//
+//   * `java-library` publishes the CLASSES secondary variant on `apiElements`, and a consumer's
+//     `compileClasspath` requests `org.gradle.libraryelements=classes`. `:bookmarks:compileKotlin`
+//     then compiles against this module's class directories instead of its jar, so nothing that
+//     feeds this jar is upstream of `:bookmarks` any more. The identical probe is BUILD SUCCESSFUL
+//     with this line present (verified with
+//     `./gradlew --dry-run :clojure-compat:jar :bookmarks:test :module-verification:test`).
+//
+// It changes nothing a consumer sees. The two `api(...)` declarations below already publish at POM
+// scope `compile`, `java-library` adds no dependency, no constraint and no `<dependencyManagement>`
+// entry, and `:clojure-compat:verifyPublishedPomShape` (backend/build.gradle.kts) measures that on
+// the generated POM and module metadata rather than trusting this paragraph.
 plugins {
     kotlin("jvm")
+    `java-library`
     `maven-publish`
 }
 
@@ -192,8 +228,51 @@ dependencies {
 }
 
 // =====================================================================================
-// Generated resource: metabase/compat/modules.properties
+// Generated resources: the module trust manifest
+//   metabase/compat/modules.properties       -- coordinate + expected provider class
+//   metabase/compat/module-digests.properties -- expected SHA-256 of the shaded artifact
 // =====================================================================================
+//
+// WHY THERE ARE TWO FILES, AND WHY THEY BOTH LIVE HERE (QA finding S7-1)
+// -------------------------------------------------------------------------------------
+// QA replaced the shaded module jar -- at the same GAV in the local Maven repository, as the
+// ordinary embedded classpath resource, and as the nested
+// `META-INF/metabase-modules/bookmarks-<version>.jar` inside a real release uberjar -- with a
+// structurally valid archive whose CRCs were intact, carrying its own provider descriptor.
+// `ModuleClassLoader` accepted all three, `ServiceLoader` instantiated the declared provider and
+// `RingEntryPoint` mounted it at `/bookmark`; the tampered release answered HTTP 418 from
+// `qa.tamper.UnexpectedProvider`. That is arbitrary code execution under the Metabase service
+// account, before any legitimate module logic runs.
+//
+// The missing control is artifact IDENTITY. Presence and readability say nothing about which bytes
+// arrived, so this jar now carries the two facts a host needs in order to decide whether the
+// artifact it located is the artifact this build produced:
+//
+//   1. `<key>.provider` -- the ONE class the module's own provider descriptor names. Read at
+//      CONFIGURATION time out of the module's committed
+//      `src/main/resources/META-INF/services/metabase.compat.ModuleHandler`, never hard-coded, so
+//      the two can never disagree. Reading a text file and writing the string into a generated
+//      properties resource is NOT this module "naming a bookmarks type": AAP 0.2.4's one-seam rule
+//      is about TYPE REFERENCES in compiled code (the bytecode constant-pool gate in
+//      `backend/build.gradle.kts` is what enforces it, on `:bookmarks`), and no Kotlin source here
+//      imports, references or loads that class. It is data, and it is data this module must have in
+//      order to refuse an artifact that declares something else.
+//      It needs no task dependency at all -- the descriptor is a committed source file -- so it
+//      introduces no ordering between the two projects and no cycle.
+//   2. `<key>.sha256` -- the digest of the shaded artifact itself. This one DOES need
+//      `:bookmarks:shadowJar`, which is why it is a SEPARATE task writing a SEPARATE resource that
+//      is attached to `tasks.jar` and to the TEST resources only. Attaching it to
+//      `processResources` / `sourceSets.main.resources` would put it upstream of
+//      `:clojure-compat:classes`, which is on `:bookmarks`' compile path, and restore exactly the
+//      cycle the `java-library` note above records.
+//
+// The digest is a trust ANCHOR, not a substitute for one. It pins the module artifact to the compat
+// artifact that carries it; an attacker who can rewrite THIS jar, or the release uberjar both are
+// merged into, defeats it, and the code says so plainly rather than overclaiming
+// (`ModuleClassLoader.kt`, "What this trust model does NOT protect against"). The mitigation S7-1
+// asks for at that outer layer is the uberjar checksum `bin/build.sh` now writes.
+//
+// -------------------------------------------------------------------------------------
 //
 // This is the classpath handoff of AAP 0.6.3. The shaded `:bookmarks` jar must be *reachable* by
 // `ModuleClassLoader` but must NOT be on the parent (tools.deps) classpath, so it is not a
@@ -203,7 +282,10 @@ dependencies {
 // repository (`maven.repo.local` when set, otherwise `~/.m2/repository`).
 //
 // Format contract -- `ModuleClassLoader.kt` must parse it exactly this way:
-//   * one `<key>=<groupId>:<artifactId>:<version>` line per hosted module;
+//   * one `<key>=<groupId>:<artifactId>:<version>` line per hosted module, plus one
+//     `<key>.provider=<binary class name>` line for the same key. A key that contains a `.` is
+//     rejected by the generator below, because that is the one thing that would make the two
+//     spellings ambiguous to a reader splitting on the last dot;
 //   * KEY CONVENTION: the key is `ModuleHandler.routePrefix` with the leading slash STRIPPED, i.e.
 //     the prefix "/bookmark" is keyed as `bookmark`. A `.properties` key may legally begin with a
 //     slash, but only if escaped, so stripping it keeps the file readable and keeps a naive parser
@@ -227,17 +309,81 @@ dependencies {
 val hostedModules: Map<String, String> = mapOf("bookmark" to "bookmarks")
 
 /**
+ * The single `metabase.compat.ModuleHandler` implementation an artifact is allowed to declare,
+ * read out of the module's own committed provider descriptor.
+ *
+ * WHY IT IS READ AND NOT WRITTEN. The descriptor
+ * (`backend/<artifactId>/src/main/resources/META-INF/services/metabase.compat.ModuleHandler`) is the
+ * file `ServiceLoader` acts on at run time. Recording an expected provider by hand would create a
+ * second source of truth that could drift from it silently -- and the drift would show up as a host
+ * refusing a legitimate artifact, which is the worst possible failure mode for a trust control. So
+ * the expectation is DERIVED from the artifact's own registration, at configuration time, from a
+ * committed source file: no task dependency, no ordering, no cycle.
+ *
+ * Parsed by the `ServiceLoader` file rules -- everything after `#` is a comment, blank lines are
+ * ignored -- and required to name EXACTLY ONE class. One artifact declaring several handlers is a
+ * shape the SPI permits and this pilot does not use; supporting it here would mean recording a set
+ * and losing the "the host knows which class it is about to run" property, so it is rejected loudly
+ * instead of guessed at.
+ */
+fun expectedProviderOf(artifactId: String): String {
+    val descriptor: File = rootProject.projectDir
+        .resolve(artifactId)
+        .resolve("src/main/resources/META-INF/services/metabase.compat.ModuleHandler")
+    if (!descriptor.isFile) {
+        throw GradleException(
+            "Cannot read the provider descriptor of module \"$artifactId\" at $descriptor. It is a " +
+                "COMMITTED file (AAP 0.4.1 lists it among the module's paths) and it is what " +
+                "metabase/compat/modules.properties records as that module's expected provider " +
+                "class, so the trust manifest cannot be generated without it."
+        )
+    }
+    val declared: List<String> = descriptor.readLines(StandardCharsets.UTF_8)
+        .map { line -> line.substringBefore('#').trim() }
+        .filter(String::isNotEmpty)
+    if (declared.size != 1) {
+        throw GradleException(
+            "$descriptor declares ${declared.size} provider class(es) " +
+                "(${declared.joinToString().ifEmpty { "none" }}), and the trust manifest records " +
+                "exactly one expected provider per module key. One artifact declaring several " +
+                "handlers is not what this tree publishes; if that changes, extend " +
+                "metabase/compat/modules.properties and ModuleClassLoader's provider check together."
+        )
+    }
+    val provider = declared.single()
+    // A binary class name, checked before it is written rather than after a host refuses an
+    // artifact for a reason nobody can see. Deliberately narrow: `ServiceLoader` itself accepts only
+    // a binary name, and `$` is legal because a nested class is a legitimate provider.
+    check(provider.matches(Regex("""[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)+"""))) {
+        "$descriptor names \"$provider\", which is not a binary class name. ServiceLoader reads this " +
+            "file literally, so a malformed entry would fail at run time inside a classloader."
+    }
+    return provider
+}
+
+/**
  * Writes the `metabase/compat/modules.properties` resource into the compat jar.
  *
- * Fully lazy and correctly incremental: the coordinates are an `@Input`, so the task re-runs when
- * the version (and therefore the content hash of the `backend/` sources) changes, and is up to date
- * otherwise.
+ * Fully lazy and correctly incremental: the coordinates and the expected provider classes are
+ * `@Input`s, so the task re-runs when the version (and therefore the content hash of the `backend/`
+ * sources) or a module's committed provider descriptor changes, and is up to date otherwise.
  */
 abstract class GenerateModulesProperties : DefaultTask() {
 
     /** Route-prefix key -> full `group:artifact:version` coordinate. */
     @get:Input
     abstract val moduleCoordinates: MapProperty<String, String>
+
+    /**
+     * Route-prefix key -> the ONE `metabase.compat.ModuleHandler` implementation the module's own
+     * provider descriptor names (QA finding S7-1).
+     *
+     * Every key in [moduleCoordinates] must appear here: a coordinate with no expected provider is
+     * an artifact the host would have to trust blindly, and `ModuleClassLoader` fails closed on
+     * exactly that, so letting the build emit it would only move the failure to run time.
+     */
+    @get:Input
+    abstract val moduleProviders: MapProperty<String, String>
 
     /** Resource root added to the main source set; the file is written at [RESOURCE_PATH] below it. */
     @get:OutputDirectory
@@ -246,6 +392,7 @@ abstract class GenerateModulesProperties : DefaultTask() {
     @TaskAction
     fun generate() {
         val coordinates = moduleCoordinates.get()
+        val providers = moduleProviders.get()
         if (coordinates.isEmpty()) {
             throw GradleException(
                 "No module coordinates configured for $name: the generated " +
@@ -253,23 +400,158 @@ abstract class GenerateModulesProperties : DefaultTask() {
                     "shaded module jar."
             )
         }
+        // A key carrying a dot would be indistinguishable from the `<key>.provider` attribute
+        // spelling, so it is rejected here rather than producing a manifest that parses two ways.
+        val dotted = coordinates.keys.filter { key -> key.contains('.') }
+        if (dotted.isNotEmpty()) {
+            throw GradleException(
+                "Module key(s) ${dotted.joinToString()} contain a '.', which collides with the " +
+                    "`<key>.$PROVIDER_ATTRIBUTE` attribute spelling in $RESOURCE_PATH. A module key " +
+                    "is a route prefix with its leading slash stripped, so it is a single path " +
+                    "segment and never contains a dot."
+            )
+        }
+        val unrecorded = coordinates.keys.filterNot(providers::containsKey)
+        if (unrecorded.isNotEmpty()) {
+            throw GradleException(
+                "Module key(s) ${unrecorded.joinToString()} have a coordinate but no expected " +
+                    "provider class. $RESOURCE_PATH records both, and ModuleClassLoader refuses to " +
+                    "load a module whose provider identity is unrecorded (QA finding S7-1), so an " +
+                    "incomplete manifest is a build failure rather than a runtime surprise."
+            )
+        }
         val target = outputDirectory.get().asFile.resolve(RESOURCE_PATH)
         target.parentFile.mkdirs()
         val rendered = buildString {
             append("# Generated by the :clojure-compat Gradle build -- do not edit and do not commit.\n")
             append("# <route-prefix-without-leading-slash>=<groupId>:<artifactId>:<version>\n")
+            append("# <route-prefix-without-leading-slash>.$PROVIDER_ATTRIBUTE=")
+            append("<the one ModuleHandler class that artifact may declare>\n")
             // Sorted so the output is reproducible regardless of map iteration order.
             coordinates.toSortedMap().forEach { (prefix, coordinate) ->
                 append(prefix).append('=').append(coordinate).append('\n')
+                append(prefix).append('.').append(PROVIDER_ATTRIBUTE).append('=')
+                append(providers.getValue(prefix)).append('\n')
             }
         }
         target.writeText(rendered, StandardCharsets.UTF_8)
-        logger.info("Wrote {} module coordinate(s) to {}", coordinates.size, target)
+        logger.info("Wrote {} module coordinate(s) and provider(s) to {}", coordinates.size, target)
     }
 
     companion object {
         /** Resource path `ModuleClassLoader` looks up; the directory nesting is part of the contract. */
         const val RESOURCE_PATH: String = "metabase/compat/modules.properties"
+
+        /** Attribute suffix `ModuleClassLoader` reads the expected provider class from. */
+        const val PROVIDER_ATTRIBUTE: String = "provider"
+    }
+}
+
+/**
+ * Writes the `metabase/compat/module-digests.properties` resource: one
+ * `<key>.sha256=<lower-case hex>` line per hosted module, over the SHADED artifact's bytes.
+ *
+ * ### Why this is a task of its own and not two more lines in [GenerateModulesProperties]
+ *
+ * Its input is `:bookmarks:shadowJar`'s output, so anything it feeds becomes downstream of that
+ * task. The coordinate manifest is a MAIN resource, hence upstream of `:clojure-compat:classes`,
+ * hence upstream of `:bookmarks:compileKotlin` -- putting the digest there is the cycle the
+ * `java-library` note at the top of this file records, measured rather than predicted. Keeping the
+ * digest in a separate output directory lets it be attached to `tasks.jar` and to the TEST
+ * resources, neither of which `:bookmarks` compiles against.
+ *
+ * ### Inputs
+ *
+ * The key -> jar FILE NAME map is the `@Input` (relative, so it is location-independent and the
+ * task stays cacheable) and the artifacts themselves are an `@InputFiles` collection carrying both
+ * the content hash and the producing task's dependency. The action matches the two by file name and
+ * fails if a named artifact is absent, so a mis-wired collection is a build failure rather than a
+ * manifest with a missing line.
+ */
+abstract class GenerateModuleDigests : DefaultTask() {
+
+    /** Route-prefix key -> the shaded artifact's file name, e.g. `bookmarks-0.0.0-abcdef123456.jar`. */
+    @get:Input
+    abstract val moduleArtifactNames: MapProperty<String, String>
+
+    /**
+     * The shaded artifacts themselves, wired from the producing task provider.
+     *
+     * `PathSensitivity.NONE`: only the CONTENT decides the digest, and the artifact's path changes
+     * with the workspace location while its bytes do not.
+     */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val moduleArtifacts: ConfigurableFileCollection
+
+    /** Resource root attached to `tasks.jar` and to the test source set, never to main resources. */
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val names = moduleArtifactNames.get()
+        if (names.isEmpty()) {
+            throw GradleException(
+                "No module artifacts configured for $name: the generated $RESOURCE_PATH would be " +
+                    "empty, and ModuleClassLoader fails closed when no digest is recorded for the " +
+                    "module it is asked to load (QA finding S7-1), so every mount would fail."
+            )
+        }
+        val byName: Map<String, File> = moduleArtifacts.files.associateBy(File::getName)
+        val digests: Map<String, String> = names.toSortedMap().mapValues { (key, fileName) ->
+            val artifact = byName[fileName]
+                ?: throw GradleException(
+                    "Module \"$key\" expects the shaded artifact \"$fileName\", which is not among " +
+                        "the ${byName.size} file(s) wired into $name " +
+                        "(${byName.keys.joinToString().ifEmpty { "none" }}). The artifact is wired " +
+                        "from the :bookmarks shadowJar task provider; a name mismatch means the " +
+                        "publication's file name and the version this manifest is generated for " +
+                        "have diverged."
+                )
+            sha256Of(artifact)
+        }
+        val target = outputDirectory.get().asFile.resolve(RESOURCE_PATH)
+        target.parentFile.mkdirs()
+        val rendered = buildString {
+            append("# Generated by the :clojure-compat Gradle build -- do not edit and do not commit.\n")
+            append("# <route-prefix-without-leading-slash>.$DIGEST_ATTRIBUTE=")
+            append("<lower-case hex SHA-256 of the shaded module artifact>\n")
+            append("# The host refuses any artifact whose digest is not this value, and refuses to\n")
+            append("# load a module for which no digest is recorded at all.\n")
+            digests.forEach { (key, digest) ->
+                append(key).append('.').append(DIGEST_ATTRIBUTE).append('=').append(digest).append('\n')
+            }
+        }
+        target.writeText(rendered, StandardCharsets.UTF_8)
+        digests.forEach { (key, digest) -> logger.info("Recorded {} sha256={} in {}", key, digest, target) }
+    }
+
+    /** Streamed rather than read whole: the shaded artifact is ~26 MB and this runs on every build. */
+    private fun sha256Of(artifact: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        artifact.inputStream().buffered().use { stream ->
+            val buffer = ByteArray(DIGEST_BUFFER_BYTES)
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) {
+                    break
+                }
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    companion object {
+        /** Resource path `ModuleClassLoader` looks the recorded digests up in. */
+        const val RESOURCE_PATH: String = "metabase/compat/module-digests.properties"
+
+        /** Attribute suffix; the algorithm is part of the name so a second one can be added additively. */
+        const val DIGEST_ATTRIBUTE: String = "sha256"
+
+        /** 64 KiB, matching the drain buffer `ModuleClassLoader` reads the same artifact with. */
+        private const val DIGEST_BUFFER_BYTES: Int = 64 * 1024
     }
 }
 
@@ -296,7 +578,31 @@ val generateModulesProperties = tasks.register<GenerateModulesProperties>("gener
     description = "Generates the metabase/compat/modules.properties module manifest into the compat jar."
     group = "build"
     moduleCoordinates.set(hostedModules.mapValues { (_, artifactId) -> "$backendGroup:$artifactId:$backendVersion" })
+    // Read at configuration time from each module's COMMITTED provider descriptor -- see
+    // `expectedProviderOf`. No task dependency is created and none is wanted.
+    moduleProviders.set(hostedModules.mapValues { (_, artifactId) -> expectedProviderOf(artifactId) })
     outputDirectory.set(layout.buildDirectory.dir("generated/modules-properties"))
+}
+
+/**
+ * The digest half of the trust manifest.
+ *
+ * The artifacts are wired from `:bookmarks:shadowJar` through its task PROVIDER, which carries both
+ * the file and the dependency, so this task is ordered after the shaded jar is built without any
+ * `dependsOn` string and without realising that task during this project's configuration. The file
+ * NAME is derived from the coordinate rather than from the task's archive property for the same
+ * reason: it is knowable without asking the other project anything.
+ */
+val generateModuleDigests = tasks.register<GenerateModuleDigests>("generateModuleDigests") {
+    description = "Records the SHA-256 of each shaded module artifact into the compat jar (QA S7-1)."
+    group = "build"
+    moduleArtifactNames.set(
+        hostedModules.mapValues { (_, artifactId) -> "$artifactId-$backendVersion.jar" }
+    )
+    hostedModules.values.distinct().forEach { artifactId ->
+        moduleArtifacts.from(rootProject.project(":$artifactId").tasks.named("shadowJar"))
+    }
+    outputDirectory.set(layout.buildDirectory.dir("generated/module-digests"))
 }
 
 // Wiring the generator's output directory in as a resource source directory is what puts the file
@@ -306,6 +612,28 @@ val generateModulesProperties = tasks.register<GenerateModulesProperties>("gener
 // an explicit `dependsOn`.
 sourceSets.named("main") {
     resources.srcDir(generateModulesProperties.flatMap { it.outputDirectory })
+}
+
+// The digest manifest is attached in the two places that reach a RUNTIME classpath -- the published
+// jar, and this module's own test resources -- and DELIBERATELY NOT to `sourceSets.main.resources`.
+//
+// `main` resources feed `processResources`, which feeds `:clojure-compat:classes`, which
+// `:bookmarks:compileKotlin` consumes through the CLASSES variant `java-library` exposes. Adding a
+// task that depends on `:bookmarks:shadowJar` there recreates the measured cycle recorded at the top
+// of this file. `tasks.jar` and the test source set are both downstream of everything `:bookmarks`
+// compiles against, so neither closes that loop.
+//
+// The consequence for a reader of the build layout is worth stating: the digest resource is present
+// in `build/libs/clojure-compat-<version>.jar` and in `build/resources/test`, and absent from
+// `build/resources/main`. That is intentional. The two runtime shapes production uses -- the
+// published jar resolved through `deps.edn`, and the same jar's contents merged into the release
+// uberjar -- both carry it, which is what `ModuleClassLoader`'s fail-closed rule requires.
+tasks.named<Jar>("jar") {
+    from(generateModuleDigests.flatMap { it.outputDirectory })
+}
+
+sourceSets.named("test") {
+    resources.srcDir(generateModuleDigests.flatMap { it.outputDirectory })
 }
 
 // =====================================================================================

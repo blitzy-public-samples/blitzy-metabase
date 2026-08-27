@@ -4,15 +4,24 @@
  *  adjustments deliberately not made
  * ============================================================================
  *
- *  Three overrides. Two of them only *hold* something already true, which is not
- *  an admission of redundancy: the three concerns AAP §0.4.4 assigns to this
- *  file — message converters, validator wiring and exception-resolver order —
- *  each decide part of the frozen `/api/bookmark` wire format (AAP §0.2.4,
- *  §0.10.2), and each is currently decided correctly by Spring Boot's own
- *  auto-configuration. The engineering question is therefore not "what should
- *  this file configure" but "what must stop being silently true before the
- *  module answers a request wrongly", and the answer to that is a fail-fast
- *  check, not a re-registration.
+ *  Three overrides and one bean. Two of the overrides only *hold* something
+ *  already true, which is not an admission of redundancy: the three concerns AAP
+ *  §0.4.4 assigns to this file — message converters, validator wiring and
+ *  exception-resolver order — each decide part of the frozen `/api/bookmark`
+ *  wire format (AAP §0.2.4, §0.10.2), and two of the three are decided correctly
+ *  by Spring Boot's own auto-configuration. The engineering question is therefore
+ *  not "what should this file configure" but "what must stop being silently true
+ *  before the module answers a request wrongly", and for those two the answer is
+ *  a fail-fast check, not a re-registration.
+ *
+ *  The bean is the third of those concerns, validator wiring, and it is declared
+ *  rather than held for a reason that is not about the wire format at all: Boot's
+ *  own validator bean interpolates constraint messages through Hibernate
+ *  Validator's default interpolator, which requires a Jakarta EL implementation
+ *  on the classpath — and the EL implementation Boot supplies is a Tomcat
+ *  artifact that AAP §0.10.3 forbids inside the child loader. Declaring the
+ *  validator with an EL-free interpolator is what lets the artifact go, without
+ *  changing a single byte of the validation-400 body. See [WebConfig.defaultValidator].
  *
  *  The third override is a genuine change, and it is here because a Boot
  *  default DIVERGES from the retained stack rather than agreeing with it:
@@ -58,14 +67,21 @@
 package metabase.bookmarks.config
 
 import java.nio.charset.StandardCharsets
+import org.hibernate.validator.messageinterpolation.ParameterMessageInterpolator
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.ObjectProvider
+import org.springframework.beans.factory.config.BeanDefinition
+import org.springframework.boot.validation.autoconfigure.ValidationConfigurationCustomizer
+import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.context.annotation.Role
 import org.springframework.http.MediaType
 import org.springframework.http.converter.AbstractJacksonHttpMessageConverter
 import org.springframework.http.converter.HttpMessageConverter
 import org.springframework.http.converter.HttpMessageConverters
 import org.springframework.http.converter.StringHttpMessageConverter
+import org.springframework.validation.beanvalidation.LocalValidatorFactoryBean
 import org.springframework.web.servlet.HandlerExceptionResolver
 import org.springframework.web.servlet.config.annotation.ContentNegotiationConfigurer
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer
@@ -76,11 +92,18 @@ import tools.jackson.databind.json.JsonMapper
  * Additive WebMVC configuration for the ported `/api/bookmark` module.
  *
  * Discovered by the component scan rooted at `metabase.bookmarks.BookmarksApplication`; there is
- * deliberately no `@ComponentScan`, no `@Import` and no manual registration. `proxyBeanMethods =
- * false` because this class declares no `@Bean` method, so the CGLIB subclass Spring would
- * otherwise create buys nothing (AAP §0.4.4). The root build applies the Kotlin all-open/`spring`
- * plugin, so the class is already non-final where proxying *is* wanted — no hand-written `open`
- * modifier belongs on it.
+ * deliberately no `@ComponentScan`, no `@Import` and no manual registration. The root build applies
+ * the Kotlin all-open/`spring` plugin, so the class is already non-final where proxying *is* wanted
+ * — no hand-written `open` modifier belongs on it.
+ *
+ * `proxyBeanMethods = false` stays, and now that this class declares one `@Bean` method that is a
+ * statement worth making rather than a triviality. The CGLIB subclass exists for exactly one
+ * purpose: to make an inter-bean method call — one `@Bean` method invoking another on `this` —
+ * return the singleton instead of a second instance. [defaultValidator] is called by nobody in this
+ * class, takes its only collaborator as a parameter, and is a singleton by the container's own
+ * bookkeeping, so the proxy would add a class-generation step and a subclass to every stack trace
+ * and change nothing observable. Adding a second `@Bean` method that calls the first is the one
+ * change that would require revisiting this (AAP §0.4.4).
  *
  * ## The constraint that governs the whole file: additive, never a replacement
  *
@@ -110,19 +133,28 @@ import tools.jackson.databind.json.JsonMapper
  *     handler adapter ends up holding is backed by that very instance. Both facts are correct and
  *     both are load-bearing, so [configureMessageConverters] holds them rather than restating
  *     them.
- *  2. **Validator wiring.** `ValidationAutoConfiguration` contributes `defaultValidator`, a
- *     `LocalValidatorFactoryBean` over the child-loaded Hibernate Validator, and Boot's WebMVC
- *     configuration wraps it in a `ValidatorAdapter` that the request-mapping handler adapter's
- *     binding initializer uses. So `@Valid @RequestBody` already raises
- *     `MethodArgumentNotValidException`, which is the single translation path
- *     `web/BookmarkExceptionHandler.kt` declares for that body. `getValidator` is therefore **not**
- *     overridden: returning anything from it replaces Boot's adapter, and returning `null` is an
- *     empty override that advertises an intent that does not exist. Just as important, nothing here
- *     performs a Jakarta Validation provider lookup of its own. That lookup consults the thread
- *     context class loader, a child-only Hibernate Validator is invisible from the parent loader,
- *     and the host installs the module loader as thread context class loader around `init` and
- *     around every dispatch — so the lookup must stay where Boot does it, on a thread that has
- *     already been prepared, and never be moved onto one that has not.
+ *  2. **Validator wiring.** Boot's `ValidationAutoConfiguration` would contribute
+ *     `defaultValidator`, a `LocalValidatorFactoryBean` over the child-loaded Hibernate Validator,
+ *     and Boot's WebMVC configuration wraps whichever `jakarta.validation.Validator` bean it finds
+ *     in a `ValidatorAdapter` that the request-mapping handler adapter's binding initializer uses.
+ *     So `@Valid @RequestBody` raises `MethodArgumentNotValidException`, which is the single
+ *     translation path `web/BookmarkExceptionHandler.kt` declares for that body. This file now
+ *     declares that bean itself — [defaultValidator] — for the one reason recorded there: to fix a
+ *     message interpolator that cannot evaluate an expression language, so that no Jakarta EL
+ *     implementation has to be packaged in the child artifact (QA finding S7-2). Everything else
+ *     about the wiring is unchanged, including the bean name, so Boot's
+ *     `@ConditionalOnMissingBean(jakarta.validation.Validator)` backs off cleanly and its
+ *     `PrimaryDefaultValidatorPostProcessor` still marks the bean primary.
+ *
+ *     `getValidator` remains **not** overridden: returning anything from it replaces Boot's
+ *     adapter, and returning `null` is an empty override that advertises an intent that does not
+ *     exist. Just as important, nothing here performs a Jakarta Validation *provider* lookup of its
+ *     own — [defaultValidator] hands Spring a factory bean and lets Spring do the lookup, exactly
+ *     as Boot's own bean does. That lookup consults the thread context class loader, a child-only
+ *     Hibernate Validator is invisible from the parent loader, and the host installs the module
+ *     loader as thread context class loader around `init` and around every dispatch — so the lookup
+ *     must stay where Spring does it, on a thread that has already been prepared, and never be
+ *     moved onto one that has not.
  *  3. **Exception-resolver order.** The chain Boot builds is
  *     `[ExceptionHandlerExceptionResolver, ResponseStatusExceptionResolver,
  *     DefaultHandlerExceptionResolver]`, so `@RestControllerAdvice` already wins. [
@@ -235,6 +267,98 @@ class WebConfig(
      */
     private val jsonMapper: JsonMapper,
 ) : WebMvcConfigurer {
+
+    /**
+     * The module's Jakarta Validation validator, with a message interpolator that cannot evaluate
+     * an expression language.
+     *
+     * ## Why this bean exists at all
+     *
+     * QA finding S7-2. `spring-boot-starter-validation:4.1.0` reaches
+     * `org.apache.tomcat.embed:tomcat-embed-el:11.0.22` through `spring-boot-validation`, and the
+     * Shadow plugin folded 107 `org.apache.el` and 63 `jakarta.el` classes into the child
+     * artifact, where child-first delegation made `org.apache.el.ExpressionFactoryImpl` the copy
+     * that loads. AAP §0.10.3 admits no such artifact: the Scope A audit asserts this module's
+     * `runtimeClasspath` "contains no Tomcat artifact, no Logback artifact, and exactly one Jakarta
+     * Servlet API at 6.1.0". `backend/bookmarks/build.gradle.kts` now excludes the
+     * `org.apache.tomcat.embed` group outright, and Hibernate Validator's default interpolator —
+     * `ResourceBundleMessageInterpolator` — needs Jakarta EL to construct. This bean is what makes
+     * that removal a decision rather than a breakage.
+     *
+     * ## Why `ParameterMessageInterpolator` is the right replacement and not a downgrade
+     *
+     * It ships inside `hibernate-validator` itself, so nothing is added to the artifact to get it —
+     * that is precisely the property that made it preferable to declaring a non-Tomcat EL engine
+     * such as `org.glassfish.expressly:expressly`, which would have put an unused expression
+     * evaluator back in the child loader under a different coordinate. It is also
+     * `AbstractMessageInterpolator`-derived, so it still resolves a `{key}` message against the
+     * constraint resource bundles and still substitutes constraint attributes (`{min}`, `{value}`);
+     * the single capability it drops is `${...}` EL evaluation.
+     *
+     * Nothing in this module uses that capability. Every constraint declares a LITERAL message —
+     * `MESSAGE_TYPE_REQUIRED`, `MESSAGE_TYPE_INVALID`, `MESSAGE_ITEM_ID_REQUIRED`,
+     * `MESSAGE_ITEM_ID_POSITIVE` in `web/dto/BookmarkOrderingDto.kt` and
+     * `MESSAGE_ORDERINGS_REQUIRED` in `web/dto/ReorderRequest.kt` — none of which contains a brace
+     * or a `$`, and `web/BookmarkExceptionHandler.kt` prefers its own per-path text over the
+     * constraint message in any case, falling back to the interpolated message only for a path it
+     * does not know. So the frozen validation-400 body of AAP §0.10.2 is unchanged by construction,
+     * and `BookmarkControllerTest` measures that rather than leaving it argued.
+     *
+     * Fixing the interpolator in code, rather than relying on Boot's `MessageInterpolatorFactory`
+     * falling back to this same class when EL is absent, is the point of declaring the bean:
+     * the fallback is exception-driven and classpath-dependent, so EL interpolation would silently
+     * return the day any artifact reintroduced `jakarta.el`. Stated here, it cannot — which is the
+     * security property, not merely the packaging one, since an interpolated `${...}` in a
+     * constraint message is an expression-evaluation surface reachable from request validation.
+     *
+     * ## What is deliberately identical to the bean this replaces
+     *
+     *  - **The bean name.** `defaultValidator` is the name Boot's
+     *    `@ConditionalOnMissingBean(jakarta.validation.Validator)` looks past and the literal name
+     *    its `PrimaryDefaultValidatorPostProcessor` marks primary, which is what keeps
+     *    `defaultValidator` unambiguous against WebMVC's own `mvcValidator` bean. Renaming the
+     *    method would silently change both.
+     *  - **The type.** `LocalValidatorFactoryBean`, so Spring performs the provider lookup on the
+     *    prepared thread and `ValidatorAdapter` wraps it exactly as before.
+     *  - **The customizer contract.** Any `ValidationConfigurationCustomizer` bean is applied to the
+     *    Jakarta `Configuration`, in order, as Boot's bean does. No such bean exists in this context
+     *    today; wiring it anyway is what stops a future one from being silently ignored. Spring
+     *    applies this initializer *after* the interpolator above, so a customizer can still override
+     *    the interpolator deliberately — and only deliberately.
+     *  - **`ROLE_INFRASTRUCTURE`.** Framework plumbing rather than an application bean, as Boot
+     *    declares it.
+     *
+     * The one thing NOT carried over is Boot's `MessageInterpolatorFactory`, whose
+     * `MessageSourceMessageInterpolator` wrapper resolves `{key}` against the Spring `MessageSource`
+     * before delegating. It is package-private and cannot be reconstructed here, and it is
+     * immaterial: this context registers no message bundle, and no constraint message in this module
+     * is a bundle key.
+     *
+     * @param validationConfigurationCustomizers every `ValidationConfigurationCustomizer` bean in
+     *   this context, resolved lazily and in order when the factory bean initializes.
+     * @return the validator bean WebMVC binds `@Valid @RequestBody` against.
+     */
+    @Bean
+    @Role(BeanDefinition.ROLE_INFRASTRUCTURE)
+    fun defaultValidator(
+        validationConfigurationCustomizers: ObjectProvider<ValidationConfigurationCustomizer>,
+    ): LocalValidatorFactoryBean {
+        val validator = LocalValidatorFactoryBean()
+        validator.messageInterpolator = ParameterMessageInterpolator()
+        validator.setConfigurationInitializer { configuration ->
+            validationConfigurationCustomizers.orderedStream().forEach { customizer ->
+                customizer.customize(configuration)
+            }
+        }
+        LOGGER.info(
+            "Bookmarks module validator configured with {}: constraint messages are interpolated without a " +
+                "Jakarta EL engine, so no Tomcat EL artifact is packaged in the child loader (QA finding " +
+                "S7-2). Every constraint in this module declares a literal message, so no expression is " +
+                "interpolated and the validation-400 body is unchanged.",
+            ParameterMessageInterpolator::class.java.name,
+        )
+        return validator
+    }
 
     /**
      * Ignores the request's `Accept` header entirely and fixes `application/json` as the one

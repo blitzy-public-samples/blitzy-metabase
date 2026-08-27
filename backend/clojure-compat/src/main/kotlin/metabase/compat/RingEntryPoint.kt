@@ -469,8 +469,16 @@ public object RingEntryPoint {
  *
  * @property loader the child-first loader over this module's single artifact.
  * @property module the SPI implementation whose [ModuleHandler.routePrefix] matched.
+ * @property verifiedProvider the class name that was checked against the trust manifest when this
+ *   value was built (QA finding S7-1). Carried rather than recomputed so the invariant travels with
+ *   the value: anything that constructs a `DiscoveredModule` has to state which class it verified,
+ *   and [ModuleDispatchHandler] re-checks the module against it before it will serve a request.
  */
-private class DiscoveredModule(val loader: ModuleClassLoader, val module: ModuleHandler)
+private class DiscoveredModule(
+    val loader: ModuleClassLoader,
+    val module: ModuleHandler,
+    val verifiedProvider: String,
+)
 
 /**
  * The lazily mounted module behind one route prefix: discover, then start, each at most once.
@@ -620,11 +628,67 @@ private class ModuleMount(val routePrefix: String) {
         val artifact: URL = moduleLoader.resolveArtifactUrl()
         val candidates: List<ModuleHandler> = moduleLoader.withContextClassLoader { providersIn(moduleLoader) }
         val matches: List<ModuleHandler> = candidates.filter { candidate -> candidate.routePrefix == routePrefix }
-        return when (matches.size) {
-            1 -> DiscoveredModule(moduleLoader, matches.single())
+        val selected: ModuleHandler = when (matches.size) {
+            1 -> matches.single()
             0 -> error(noProviderMessage(artifact, candidates, moduleLoader))
             else -> error(ambiguousProviderMessage(artifact, matches))
         }
+        verifyProviderIdentity(selected, artifact)
+        return DiscoveredModule(moduleLoader, selected, selected.javaClass.name)
+    }
+
+    /**
+     * Rejects a provider whose class is not the one this build recorded for [routePrefix] -- before
+     * `init`, before any `handle`, and before the mount is remembered (QA finding S7-1).
+     *
+     * ### What this adds, and what it honestly does not
+     *
+     * Selection above is by [ModuleHandler.routePrefix] equality, which is a value the provider
+     * itself supplies: any class that implements the SPI and claims `"/bookmark"` was mounted, which
+     * is precisely what QA exploited -- their `qa.tamper.UnexpectedProvider` claimed the prefix and
+     * answered HTTP 418. So the selected provider is checked against
+     * `ModuleClassLoader.expectedProviderFor`, which reads the expected class out of the trust
+     * manifest inside compat's own artifact.
+     *
+     * This is DEFENCE IN DEPTH and the ordering is worth being precise about, because overstating it
+     * would be worse than omitting it: by the time `ServiceLoader` has handed back an instance, that
+     * class has been loaded, linked and instantiated, so its static initialiser and constructor have
+     * already run. The check that actually prevents a rogue provider from executing is the one
+     * `ModuleClassLoader.validateArtifact` performs on the artifact's descriptor as inert zip text,
+     * before any loader is given the jar. What THIS check adds is a second, independent gate on a
+     * different path: it fails a mount even if the artifact-level check were bypassed or removed, it
+     * covers the case where the recorded provider and the artifact's descriptor disagree, and it
+     * stops `init` -- which builds a Spring context and takes a database connection -- from running
+     * against a class the host did not expect.
+     *
+     * A [ModuleArtifactUntrustedException] rather than an `IllegalStateException`, so the failure
+     * reads the same way at both layers and `RingEntryPointHandler` hands it to the host's `raise`
+     * continuation with its cause intact.
+     */
+    private fun verifyProviderIdentity(selected: ModuleHandler, artifact: URL) {
+        // A list, and in production a singleton: the trust manifest records one provider per module
+        // key. Membership rather than equality is what keeps this correct for an artifact that
+        // legitimately declares several handlers, without weakening the production case at all.
+        val expected: List<String> = ModuleClassLoader.expectedProvidersFor(routePrefix)
+        val actual: String = selected.javaClass.name
+        if (actual in expected) {
+            return
+        }
+        throw ModuleArtifactUntrustedException(
+            "The provider claiming route prefix \"$routePrefix\" is $actual, and the provider(s) " +
+                "this clojure-compat artifact records for that prefix are " +
+                "${expected.joinToString().ifEmpty { "(none)" }}. THE MODULE HAS " +
+                "NOT BEEN INITIALIZED: this runs before ModuleHandler.init and before any request is " +
+                "dispatched, so no Spring context has been built and no database connection taken -- " +
+                "but note that $actual has been loaded and constructed by ServiceLoader, because " +
+                "selection by routePrefix requires an instance. The check that keeps an unexpected " +
+                "provider from being loaded at all is the artifact-level descriptor comparison in " +
+                "ModuleClassLoader, which reads the provider name out of the jar as text; this is the " +
+                "second gate on the mount path. Artifact: $artifact. If the module's provider " +
+                "descriptor has legitimately changed, republish the backend artifacts so the compat " +
+                "trust manifest is regenerated from it: `bb backend-publish` " +
+                "(cd backend && ./gradlew publishToMavenLocal)."
+        )
     }
 
     /**
@@ -690,7 +754,9 @@ private class ModuleMount(val routePrefix: String) {
         val ready: DiscoveredModule = discovered()
         val guarded: IFn = ScopeGuard.wrap(
             ready.module.operations,
-            ModuleDispatchHandler(ready.loader, ready.module),
+            // The verified class name travels into the dispatch handler, which refuses to be
+            // constructed around a module that is not it (QA finding S7-1).
+            ModuleDispatchHandler(ready.loader, ready.module, ready.verifiedProvider),
         )
         warmBoundaryNamespaces()
         val host = HostServices(BoundaryFacadeImpl(), AppDbDataSource())
@@ -952,14 +1018,45 @@ private class MountingRingHandler(private val mount: ModuleMount) : AFn() {
  * One virtual call, no queue, no executor, no future. See [RingEntryPoint] for why that is a
  * correctness contract rather than a performance choice.
  *
+ * ## The provider identity is re-asserted where `handle` is called (QA finding S7-1)
+ *
+ * This class is the only thing that calls [ModuleHandler.handle], so the invariant "the module that
+ * serves requests is the one the trust manifest names" is checked HERE as well as in
+ * `ModuleMount.discover`, at construction: a `DiscoveredModule` cannot exist without a verified
+ * class name, and this handler cannot exist around a module that is not it. That closes the mount
+ * path against a future change that assembles a dispatch chain without going through discovery --
+ * the class is constructible, so the guarantee belongs to it rather than to its current caller.
+ *
+ * It is checked once, at construction, and NOT per request: the module reference is a `val` on an
+ * immutable object, so a per-request comparison would compare a field with itself and buy nothing
+ * but the appearance of rigour. What a request is protected by is that this object could not have
+ * been built around an unverified provider.
+ *
  * @param loader the module's own child-first loader, installed as the context classloader for
  *   the duration of the module call.
  * @param module the discovered and initialized SPI implementation.
+ * @param verifiedProvider the class name checked against the compat trust manifest during discovery.
  */
 private class ModuleDispatchHandler(
     private val loader: ModuleClassLoader,
     private val module: ModuleHandler,
+    verifiedProvider: String,
 ) : AFn() {
+
+    init {
+        val actual = module.javaClass.name
+        if (actual != verifiedProvider) {
+            throw ModuleArtifactUntrustedException(
+                "Refusing to serve route prefix \"${module.routePrefix}\" from $actual: the provider " +
+                    "verified against this clojure-compat artifact's trust manifest is " +
+                    "$verifiedProvider. No request has been dispatched -- this is checked while the " +
+                    "handler chain is built, before ModuleHandler.handle can be reached. A mismatch " +
+                    "here means a dispatch chain was assembled around a module that discovery did not " +
+                    "verify, which is a defect in this file rather than a tampered artifact; the " +
+                    "artifact-level checks in ModuleClassLoader are what a tampered artifact fails."
+            )
+        }
+    }
 
     /**
      * Serves one request: `(handler request respond raise)`.

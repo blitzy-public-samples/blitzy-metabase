@@ -131,6 +131,7 @@ import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.SQLException
 import java.util.Collections
+import java.util.Properties
 import java.util.ServiceLoader
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -140,6 +141,8 @@ import java.util.jar.JarFile
 import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
 import java.util.logging.Logger
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
 import javax.sql.DataSource
 import javax.tools.DiagnosticCollector
 import javax.tools.JavaFileObject
@@ -216,6 +219,25 @@ class ModulePackagingTest {
 
         /** The manifest the compat jar carries; read from `ModuleClassLoader`'s OWN classloader. */
         const val MODULES_PROPERTIES_RESOURCE = "metabase/compat/modules.properties"
+
+        /** The generated manifest that pins each module's SHA-256 (QA finding S7-1). */
+        const val MODULE_DIGESTS_RESOURCE = "metabase/compat/module-digests.properties"
+
+        /** The refusal type a substituted artifact must produce, by name: the probe prints a class name. */
+        const val UNTRUSTED_EXCEPTION_CLASS_NAME = "metabase.compat.ModuleArtifactUntrustedException"
+
+        /**
+         * The provider QA's substituted artifact declared, and the class their tampered release answered
+         * HTTP 418 from. Nothing in this tree defines it, which is deliberate: a load attempt on this
+         * name would fail loudly, so its absence from every diagnostic is evidence nothing was loaded.
+         */
+        const val SUBSTITUTE_PROVIDER_CLASS = "qa.tamper.UnexpectedProvider"
+
+        /** A stored entry that makes a substitute a plausible artifact rather than an empty archive. */
+        const val SUBSTITUTE_PAYLOAD_ENTRY = "data/substituted-payload.txt"
+
+        /** Enough bytes that a substitute is a real archive with a real central directory. */
+        const val SUBSTITUTE_PAYLOAD_BYTES = 4096
 
         /** Where `bin/build.sh:57` copies the shaded jar inside the release uberjar. */
         const val EMBEDDED_MODULE_DIRECTORY = "META-INF/metabase-modules/"
@@ -2936,6 +2958,319 @@ class ModulePackagingTest {
             stream.putNextEntry(JarEntry(entryName))
             Files.copy(source, stream)
             stream.closeEntry()
+        }
+    }
+
+    // =============================================================================================
+    // Region 16 -- artifact TRUST, against the REAL trust manifests (QA finding S7-1).
+    //
+    // Region 14 proves a DAMAGED artifact is refused. QA asked a different question and the answer
+    // was worse: they built a structurally valid jar whose every CRC was intact, put it where the
+    // manifest says the module lives, and `ServiceLoader` instantiated the provider it declared --
+    // static initialiser, constructor, `routePrefix`, `operations`, `init` and `handle` -- so a
+    // tampered release answered HTTP 418 from `qa.tamper.UnexpectedProvider`. Arbitrary code under
+    // the Metabase service account, before any legitimate module logic.
+    //
+    // These tests are the ones that matter most for that finding, because unlike
+    // `clojure-compat`'s own suite this module CANNOT install a trust override -- `ModuleTrustAnchor`
+    // is `internal` to compat's Kotlin module, so nothing here can reach it. Every assertion below is
+    // therefore measured against the digest and provider the shipped compat artifact really records,
+    // over the real shaded jar, on the real location legs.
+    //
+    // One consequence is worth stating rather than leaving to be discovered: the digest pass runs
+    // BEFORE the descriptor-name pass, so a substituted artifact is refused for its bytes here
+    // whatever its descriptor says. The descriptor-name pass, and the proof that a rogue provider's
+    // static initialiser never runs, are asserted in `ModuleClassLoaderTest` and `RingEntryPointTest`
+    // where the digest can be stated deliberately.
+    // =============================================================================================
+
+    @Test
+    @DisplayName("Trust: the shipped manifests pin THIS shaded artifact, by digest and by provider")
+    fun theTrustManifestPinsTheArtifactUnderTest() {
+        // The positive direction, and the assertion every other test in this region depends on: if the
+        // recorded digest were not this jar's, every location leg would fail and the diagnosis would be
+        // "packaging is broken" rather than "the compat jar and the module jar came from two builds".
+        val recordedDigest = trustManifestValue(MODULE_DIGESTS_RESOURCE, "$BOOKMARK_MODULE_KEY.sha256")
+        val recordedProvider = trustManifestValue(MODULES_PROPERTIES_RESOURCE, "$BOOKMARK_MODULE_KEY.provider")
+
+        assertEquals(
+            sha256(shadedJar),
+            recordedDigest,
+            "The digest `generateModuleDigests` recorded in $MODULE_DIGESTS_RESOURCE must be the digest " +
+                "of the shaded artifact under test (${shadedJar.name}). The backend jars are not " +
+                "byte-reproducible, so this holds only when the compat jar and the module jar come from " +
+                "ONE build -- which is what `bb backend-publish` produces and what the runtime then " +
+                "requires."
+        )
+        assertEquals(
+            BOOKMARKS_MODULE_CLASS_NAME,
+            recordedProvider,
+            "The provider `generateModulesProperties` recorded must be the class the module's committed " +
+                "META-INF/services descriptor names (AAP 0.5.1)."
+        )
+        assertEquals(
+            serviceProviderNames(shadedJarEntryText(MODULE_HANDLER_SERVICE_RESOURCE)),
+            listOf(recordedProvider),
+            "The recorded provider and the descriptor INSIDE the artifact must agree: the recorded value " +
+                "is read from the module's source descriptor at configuration time, and the artifact's is " +
+                "packaged from the same file, so a disagreement means the two came from different trees."
+        )
+    }
+
+    @Test
+    @DisplayName("Trust: an intact substitute at the registered coordinate is refused, not loaded")
+    fun aSubstitutedArtifactAtTheCoordinateIsRefused() {
+        // Vector 1 of the five QA proved: same-GAV replacement in the local Maven repository. The
+        // substitute is exactly what QA built -- a structurally valid, CRC-clean jar declaring the SPI
+        // descriptor, here naming their `qa.tamper.UnexpectedProvider`.
+        val repository = Files.createDirectories(workspace.resolve("substituted-repo"))
+        val substitute = coordinate.resolveIn(repository)
+        Files.createDirectories(substitute.parent)
+        writeIntactSubstituteArtifact(substitute)
+
+        val probe = runLocateProbe("substituted-repository", emptyList(), repository)
+
+        assertUntrustedDiagnostic(probe, "the local Maven repository leg", substitute)
+        assertTrue(
+            probe.field("message").contains(sha256(substitute.toFile())),
+            "The refusal must name the digest of the artifact actually on disk, so an operator can " +
+                "identify it. It was: ${probe.field("message")}"
+        )
+    }
+
+    @Test
+    @DisplayName("Trust: a substituted EMBEDDED copy is refused without falling through to the repository")
+    fun aSubstitutedEmbeddedCopyIsRefusedRatherThanFallingThrough() {
+        // Vector 2: the ordinary embedded resource. A HEALTHY artifact is published at the coordinate on
+        // purpose -- a bad embedded copy must fail loudly rather than quietly resolve whatever the
+        // machine's repository happens to hold, which would make a shipped artifact's behaviour depend
+        // on a developer's ~/.m2.
+        val repository = mavenRepositoryHoldingTheArtifact("substituted-embedded-repo")
+        val embeddedRoot = Files.createDirectories(workspace.resolve("substituted-embedded-classes"))
+        val substitute = embeddedRoot.resolve(EMBEDDED_MODULE_DIRECTORY).resolve(coordinate.jarFileName)
+        Files.createDirectories(substitute.parent)
+        writeIntactSubstituteArtifact(substitute)
+
+        val probe = runLocateProbe("substituted-embedded", listOf(embeddedRoot.toString()), repository)
+
+        assertUntrustedDiagnostic(probe, "the embedded-resource leg", substitute)
+        assertTrue(
+            probe.field("message").contains(sha256(substitute.toFile())),
+            "The digest named must be the SUBSTITUTE's, which is what proves the embedded leg was the " +
+                "one refused rather than the healthy published copy at the same coordinate quietly " +
+                "resolving instead. It was: ${probe.field("message")}"
+        )
+        assertFalse(
+            probe.field("message").contains(SUBSTITUTE_PROVIDER_CLASS),
+            "The refusal happens at the digest pass, before the descriptor is read, so the substitute's " +
+                "provider name must not appear -- and the class must certainly not have been loaded. It " +
+                "was: ${probe.field("message")}"
+        )
+    }
+
+    @Test
+    @DisplayName("Trust: a substituted NESTED embedded jar inside a release-shaped uberjar is refused")
+    fun aSubstitutedNestedEmbeddedJarIsRefused() {
+        // Vector 3: the nested `META-INF/metabase-modules/bookmarks-<version>.jar` inside a real
+        // release uberjar -- the shape QA drove to an HTTP 418. `bin/build.sh` now verifies the module
+        // jar against this same recorded digest BEFORE embedding it, so a release cannot be built this
+        // way through the supported path; this asserts the runtime refuses one built any other way.
+        val repository = mavenRepositoryHoldingTheArtifact("substituted-nested-repo")
+        val substitute = workspace.resolve("substituted-nested-module.jar")
+        writeIntactSubstituteArtifact(substitute)
+        val outerJar = workspace.resolve("substituted-nested-uberjar.jar")
+        packageJarWithBinaryEntry(
+            jar = outerJar,
+            entryName = EMBEDDED_MODULE_DIRECTORY + coordinate.jarFileName,
+            source = substitute,
+            title = "synthetic-uberjar-with-a-substituted-module",
+        )
+
+        val probe = runLocateProbe("substituted-nested", listOf(outerJar.toString()), repository)
+
+        assertUntrustedDiagnostic(probe, "the nested embedded copy", null)
+        assertTrue(
+            probe.field("message").contains(sha256(substitute.toFile())),
+            "The refusal must name the digest of the EXTRACTED copy, which is the substitute's. It was: " +
+                "${probe.field("message")}"
+        )
+    }
+
+    @Test
+    @DisplayName("Trust: a trust manifest planted EARLIER on the classpath cannot redirect the coordinate")
+    fun aPlantedTrustManifestCannotRedirectTheCoordinate() {
+        // Vector 4: manifest-coordinate redirect, and the one this test exists for. Before the fix both
+        // manifests were read with `getResource`, which answers with whatever copy is EARLIEST on the
+        // classpath -- so a planted copy could name a coordinate of the attacker's choosing and a
+        // planted digest could bless the artifact sitting there. This is the full exploit: both
+        // manifests planted, consistent with each other, and placed FIRST.
+        //
+        // `runLocateProbe` puts the roots it is given ahead of compat's own, which is exactly the
+        // ordering a release uberjar produces and the ordering a compat unit test cannot construct.
+        val repository = mavenRepositoryHoldingTheArtifact("planted-manifest-repo")
+        val attackerVersion = "${coordinate.version}-attacker"
+        val attackerCoordinate = ParsedCoordinate(coordinate.group, coordinate.artifact, attackerVersion)
+        val attackerJar = attackerCoordinate.resolveIn(repository)
+        Files.createDirectories(attackerJar.parent)
+        writeIntactSubstituteArtifact(attackerJar)
+
+        val plantedRoot = Files.createDirectories(workspace.resolve("planted-manifest-classes"))
+        val plantedDirectory = Files.createDirectories(plantedRoot.resolve(COMPAT_ENTRY_PREFIX))
+        Files.writeString(
+            plantedDirectory.resolve("modules.properties"),
+            "# planted by ModulePackagingTest\n$BOOKMARK_MODULE_KEY=${attackerCoordinate.gav}\n" +
+                "$BOOKMARK_MODULE_KEY.provider=$SUBSTITUTE_PROVIDER_CLASS\n",
+            StandardCharsets.UTF_8,
+        )
+        Files.writeString(
+            plantedDirectory.resolve("module-digests.properties"),
+            "# planted by ModulePackagingTest\n" +
+                "$BOOKMARK_MODULE_KEY.sha256=${sha256(attackerJar.toFile())}\n",
+            StandardCharsets.UTF_8,
+        )
+
+        val probe = runLocateProbe("planted-manifest", listOf(plantedRoot.toString()), repository)
+
+        assertTrue(
+            probe.succeeded,
+            "The planted copies must be IGNORED, leaving the genuine coordinate resolvable. A failure " +
+                "here would mean the reader let a planted copy break the mount instead of ignoring it. " +
+                "It reported:\n$probe"
+        )
+        assertEquals(
+            sha256(shadedJar),
+            probe.field("sha256"),
+            "The artifact resolved must be the GENUINE shaded jar at ${coordinate.gav}. Resolving the " +
+                "attacker's jar at ${attackerCoordinate.gav} instead is the redirect QA proved: the " +
+                "manifests are read from the copy inside compat's OWN code source, so a copy planted " +
+                "earlier on the classpath is inert."
+        )
+        assertFalse(
+            probe.field("locate1").contains(attackerVersion),
+            "The resolved URL must not come from the planted coordinate's directory. It was: " +
+                "${probe.field("locate1")}"
+        )
+    }
+
+    // ---- Region 16 helpers ----------------------------------------------------------------------
+
+    /**
+     * Writes an intact, CRC-clean jar that declares the module SPI descriptor -- QA's substitute.
+     *
+     * Every entry is STORED with a correct CRC and the central directory is complete, so the archive
+     * passes the structural pass and the CRC pass in full: the only thing that can refuse it is the
+     * digest. The descriptor names QA's own `qa.tamper.UnexpectedProvider`, which nothing in this tree
+     * defines -- so had the artifact been handed to a classloader the failure would have been a load
+     * attempt on that name, and there is no such failure in any assertion below.
+     */
+    private fun writeIntactSubstituteArtifact(jar: Path) {
+        val manifest = Manifest()
+        manifest.mainAttributes.putValue("Manifest-Version", "1.0")
+        manifest.mainAttributes.putValue("Implementation-Title", "substituted-module-artifact")
+        JarOutputStream(Files.newOutputStream(jar), manifest).use { stream ->
+            mapOf(
+                MODULE_HANDLER_SERVICE_RESOURCE to "# substituted descriptor\n$SUBSTITUTE_PROVIDER_CLASS\n",
+                SUBSTITUTE_PAYLOAD_ENTRY to "substituted payload ${"z".repeat(SUBSTITUTE_PAYLOAD_BYTES)}",
+            ).forEach { (name, body) ->
+                val bytes = body.toByteArray(StandardCharsets.UTF_8)
+                val entry = JarEntry(name).apply {
+                    method = ZipEntry.STORED
+                    size = bytes.size.toLong()
+                    compressedSize = bytes.size.toLong()
+                    crc = CRC32().apply { update(bytes) }.value
+                }
+                stream.putNextEntry(entry)
+                stream.write(bytes)
+                stream.closeEntry()
+            }
+        }
+        // The premise, asserted rather than assumed: nothing about this jar is damaged. If it were, the
+        // refusal below would be corruption and the test would prove the wrong control.
+        JarFile(jar.toFile()).use { archive ->
+            val entries = archive.entries().toList()
+            assertTrue(entries.isNotEmpty(), "the substitute must be a readable archive")
+            entries.forEach { entry -> archive.getInputStream(entry).use { stream -> stream.readBytes() } }
+            assertNotNull(
+                archive.getJarEntry(MODULE_HANDLER_SERVICE_RESOURCE),
+                "the substitute must declare a provider descriptor, so it LOOKS mountable"
+            )
+        }
+    }
+
+    /**
+     * One value out of a generated trust manifest, read from the compat jar this JVM is running.
+     *
+     * Read from `ModuleClassLoader`'s own code source rather than through `getResource`, for the same
+     * reason the production reader anchors: this test JVM's classpath carries more than one copy of
+     * `metabase/compat/modules.properties` -- `deps.edn` lists the published `clojure-compat`
+     * coordinate in its top-level `:deps`, so the retained-Clojure classpath appended to this task
+     * brings an older compat jar with an older manifest inside it. Reading "whatever is first" would
+     * make this assertion depend on classpath order.
+     */
+    private fun trustManifestValue(resourceName: String, key: String): String {
+        val compatJar = codeSourceOf(ModuleClassLoader::class.java)
+            ?: fail("metabase.compat.ModuleClassLoader reports no code source, so its manifests cannot be read")
+        val properties = Properties()
+        JarFile(File(compatJar)).use { archive ->
+            val entry = archive.getJarEntry(resourceName)
+                ?: fail(
+                    "$compatJar carries no $resourceName. It is generated into the compat jar by " +
+                        "`generateModulesProperties` and `generateModuleDigests` " +
+                        "(backend/clojure-compat/build.gradle.kts); without it the runtime fails closed " +
+                        "and no module can be mounted at all."
+                )
+            archive.getInputStream(entry).use(properties::load)
+        }
+        return properties.getProperty(key) ?: fail(
+            "$resourceName in $compatJar records no \"$key\". Recorded keys: " +
+                "${properties.stringPropertyNames().sorted().joinToString()}"
+        )
+    }
+
+    /**
+     * Asserts a probe was refused as UNTRUSTED, with a diagnostic an operator can act on.
+     *
+     * Distinct from [assertCorruptionDiagnostic] because the two failures mean different things and
+     * are handled differently: corruption may be a publication in flight and is retried, intact bytes
+     * from elsewhere read the same way every time and are refused outright. A message that conflated
+     * them would send an operator to republish when the location is compromised, or to a security
+     * escalation when two builds simply disagree.
+     */
+    private fun assertUntrustedDiagnostic(probe: ProbeResult, leg: String, artifact: Path?) {
+        assertFalse(
+            probe.succeeded,
+            "A substituted artifact on $leg must not be handed to a classloader. It reported:\n$probe"
+        )
+        assertEquals(
+            UNTRUSTED_EXCEPTION_CLASS_NAME,
+            probe.field("type"),
+            "A substitution must be reported as untrusted rather than as corruption or absence, so it " +
+                "is not retried and is not mistaken for a bad write. It reported:\n$probe"
+        )
+        val message = probe.field("message")
+        listOf(
+            "NOT THE ARTIFACT THIS BUILD PRODUCED",
+            "has not been loaded",
+            trustManifestValue(MODULE_DIGESTS_RESOURCE, "$BOOKMARK_MODULE_KEY.sha256"),
+            coordinate.gav,
+            "backend-publish",
+            ".sha256",
+        ).forEach { expected ->
+            assertTrue(
+                message.contains(expected),
+                "The refusal must name \"$expected\". It was: $message"
+            )
+        }
+        assertFalse(
+            message.contains("attempted"),
+            "An untrusted artifact must be refused rather than re-read: intact bytes are not transient. " +
+                "It was: $message"
+        )
+        artifact?.let { path ->
+            assertTrue(
+                message.contains(path.toString()),
+                "The refusal must name the location searched, so the artifact can be found. It was: $message"
+            )
         }
     }
 }

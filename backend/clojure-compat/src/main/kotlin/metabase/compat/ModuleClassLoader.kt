@@ -30,11 +30,16 @@
  *      `loadClass` delegation alone does not cover Spring's resource loading or the Jakarta
  *      Validation provider lookup (both consult the TCCL);
  *   3. locates the module's shaded jar -- lazily, on first use -- from the module manifest the
- *      compat jar carries;
+ *      compat jar carries, reading that manifest from its OWN code source so classpath order cannot
+ *      decide which coordinate is loaded;
  *   4. validates that jar exactly once per JVM before anything loads from it, and takes a private
  *      copy of it where a concurrent publisher could otherwise replace it mid-read. A jar that is
  *      present but unreadable is reported as corruption naming the failing entry, rather than being
- *      left to present as "no provider" three frames later.
+ *      left to present as "no provider" three frames later;
+ *   5. refuses to load an artifact that is not the one this build produced -- its SHA-256 must match
+ *      the digest the compat jar records, and its own SPI descriptor must name the recorded provider
+ *      class, checked as inert zip text so a rogue provider is never loaded (QA finding S7-1). See
+ *      "THE TRUST MODEL, IN FULL" below for what that protects and, explicitly, what it does not.
  *
  * It does NOT discover module handlers (that is `RingEntryPoint`'s job, through `ServiceLoader`), it
  * never touches Spring, a Metabase namespace or a database, and it holds no static registry of
@@ -64,15 +69,18 @@ package metabase.compat
 import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.URI
 import java.net.URISyntaxException
 import java.net.URL
 import java.net.URLClassLoader
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.LinkOption
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.Enumeration
 import java.util.Properties
@@ -319,6 +327,232 @@ class ModuleArtifactCorruptException(
     val mayBeAPublishInFlight: Boolean = false,
 ) : IllegalStateException(message, cause)
 
+/**
+ * The located artifact is readable, structurally sound and CRC-clean, and is NOT the artifact this
+ * build produced -- or its identity cannot be established at all.
+ *
+ * ### Why this is a type of its own and not another [ModuleArtifactCorruptException]
+ *
+ * The two say different things to an operator and are handled differently by [ModuleArtifactLocator].
+ * Corruption is a damaged write, and the one shape of it that a publication in flight produces is
+ * retried a bounded number of times because a second read genuinely fixes it. An untrusted artifact
+ * is a file whose bytes are intact and WRONG: re-reading it produces the same wrong bytes, so it is
+ * never retried, and the mount fails immediately with the digests named. Collapsing the two would
+ * mean either retrying a tamper (delaying the report by seconds and logging it as a "publication in
+ * flight", which is precisely the wrong diagnosis) or losing the retry that keeps a cold first
+ * publication from failing a mount.
+ *
+ * Raised for four distinct conditions, each named explicitly in the message:
+ *
+ *  1. the artifact's SHA-256 is not the digest `metabase/compat/module-digests.properties` records;
+ *  2. the artifact's own `META-INF/services/metabase.compat.ModuleHandler` names a provider class
+ *     other than the one `metabase/compat/modules.properties` records -- caught by READING the
+ *     descriptor text out of the zip, so the class named there is never loaded and its static
+ *     initialiser never runs;
+ *  3. no digest or no expected provider is recorded for the module key being loaded (fail closed:
+ *     an unpinned module is exactly the state QA exploited, so it is refused rather than trusted);
+ *  4. the trust manifests themselves are ambiguous -- several copies are visible on the classpath
+ *     and none of them can be attributed to this class's own code source.
+ *
+ * An `IllegalStateException` subclass for the same reason as the other two: the request path's
+ * ordinary unchecked-exception handling reports it without special-casing, and `RingEntryPoint`
+ * re-throws it unchanged rather than translating it into a 500 with no cause.
+ */
+class ModuleArtifactUntrustedException(message: String, cause: Throwable? = null) :
+    IllegalStateException(message, cause)
+
+// =================================================================================================
+// Artifact trust (QA finding S7-1)
+// =================================================================================================
+
+/*
+ * THE TRUST MODEL, IN FULL -- WHAT IT PROTECTS AND WHAT IT DOES NOT
+ * -------------------------------------------------------------------------------------------------
+ * QA replaced the shaded module artifact with a structurally valid, CRC-clean archive of its own --
+ * at the same GAV in the local Maven repository, as the ordinary embedded classpath resource, and as
+ * the nested `META-INF/metabase-modules/bookmarks-<version>.jar` inside a real release uberjar -- and
+ * additionally redirected the coordinate by placing a second `metabase/compat/modules.properties`
+ * earlier on the classpath. Every one of those was accepted: `ServiceLoader` instantiated whatever
+ * provider the replacement declared, `RingEntryPoint` mounted it at `/bookmark`, and the tampered
+ * release answered HTTP 418 from `qa.tamper.UnexpectedProvider`. Static initialiser, constructor,
+ * `routePrefix`, `operations`, `init` and `handle` all ran. That is arbitrary code execution under
+ * the Metabase service account, before any legitimate module logic.
+ *
+ * The control that was missing is IDENTITY. "Present, readable and CRC-clean" says a great deal
+ * about whether a write completed and nothing at all about WHOSE bytes arrived, and the CRCs in a
+ * zip are the attacker's own -- a repack recomputes them. So the compat jar now carries, as
+ * generated resources (`backend/clojure-compat/build.gradle.kts`, `GenerateModulesProperties` and
+ * `GenerateModuleDigests`), the two facts needed to answer it:
+ *
+ *   * `metabase/compat/modules.properties`       -- `<key>=<GAV>` and `<key>.provider=<class>`
+ *   * `metabase/compat/module-digests.properties` -- `<key>.sha256=<hex>`
+ *
+ * and refuses to load any artifact that does not match both, fail-closed when either is unrecorded.
+ *
+ * WHAT THIS CLOSES
+ *   * same-GAV replacement in the local Maven repository -- the digest is computed over the private
+ *     copy actually about to be loaded, after the TOCTOU-closing copy, so the bytes checked are the
+ *     bytes used;
+ *   * replacement of the ordinary embedded classpath resource -- same check, same place;
+ *   * replacement of the nested module jar inside a release uberjar -- same check, and `bin/build.sh`
+ *     additionally verifies the digest at EMBED time so a tampered release is refused before it is
+ *     built rather than only when it boots;
+ *   * coordinate redirect by a shadow `modules.properties` -- the manifests are read from THIS
+ *     class's own code source, and every other visible copy is ignored and named in a WARNING;
+ *     where ownership cannot be decided the load fails rather than guessing;
+ *   * a rogue provider inside an otherwise-legitimate-looking artifact -- the descriptor's TEXT is
+ *     compared against the recorded provider class while it is still inert data in a zip entry, so
+ *     a mismatching class is refused before any classloader is handed the artifact.
+ *
+ * WHAT IT DOES NOT PROTECT AGAINST -- stated plainly, because a trust anchor that is oversold is
+ * worse than none
+ *   * An attacker who can rewrite THE COMPAT JAR ITSELF defeats all of it: the expected digest and
+ *     the expected provider travel inside that jar, so rewriting it rewrites the expectation. The
+ *     same is true of the release uberjar, into which the compat jar's contents are merged -- there
+ *     the module artifact and the manifests that pin it live in one file, and an attacker with write
+ *     access to that file can adjust both consistently.
+ *   * It is a CHECKSUM, not a signature. There is no key, so nothing here proves WHO produced the
+ *     bytes; it proves only that they are the bytes the build that produced these manifests saw.
+ *     The mitigation S7-1 asks for at that outer layer is the `<uberjar>.sha256` file `bin/build.sh`
+ *     now writes next to the release artifact, which lets whoever distributes or deploys it detect
+ *     modification out of band. Signing the release (and verifying the signature at boot) is the
+ *     strictly stronger control and is deliberately out of this checkpoint's scope -- it needs a key
+ *     custody decision that is not this pilot's to make.
+ *   * It says nothing about the CONTENT of a legitimate artifact. A malicious dependency shaded into
+ *     a correctly-digested module jar is a supply-chain question answered by the dependency audit,
+ *     not by this file.
+ *   * It does not pin the artifacts on the PARENT classpath. Only the module artifact this loader is
+ *     about to open is checked; tools.deps resolves the rest.
+ *
+ * A NOTE ON REPRODUCIBILITY, because it changes an operator's mental model. The backend jars are not
+ * byte-reproducible (no `preserveFileTimestamps=false` in any backend build script -- and note the
+ * EDITING NOTE at the top of this file: a glob is written without its trailing star here, because
+ * Kotlin block comments nest and a slash-star sequence would open one), so
+ * the recorded digest identifies the artifact ONE build produced, not "any build of these sources".
+ * The compat jar and the module jar it pins must therefore come from the same publication run --
+ * which is what every supported entry point already does: `bb backend-publish` /
+ * `./gradlew publishToMavenLocal` publishes both, and `:module-verification:test` depends on both
+ * publish tasks. Every mismatch message says "republish BOTH" for that reason.
+ */
+
+/**
+ * The two facts the compat artifact records about one module it hosts: which class that module's
+ * artifact may declare as its `ModuleHandler`, and the SHA-256 the artifact's bytes must have.
+ *
+ * A value type on purpose. Passing the pair around as one object is what makes it impossible to
+ * check one and forget the other: [ModuleArtifactLocator.validateArtifact] takes a `ModuleTrust` and
+ * cannot be called without one.
+ */
+internal class ModuleTrust(
+    /** Manifest key -- the route prefix with its leading slash stripped, e.g. `bookmark`. */
+    val key: String,
+    /**
+     * Exactly the provider classes the artifact's own SPI descriptor may declare, in order.
+     *
+     * A LIST rather than a single name, and the production case is a singleton: the generator records
+     * one `<key>.provider` per module, read out of that module's committed descriptor, so a shipped
+     * artifact declaring anything but that one class is refused. The list shape exists because the SPI
+     * itself permits several handlers in one artifact and `clojure-compat`'s own suites publish such
+     * artifacts to test `RingEntryPoint`'s ambiguity handling -- so the trust record has to be able to
+     * describe what it is trusting, rather than forcing those cases to be refused one layer too early
+     * and testing the wrong thing.
+     */
+    val expectedProviders: List<String>,
+    /** Lower-case hex SHA-256 of the shaded artifact, as the generated digest manifest records it. */
+    val expectedSha256: String,
+)
+
+/**
+ * The trust source for a module key, and the ONE seam through which `clojure-compat`'s own test
+ * suites can substitute it.
+ *
+ * ### Why a substitution point has to exist
+ *
+ * `RingEntryPointTest` and `ModuleClassLoaderTest` drive the real locator, the real validation and
+ * the real mount against SYNTHETIC artifacts they build and publish at the real registered
+ * coordinate -- around thirty tests do, and that is the point: they exercise the production path
+ * rather than a mock of it. Those artifacts are not the shaded bookmarks jar and must not be, because
+ * `clojure-compat` must not depend on the module it hosts (AAP 0.4.1, and the one-seam rule of AAP
+ * 0.2.4). With the production manifests as the only trust source, every one of those tests would be
+ * refused by the very check this file adds -- so the choice is a substitution point or no test
+ * coverage of the code path that mounts a module.
+ *
+ * ### Why substituting it is safe
+ *
+ *  * `internal` is a Kotlin MODULE visibility, and "module" here means one Kotlin compilation. Only
+ *    `:clojure-compat`'s own `main` and `test` compilations can see this object (the Kotlin plugin
+ *    compiles the test source set as a friend of main). `:bookmarks` cannot -- it has no Clojure and
+ *    no compat internals, and `backend/build.gradle.kts`'s bytecode constant-pool gate fails its
+ *    build on any `metabase.compat.*` reference outside the eight SPI types. `:module-verification`
+ *    cannot either: it is a separate Gradle project, so `internal` is not visible to it, which is
+ *    exactly why the packaging gate that runs against the REAL shaded artifact keeps exercising the
+ *    REAL manifests. The strongest test of this control therefore cannot use the override at all.
+ *  * There is no public, reflective or property-driven way in. No `@JvmStatic`, no system property,
+ *    no service lookup: production code never calls [install] and there is nothing an operator or an
+ *    attacker could set to make it call it.
+ *  * When an override IS installed it is AUTHORITATIVE, never a fallback. A key it does not carry is
+ *    refused exactly as an unrecorded key is refused in production, so a test cannot accidentally
+ *    weaken the check into "trust anything I did not mention".
+ *
+ * Installing or clearing also drops [ModuleArtifactLocator]'s validation cache, so a test that
+ * changes what is trusted cannot be answered from a verdict reached under the previous trust.
+ */
+internal object ModuleTrustAnchor {
+
+    /** Installed trust, or `null` in production and in any test that has not asked for one. */
+    @Volatile
+    private var installed: Map<String, ModuleTrust>? = null
+
+    /** The installed override, or `null` when the generated manifests are the trust source. */
+    internal fun installedTrust(): Map<String, ModuleTrust>? = installed
+
+    /**
+     * Makes [entries] the sole trust source, keyed by manifest key.
+     *
+     * @param entries key -> the provider class and digest that key's artifact must match. A key that
+     *   is absent is UNTRUSTED, not unchecked.
+     */
+    internal fun install(entries: Map<String, ModuleTrust>) {
+        installed = entries.toMap()
+        ModuleArtifactLocator.forgetValidatedArtifacts()
+    }
+
+    /**
+     * Trusts exactly the artifact at [artifact], by reading its bytes: the digest is computed here
+     * rather than supplied, so a test cannot pass by asserting a digest it also invented.
+     *
+     * @param key manifest key, e.g. `bookmark`.
+     * @param artifact the synthetic jar the test just wrote.
+     * @param expectedProviders the provider classes the test's descriptor names, in order.
+     */
+    internal fun trust(key: String, artifact: Path, expectedProviders: List<String>) {
+        install(
+            mapOf(
+                key to ModuleTrust(
+                    key = key,
+                    expectedProviders = expectedProviders,
+                    expectedSha256 = ModuleArtifactLocator.sha256Hex(artifact),
+                )
+            )
+        )
+    }
+
+    /**
+     * Trusts a digest and provider list the test states outright -- the negative direction: a digest
+     * that deliberately does not match the artifact on disk, or providers the artifact does not
+     * declare.
+     */
+    internal fun trustLiterally(key: String, expectedSha256: String, expectedProviders: List<String>) {
+        install(mapOf(key to ModuleTrust(key, expectedProviders, expectedSha256.lowercase())))
+    }
+
+    /** Restores the generated manifests as the trust source. Called from test teardown. */
+    internal fun clear() {
+        installed = null
+        ModuleArtifactLocator.forgetValidatedArtifacts()
+    }
+}
+
 // =================================================================================================
 // Locating the artifact (AAP 0.6.3)
 // =================================================================================================
@@ -419,10 +653,16 @@ private class ValidatedArtifact(val identity: String, val path: Path, val url: U
  * Resolves a route prefix to the shaded jar that serves it, using the two mechanisms AAP 0.6.3
  * specifies and no others.
  *
- * Two mechanisms are rejected there and neither appears anywhere below: inspecting the protection
- * domain of this class (it "would only ever identify the compat jar") and parsing the JVM's
- * class-path system property. The two location legs are separate functions on purpose, so
- * `ModulePackagingTest` can exercise each independently and neither is discovered only in production.
+ * Two mechanisms are rejected there for LOCATING THE MODULE ARTIFACT and neither is used for that
+ * below: inspecting the protection domain of this class (it "would only ever identify the compat
+ * jar") and parsing the JVM's class-path system property. The two location legs are separate
+ * functions on purpose, so `ModulePackagingTest` can exercise each independently and neither is
+ * discovered only in production.
+ *
+ * The protection domain IS read for a different question -- which artifact THIS CLASS came from, so
+ * that the trust manifests are read from it rather than from whatever the classpath lists first
+ * (`ownCodeSourceLocation`). That is the very fact the AAP's objection asserts it can establish, and
+ * no code here derives a module path from it.
  */
 private object ModuleArtifactLocator {
 
@@ -433,6 +673,38 @@ private object ModuleArtifactLocator {
      * directory nesting is part of the contract.
      */
     const val MODULES_PROPERTIES_RESOURCE: String = "metabase/compat/modules.properties"
+
+    /**
+     * The digest half of the trust manifest, generated INTO the compat jar by `generateModuleDigests`
+     * in `backend/clojure-compat/build.gradle.kts`. One `<key>.sha256=<lower-case hex>` line per
+     * module, over the shaded artifact's bytes (QA finding S7-1).
+     *
+     * It is a SECOND resource rather than two more lines in the first for a build reason, recorded in
+     * full in that script: its content depends on `:bookmarks:shadowJar`, and the coordinate manifest
+     * is a main resource that `:bookmarks` compiles against, so combining them is a measured task
+     * cycle. Nothing at run time depends on them being separate files.
+     */
+    const val MODULE_DIGESTS_RESOURCE: String = "metabase/compat/module-digests.properties"
+
+    /** Attribute suffix carrying the one provider class an artifact may declare. */
+    const val PROVIDER_ATTRIBUTE: String = "provider"
+
+    /** Attribute suffix carrying the expected artifact digest. */
+    const val DIGEST_ATTRIBUTE: String = "sha256"
+
+    /**
+     * Every attribute suffix this version understands.
+     *
+     * A manifest entry whose suffix is not here is REFUSED rather than ignored. That is deliberate
+     * and it is a trust decision, not pedantry: the manifests are read out of this class's own jar,
+     * so an unknown attribute cannot mean "written by a newer compat" -- it means the file is not the
+     * file this code generated, and quietly ignoring a line in a trust manifest is how a trust
+     * manifest gets bypassed.
+     */
+    private val KNOWN_ATTRIBUTES: Set<String> = setOf(PROVIDER_ATTRIBUTE, DIGEST_ATTRIBUTE)
+
+    /** Hex length of a SHA-256, checked before a digest is compared so a truncated one is named. */
+    private const val SHA256_HEX_LENGTH: Int = 64
 
     /** Where `bin/build.sh` copies the shaded jar inside the release uberjar. */
     const val EMBEDDED_MODULE_DIRECTORY: String = "META-INF/metabase-modules/"
@@ -507,36 +779,289 @@ private object ModuleArtifactLocator {
     }
 
     /**
-     * Reads the manifest from THIS class's own classloader -- the compat jar that carries it -- and
-     * returns every registered key with its raw coordinate.
+     * Reads the coordinate manifest from THIS class's own code source and returns every registered
+     * key with its raw coordinate. Attribute lines (`<key>.provider=...`) are not coordinates and are
+     * not returned; an attribute this version does not understand is refused (see [KNOWN_ATTRIBUTES]).
      *
      * Read on demand, never at class-initialisation time, which is what keeps this class loadable in
      * a JVM where no module artifact exists at all.
      */
-    fun readCoordinates(): Map<String, String> {
-        val resource = ModuleClassLoader.hostClassLoader().getResource(MODULES_PROPERTIES_RESOURCE)
-            ?: throw ModuleArtifactNotFoundException(
-                "Classpath resource $MODULES_PROPERTIES_RESOURCE is absent, so no module coordinate " +
-                    "is known. It is generated into the clojure-compat jar by its " +
-                    "`generateModulesProperties` task -- publish the backend artifacts first with " +
-                    "`bb backend-publish` (./gradlew publishToMavenLocal)."
+    fun readCoordinates(): Map<String, String> = loadManifest(MODULES_PROPERTIES_RESOURCE).values
+
+    /**
+     * One trust manifest, parsed, with the copy it came from and every copy that was ignored.
+     *
+     * [values] holds the bare keys (`bookmark=metabase.backend:bookmarks:<version>`) and [attributes]
+     * the qualified ones, key -> attribute -> value, so a reader asks for the fact it needs instead
+     * of re-splitting property names at each call site.
+     */
+    private class ManifestEntries(
+        val resourceName: String,
+        val source: URL,
+        val values: Map<String, String>,
+        val attributes: Map<String, Map<String, String>>,
+    ) {
+        /** The value of [attribute] for [key], or `null` when the manifest does not record it. */
+        fun attribute(key: String, attribute: String): String? = attributes[key]?.get(attribute)
+    }
+
+    /**
+     * Reads one trust manifest from the copy that belongs to THIS class's own code source.
+     *
+     * ### The vector this closes (QA finding S7-1, "manifest coordinate redirect")
+     *
+     * The previous implementation called `getResource`, which answers with the FIRST copy on the
+     * classpath. A `metabase/compat/modules.properties` planted in any earlier entry -- a directory,
+     * a jar, anything the launch classpath happens to list first -- therefore decided which
+     * coordinate was loaded, and QA used exactly that to redirect the module to an artifact of their
+     * own. Reading the manifest is a trust decision, so it must not be answered by classpath order.
+     *
+     * ### How ownership is decided
+     *
+     * `ModuleClassLoader`'s protection domain names the code source this very class was loaded from.
+     * When that is a jar -- which is EVERY production shape: the published compat jar resolved through
+     * `deps.edn`, and the release uberjar its contents are merged into -- the manifest must come from
+     * inside that same jar. Any other visible copy is ignored and named in a WARNING, so a planted
+     * copy has no effect and is still reported. When our own jar carries no copy at all, the load
+     * fails: a compat artifact without its own manifests is not one this build produced.
+     *
+     * When the code source is a DIRECTORY, this JVM is running from an exploded build tree -- a Gradle
+     * test runtime, and only that -- and the class directory and the resource directory are separate
+     * outputs, so "inside the same artifact" cannot be evaluated. There the rule is: among the visible
+     * copies, prefer the single one that is NOT inside a jar, because a build-tree run's own resources
+     * are never inside a jar and a jar-borne copy is by definition a different compat artifact. Two
+     * exploded copies, or none with several jar-borne ones, is ambiguous and fails.
+     *
+     * ### Why this is not simply "more than one copy is an error"
+     *
+     * Measured on this checkout: `backend/build/clojure-classpath.txt` -- the retained-Clojure
+     * classpath both Gradle test tasks append, produced by `clojure -A:dev:test:ee:ee-dev -Spath` --
+     * contains `~/.m2/repository/metabase/backend/clojure-compat/<version>/clojure-compat-<version>.jar`,
+     * because `deps.edn` lists that coordinate in its top-level `:deps` map (AAP 0.6.3). The version
+     * `deps.edn` pins need not be the version Gradle has just built, so BOTH Gradle test JVMs
+     * legitimately see two copies of this manifest, and a blanket rule would fail every test that
+     * mounts a module while proving nothing: a second copy does not weaken anything as long as the
+     * copy we READ is provably ours. Anchoring is the control; counting is not.
+     *
+     * @throws ModuleArtifactNotFoundException when no copy is visible at all -- that is an
+     *   unpublished or hand-assembled classpath, not a tamper, and the message says how to fix it.
+     * @throws ModuleArtifactUntrustedException when a copy is visible but cannot be attributed to
+     *   this class's own code source, or when it carries an attribute this version does not know.
+     */
+    private fun loadManifest(resourceName: String): ManifestEntries {
+        val visible: List<URL> = visibleCopiesOf(resourceName)
+        if (visible.isEmpty()) {
+            throw ModuleArtifactNotFoundException(
+                "Classpath resource $resourceName is absent, so no module coordinate or trust " +
+                    "record is known. Both trust manifests are generated into the clojure-compat jar " +
+                    "by its `generateModulesProperties` and `generateModuleDigests` tasks -- publish " +
+                    "the backend artifacts first with `bb backend-publish` " +
+                    "(cd backend && ./gradlew publishToMavenLocal), which publishes the compat jar " +
+                    "and the shaded module jar it pins together."
             )
+        }
+        val chosen: URL = selectOwnCopy(resourceName, visible)
         val properties = Properties()
         try {
-            resource.openStream().use { stream -> properties.load(stream) }
+            chosen.openStream().use { stream -> properties.load(stream) }
         } catch (failure: IOException) {
             throw ModuleArtifactNotFoundException(
-                "Cannot read the module manifest $MODULES_PROPERTIES_RESOURCE from $resource.",
+                "Cannot read the module manifest $resourceName from $chosen.",
                 failure
             )
         }
+        val values = HashMap<String, String>()
+        val attributes = HashMap<String, MutableMap<String, String>>()
         // Sorted so diagnostics list registered modules deterministically. Values are trimmed and
         // otherwise untouched: `Properties.load` ends the key at the first unescaped separator, so
         // the unescaped colons the generator writes arrive as literal characters, and an escaped
         // `\:` from any other writer arrives unescaped -- both parse identically below.
-        return properties.stringPropertyNames()
-            .sorted()
-            .associateWith { name -> properties.getProperty(name).trim() }
+        properties.stringPropertyNames().sorted().forEach { name ->
+            val value = properties.getProperty(name).trim()
+            if (!name.contains('.')) {
+                values[name] = value
+                return@forEach
+            }
+            val attribute = name.substringAfterLast('.')
+            if (attribute !in KNOWN_ATTRIBUTES) {
+                throw ModuleArtifactUntrustedException(
+                    "Trust manifest $chosen carries the entry \"$name\", whose attribute " +
+                        "\"$attribute\" is not one this version of clojure-compat understands " +
+                        "(${KNOWN_ATTRIBUTES.sorted().joinToString()}). These manifests are generated " +
+                        "into this very jar, so an entry this code did not write means the file is " +
+                        "not the file this build produced. Ignoring it is not an option: silently " +
+                        "skipping a line in a trust manifest is how a trust manifest gets bypassed. " +
+                        "Republish the backend artifacts with `bb backend-publish` " +
+                        "(cd backend && ./gradlew publishToMavenLocal)."
+                )
+            }
+            attributes.getOrPut(name.substringBeforeLast('.')) { HashMap() }[attribute] = value
+        }
+        return ManifestEntries(
+            resourceName = resourceName,
+            source = chosen,
+            values = values.toSortedMap(),
+            attributes = attributes.mapValues { (_, entries) -> entries.toMap() },
+        )
+    }
+
+    /** Every distinct copy of [resourceName] the host classpath makes visible, in classpath order. */
+    private fun visibleCopiesOf(resourceName: String): List<URL> {
+        val found: List<URL> = try {
+            ModuleClassLoader.hostClassLoader().getResources(resourceName).toList()
+        } catch (failure: IOException) {
+            throw ModuleArtifactNotFoundException(
+                "Cannot enumerate copies of the module manifest $resourceName on the host classpath.",
+                failure
+            )
+        }
+        // One classpath entry listed twice yields the same URL twice; that is a launch-script
+        // duplicate, not an ambiguity, so it is collapsed before anything is counted.
+        return found.distinctBy(URL::toExternalForm)
+    }
+
+    /**
+     * Picks the copy of [resourceName] that belongs to this class's own code source, per the rules
+     * documented on [loadManifest], logging every copy it ignores.
+     */
+    private fun selectOwnCopy(resourceName: String, visible: List<URL>): URL {
+        val ownCodeSource: Path? = ownCodeSourceLocation()
+        val ownJar: Path? = ownCodeSource?.takeIf { path -> Files.isRegularFile(path) }
+        if (ownJar != null) {
+            val fromOwnJar = visible.filter { copy -> isInsideArchive(copy, ownJar) }
+            if (fromOwnJar.size == 1) {
+                reportIgnoredCopies(resourceName, fromOwnJar.single(), visible, "it is inside $ownJar")
+                return fromOwnJar.single()
+            }
+            throw ModuleArtifactUntrustedException(
+                "The trust manifest $resourceName cannot be attributed to this clojure-compat " +
+                    "artifact. This class was loaded from $ownJar, ${fromOwnJar.size} of the " +
+                    "${visible.size} visible copy/copies is/are inside it, and exactly one must be. " +
+                    "Visible copies: ${visible.joinToString { copy -> copy.toExternalForm() }}. " +
+                    "A copy that is not ours would decide which module artifact is loaded, which is " +
+                    "the coordinate-redirect vector of QA finding S7-1, so this is refused rather " +
+                    "than resolved by classpath order. If the compat jar genuinely lacks the " +
+                    "manifest it is not an artifact this build produced: republish with " +
+                    "`bb backend-publish` (cd backend && ./gradlew publishToMavenLocal)."
+            )
+        }
+        // Exploded build tree (a Gradle test runtime). Our own resources are on the filesystem, never
+        // inside a jar, so a jar-borne copy belongs to a different compat artifact -- typically the
+        // older coordinate `deps.edn` pins, which the retained-Clojure classpath carries.
+        val exploded = visible.filter { copy -> copy.protocol.equals("file", ignoreCase = true) }
+        val chosen: URL = when {
+            exploded.size == 1 -> exploded.single()
+            exploded.isEmpty() && visible.size == 1 -> visible.single()
+            else -> throw ModuleArtifactUntrustedException(
+                "The trust manifest $resourceName is ambiguous: this class was loaded from " +
+                    "${ownCodeSource ?: "a code source that cannot be determined"}, which is not an " +
+                    "archive, so ownership is decided by \"exactly one copy outside a jar\" -- and " +
+                    "${exploded.size} of the ${visible.size} visible copy/copies qualify. Visible " +
+                    "copies: ${visible.joinToString { copy -> copy.toExternalForm() }}. Reading a " +
+                    "trust manifest chosen by classpath order is the coordinate-redirect vector of " +
+                    "QA finding S7-1, so this is refused."
+            )
+        }
+        reportIgnoredCopies(
+            resourceName,
+            chosen,
+            visible,
+            "this class was loaded from an exploded build tree at " +
+                "${ownCodeSource ?: "an undeterminable location"}, and it is the only copy outside " +
+                "an archive",
+        )
+        return chosen
+    }
+
+    /** Names every copy that was NOT read, at WARNING: a planted manifest is inert, not invisible. */
+    private fun reportIgnoredCopies(resourceName: String, chosen: URL, visible: List<URL>, why: String) {
+        val ignored = visible.filterNot { copy -> copy.toExternalForm() == chosen.toExternalForm() }
+        if (ignored.isEmpty()) {
+            return
+        }
+        logger.log(
+            System.Logger.Level.WARNING,
+            "The host classpath carries ${visible.size} copies of the module trust manifest " +
+                "$resourceName. Reading $chosen because $why; IGNORING " +
+                "${ignored.joinToString { copy -> copy.toExternalForm() }}. An ignored copy cannot " +
+                "redirect a module coordinate, but it is worth removing: on a Gradle test classpath " +
+                "it is the clojure-compat coordinate deps.edn pins, and anywhere else it is " +
+                "unexpected.",
+        )
+    }
+
+    /**
+     * The filesystem location this class was loaded from -- a jar in every production shape, a class
+     * directory in a Gradle test runtime -- or `null` when the platform will not say.
+     *
+     * AAP 0.6.3 rejects inspecting the protection domain to LOCATE THE MODULE ARTIFACT, on the
+     * grounds that it "would only ever identify the compat jar". That reasoning is exactly why it is
+     * the right instrument HERE and there is no contradiction: this is not locating the module
+     * artifact -- [candidateFor] still does that from the manifest and the local repository, and no
+     * code below derives a module path from a code source. This asks the narrower question the AAP's
+     * observation answers directly: which artifact is THIS CLASS's own, so that the manifest read is
+     * anchored to it rather than to whatever the classpath lists first.
+     */
+    private fun ownCodeSourceLocation(): Path? {
+        val location: URL? = try {
+            ModuleClassLoader::class.java.protectionDomain?.codeSource?.location
+        } catch (denied: SecurityException) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "Cannot read this class's own code source; the trust manifest will be anchored by " +
+                    "the exploded-tree rule instead",
+                denied,
+            )
+            null
+        }
+        if (location == null || !location.protocol.equals("file", ignoreCase = true)) {
+            return null
+        }
+        return pathOf(location)
+    }
+
+    /** Whether [resource] is an entry of the archive at [archive] -- the `jar:file:...!/entry` form. */
+    private fun isInsideArchive(resource: URL, archive: Path): Boolean {
+        if (!resource.protocol.equals("jar", ignoreCase = true)) {
+            return false
+        }
+        val outer = resource.toExternalForm().removePrefix("jar:").substringBefore("!/")
+        if (!outer.startsWith("file:")) {
+            return false
+        }
+        val outerPath: Path = try {
+            Paths.get(URI(outer))
+        } catch (malformed: URISyntaxException) {
+            return notTheSameArchive(resource, malformed)
+        } catch (invalid: InvalidPathException) {
+            return notTheSameArchive(resource, invalid)
+        } catch (foreign: IllegalArgumentException) {
+            return notTheSameArchive(resource, foreign)
+        }
+        return try {
+            Files.isSameFile(outerPath, archive)
+        } catch (unreadable: IOException) {
+            // One of the two paths cannot be stat'ed; fall back to a normalised textual comparison
+            // rather than claiming -- or denying -- ownership on the strength of a failed stat.
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "Cannot compare $outerPath with $archive on the filesystem; falling back to a " +
+                    "normalised path comparison",
+                unreadable,
+            )
+            outerPath.toAbsolutePath().normalize() == archive.toAbsolutePath().normalize()
+        }
+    }
+
+    /** An archive URL that cannot be turned into a path is not ours, and the reason is recorded. */
+    private fun notTheSameArchive(resource: URL, failure: Exception): Boolean {
+        logger.log(
+            System.Logger.Level.DEBUG,
+            "Cannot resolve the archive carrying $resource to a filesystem path; it is treated as " +
+                "not belonging to this class's own code source",
+            failure,
+        )
+        return false
     }
 
     /**
@@ -597,6 +1122,9 @@ private object ModuleArtifactLocator {
     fun locate(routePrefix: String): URL {
         val key = moduleKey(routePrefix)
         val coordinate = coordinateFor(key, routePrefix)
+        // Resolved BEFORE anything is copied or opened: an unpinned module must fail without this
+        // JVM first spending a 26 MB copy and a full read on bytes it was never going to accept.
+        val trust = trustFor(key, routePrefix)
         synchronized(validationLock) {
             var attempt = 1
             val startedAt = System.nanoTime()
@@ -633,7 +1161,17 @@ private object ModuleArtifactLocator {
                 }
                 val isPrivateCopy = candidate !is EmbeddedFileCandidate
                 try {
-                    validateArtifact(usable, coordinate, key, candidate.location)
+                    validateArtifact(usable, coordinate, key, candidate.location, trust)
+                } catch (untrusted: ModuleArtifactUntrustedException) {
+                    // NOT retried, and the distinction matters: a digest or provider mismatch reads
+                    // identically on every attempt, so a retry would delay the report by seconds and
+                    // log a tamper as "a publication may be writing it right now". The private copy
+                    // goes, for the same reason a corrupt one does -- and because leaving a rejected
+                    // artifact on disk under a predictable-looking name is not a favour to anybody.
+                    if (isPrivateCopy) {
+                        deleteQuietly(usable)
+                    }
+                    throw untrusted
                 } catch (invalid: ModuleArtifactCorruptException) {
                     // A private copy of an unusable artifact is 26 MB of nothing; the source is left
                     // untouched either way, because repairing it is a publish and not this class's job.
@@ -789,6 +1327,131 @@ private object ModuleArtifactLocator {
             )
         }
         return Coordinate(group = parts[0], artifact = parts[1], version = parts[2])
+    }
+
+    /**
+     * The provider class and digest this build recorded for [key], or a refusal.
+     *
+     * ### Fail closed, deliberately
+     *
+     * A key with no recorded digest, or no recorded provider, is the exact state QA exploited: an
+     * artifact accepted on the strength of being readable. So it is refused, and the message
+     * distinguishes the two reasons an operator can actually be in -- a compat jar built before this
+     * control existed, or a manifest whose key set has drifted from the coordinate manifest's.
+     * "Warn and continue" was considered and rejected: a trust control that can be turned off by
+     * deleting a line is not a trust control, and the failure it prevents is arbitrary code execution.
+     *
+     * ### The test-substitution branch
+     *
+     * When `clojure-compat`'s own suites have installed a [ModuleTrustAnchor] override it is the sole
+     * source, including for keys it does not carry (those are refused, not waved through). See that
+     * object for why the seam exists and why it is invisible to `:bookmarks` and to
+     * `:module-verification`.
+     */
+    fun trustFor(key: String, routePrefix: String): ModuleTrust {
+        ModuleTrustAnchor.installedTrust()?.let { installed ->
+            return installed[key]
+                ?: throw ModuleArtifactUntrustedException(
+                    "No trust record is installed for module \"$key\" (route prefix \"$routePrefix\"). " +
+                        "A test has installed a ModuleTrustAnchor override, which is authoritative: " +
+                        "keys it does not carry are refused exactly as an unrecorded key is refused " +
+                        "in production. Installed keys: " +
+                        "${installed.keys.sorted().joinToString().ifEmpty { "(none)" }}."
+                )
+        }
+        val modules = loadManifest(MODULES_PROPERTIES_RESOURCE)
+        val expectedProvider = modules.attribute(key, PROVIDER_ATTRIBUTE)
+            ?: throw unpinnedModule(
+                key = key,
+                routePrefix = routePrefix,
+                resourceName = MODULES_PROPERTIES_RESOURCE,
+                source = modules.source,
+                missing = "expected provider class (`$key.$PROVIDER_ATTRIBUTE`)",
+                generator = "generateModulesProperties",
+            )
+        val digests = loadManifest(MODULE_DIGESTS_RESOURCE)
+        val expectedDigest = digests.attribute(key, DIGEST_ATTRIBUTE)
+            ?: throw unpinnedModule(
+                key = key,
+                routePrefix = routePrefix,
+                resourceName = MODULE_DIGESTS_RESOURCE,
+                source = digests.source,
+                missing = "expected artifact digest (`$key.$DIGEST_ATTRIBUTE`)",
+                generator = "generateModuleDigests",
+            )
+        val normalisedDigest = expectedDigest.lowercase()
+        if (!isSha256Hex(normalisedDigest)) {
+            throw ModuleArtifactUntrustedException(
+                "The digest recorded for module \"$key\" in ${digests.source} is \"$expectedDigest\", " +
+                    "which is not a $SHA256_HEX_LENGTH-character hex SHA-256. A malformed expectation " +
+                    "cannot be compared against anything, and treating it as \"no expectation\" would " +
+                    "turn a corrupt trust manifest into an unpinned module. Republish the backend " +
+                    "artifacts with `bb backend-publish` (cd backend && ./gradlew publishToMavenLocal)."
+            )
+        }
+        return ModuleTrust(
+            key = key,
+            expectedProviders = listOf(expectedProvider),
+            expectedSha256 = normalisedDigest,
+        )
+    }
+
+    /** The one "this module is not pinned" message, so both halves of the manifest report alike. */
+    private fun unpinnedModule(
+        key: String,
+        routePrefix: String,
+        resourceName: String,
+        source: URL,
+        missing: String,
+        generator: String,
+    ): ModuleArtifactUntrustedException =
+        ModuleArtifactUntrustedException(
+            "Module \"$key\" (route prefix \"$routePrefix\") has no $missing in $resourceName, read " +
+                "from $source. THE MODULE IS THEREFORE NOT LOADED: an artifact that nothing pins is " +
+                "accepted on the strength of being readable, which is the arbitrary-code-execution " +
+                "vector of QA finding S7-1, so this fails closed rather than trusting whatever is on " +
+                "disk. Two things produce this state: a clojure-compat jar built before this control " +
+                "existed, or a manifest whose keys have drifted. Both are fixed the same way -- " +
+                "republish the backend artifacts so the compat jar and the shaded module jar it pins " +
+                "come from one build: `bb backend-publish` " +
+                "(cd backend && ./gradlew publishToMavenLocal). The record is written by the " +
+                "`$generator` task in backend/clojure-compat/build.gradle.kts."
+        )
+
+    /** Lower-case hex, exactly [SHA256_HEX_LENGTH] characters. */
+    private fun isSha256Hex(candidate: String): Boolean =
+        candidate.length == SHA256_HEX_LENGTH && candidate.all { character ->
+            character in '0'..'9' || character in 'a'..'f'
+        }
+
+    /**
+     * Lower-case hex SHA-256 of [artifact], streamed.
+     *
+     * Streamed rather than read whole because the shaded bookmarks jar is ~26 MB, and this runs on
+     * the request that first mounts the module. The cost is one additional pass over the artifact, on
+     * top of the CRC drain that already reads it end to end -- measured together at well under two
+     * seconds for that jar, once per JVM.
+     *
+     * `internal` rather than private so [ModuleTrustAnchor] can compute the digest of a synthetic
+     * artifact with the same code the check uses; a test that computed it differently would be
+     * testing its own arithmetic.
+     */
+    fun sha256Hex(artifact: Path): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        BufferedInputStream(Files.newInputStream(artifact)).use { stream ->
+            val buffer = ByteArray(DRAIN_BUFFER_BYTES)
+            var read = stream.read(buffer)
+            while (read >= 0) {
+                digest.update(buffer, 0, read)
+                read = stream.read(buffer)
+            }
+        }
+        return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    /** Drops every remembered verdict, so a change of trust cannot be answered from a stale one. */
+    fun forgetValidatedArtifacts() {
+        synchronized(validationLock) { validatedArtifacts.clear() }
     }
 
     /**
@@ -954,10 +1617,45 @@ private object ModuleArtifactLocator {
      * (its `src/main/resources/META-INF/services/...` file, AAP 0.4.1) rather than a bad write, and
      * the message says so.
      *
+     * ### Passes 3 and 4: identity, not integrity (QA finding S7-1)
+     *
+     * Everything above establishes that a write completed. None of it says WHOSE bytes arrived, and
+     * the CRCs a zip carries are the writer's own -- a repack recomputes them, which is exactly what
+     * QA did. So after the artifact is known to be readable it is checked against what this build
+     * recorded about it, in this order:
+     *
+     *  3. **SHA-256 over the bytes about to be loaded.** Computed over [jar], which for the
+     *     repository and nested-embedded legs is the PRIVATE COPY -- so the bytes checked are
+     *     provably the bytes a `URLClassLoader` will read, not a source another process may replace
+     *     between the check and the use.
+     *  4. **The provider class the artifact's own descriptor names**, compared against
+     *     [ModuleTrust.expectedProvider]. Read as TEXT out of the zip entry, deliberately: at this
+     *     point the rogue class is inert data in an archive, and refusing here means it is never
+     *     passed to a classloader, never instantiated by `ServiceLoader`, and its static initialiser
+     *     never runs. QA's marker recorded that initialiser, the constructor, `routePrefix`,
+     *     `operations`, `init` and `handle` all executing; every one of those is downstream of this
+     *     check.
+     *
+     * Pass 4 is strictly redundant against a byte-level tamper -- a changed descriptor changes the
+     * digest -- and it is kept anyway, because the two answer different questions and cost nothing
+     * next to each other: pass 3 asks "are these the recorded bytes", pass 4 asks "does this artifact
+     * claim the class we expect", and a build that mismatched its own manifests would fail 4 with a
+     * message naming both classes rather than 3 with a message naming two hex strings.
+     *
+     * A failure of either is a [ModuleArtifactUntrustedException], never retried. See that class.
+     *
      * @throws ModuleArtifactCorruptException naming the coordinate, the location searched, the copy
      *   read, the failing entry where one is known, and the republish command.
+     * @throws ModuleArtifactUntrustedException if the artifact's digest is not the recorded one, or
+     *   its descriptor names a provider other than the recorded one.
      */
-    private fun validateArtifact(jar: Path, coordinate: Coordinate, key: String, location: String) {
+    private fun validateArtifact(
+        jar: Path,
+        coordinate: Coordinate,
+        key: String,
+        location: String,
+        trust: ModuleTrust,
+    ) {
         val startedAt = System.nanoTime()
 
         val declaresDescriptor: Boolean
@@ -1019,6 +1717,39 @@ private object ModuleArtifactLocator {
             )
         }
 
+        // ---- Pass 3: the artifact's identity ----------------------------------------------------
+        val actualDigest: String = try {
+            sha256Hex(jar)
+        } catch (unreadable: IOException) {
+            throw corruptArtifact(
+                coordinate = coordinate,
+                key = key,
+                location = location,
+                copy = jar,
+                detail = "its bytes cannot be re-read to compute a SHA-256 " +
+                    "(${unreadable.javaClass.name}: ${unreadable.message}), although its " +
+                    "$centralDirectoryEntries entries read cleanly a moment ago",
+                cause = unreadable,
+                // The file was readable seconds ago and is not now: a concurrent publish is the only
+                // ordinary explanation, so the repository leg is allowed its retries.
+                mayBeAPublishInFlight = true,
+            )
+        }
+        if (actualDigest != trust.expectedSha256) {
+            throw untrustedArtifact(
+                coordinate = coordinate,
+                key = key,
+                location = location,
+                copy = jar,
+                detail = "its SHA-256 is $actualDigest, and the digest this clojure-compat artifact " +
+                    "records for module \"$key\" is ${trust.expectedSha256}. The file is a readable, " +
+                    "CRC-clean jar of $centralDirectoryEntries entries -- so this is NOT corruption: " +
+                    "these are intact bytes that this build did not produce. A zip's CRCs are written " +
+                    "by whoever wrote the zip, which is why they cannot answer this question and this " +
+                    "digest can",
+            )
+        }
+
         if (!declaresDescriptor) {
             throw corruptArtifact(
                 coordinate = coordinate,
@@ -1036,12 +1767,86 @@ private object ModuleArtifactLocator {
             )
         }
 
+        // ---- Pass 4: the provider the artifact claims, while it is still inert text --------------
+        val declaredProviders: List<String> = readDeclaredProviders(jar, coordinate, key, location)
+        if (declaredProviders != trust.expectedProviders) {
+            throw untrustedArtifact(
+                coordinate = coordinate,
+                key = key,
+                location = location,
+                copy = jar,
+                detail = "its $PROVIDER_DESCRIPTOR_RESOURCE declares " +
+                    "${declaredProviders.joinToString().ifEmpty { "no class at all" }}, and the only " +
+                    "provider(s) this clojure-compat artifact records for module \"$key\" are " +
+                    "${trust.expectedProviders.joinToString()}. THE DECLARED CLASS HAS NOT BEEN LOADED: the descriptor " +
+                    "was read as text out of the archive, before any classloader was given this jar, " +
+                    "so no static initialiser and no constructor from it has run",
+            )
+        }
+
         logger.log(
             System.Logger.Level.DEBUG,
             "Validated module \"$key\" (${coordinate.gav}): $entriesRead entries read from $jar in " +
-                "${(System.nanoTime() - startedAt) / NANOS_PER_MILLISECOND} ms",
+                "${(System.nanoTime() - startedAt) / NANOS_PER_MILLISECOND} ms; sha256=$actualDigest " +
+                "matches the recorded digest and the artifact declares " +
+                "${trust.expectedProviders.joinToString()}",
         )
     }
+
+    /**
+     * The provider class names [jar]'s own SPI descriptor declares, parsed by `ServiceLoader`'s file
+     * rules: everything from a `#` to the end of the line is a comment, surrounding whitespace is
+     * insignificant, and blank lines are ignored.
+     *
+     * Parsed here rather than delegated to `ServiceLoader` for the reason pass 4 exists at all:
+     * `ServiceLoader` answers the question by LOADING the class, and the whole point is to decide
+     * whether it may be loaded. The parse is deliberately the same rules `ServiceLoader` applies, so
+     * a name this accepts is the name it would act on -- a laxer parse here would let a descriptor
+     * declare one class to this check and another to the loader.
+     */
+    private fun readDeclaredProviders(
+        jar: Path,
+        coordinate: Coordinate,
+        key: String,
+        location: String,
+    ): List<String> =
+        try {
+            ZipFile(jar.toFile()).use { archive ->
+                val entry = archive.getEntry(PROVIDER_DESCRIPTOR_RESOURCE)
+                    // Unreachable: the presence check above has already run and thrown. Stated rather
+                    // than asserted with `!!`, so a future reordering fails with a sentence.
+                    ?: throw corruptArtifact(
+                        coordinate = coordinate,
+                        key = key,
+                        location = location,
+                        copy = jar,
+                        detail = "its $PROVIDER_DESCRIPTOR_RESOURCE vanished between the presence " +
+                            "check and the read of its contents",
+                        cause = null,
+                        mayBeAPublishInFlight = false,
+                    )
+                archive.getInputStream(entry).use { stream ->
+                    stream.readBytes()
+                        .toString(StandardCharsets.UTF_8)
+                        .lineSequence()
+                        .map { line -> line.substringBefore('#').trim() }
+                        .filter(String::isNotEmpty)
+                        .toList()
+                }
+            }
+        } catch (unreadable: IOException) {
+            throw corruptArtifact(
+                coordinate = coordinate,
+                key = key,
+                location = location,
+                copy = jar,
+                detail = "its $PROVIDER_DESCRIPTOR_RESOURCE cannot be read " +
+                    "(${unreadable.javaClass.name}: ${unreadable.message}), so the provider class it " +
+                    "declares cannot be compared against the one this build recorded",
+                cause = unreadable,
+                mayBeAPublishInFlight = false,
+            )
+        }
 
     /** The one corruption message, so every leg reports the same facts in the same order. */
     private fun corruptArtifact(
@@ -1066,6 +1871,40 @@ private object ModuleArtifactLocator {
                 "rebuilt with bin/build.sh.",
             cause,
             mayBeAPublishInFlight,
+        )
+
+    /**
+     * The one "this is not our artifact" message, so a digest mismatch and a provider mismatch report
+     * the same facts in the same order (QA finding S7-1).
+     *
+     * Every fact an operator needs to act is named: which module, which coordinate, where the file was
+     * found, which copy was read, what was expected, what was there, what it means, and the exact
+     * command that fixes the benign cause. The benign cause is worth spelling out because it is the
+     * COMMON one: the backend jars are not byte-reproducible, so a compat jar and a module jar from
+     * two different builds mismatch legitimately, and an operator who reads only "untrusted" will go
+     * looking for an intruder rather than republishing.
+     */
+    private fun untrustedArtifact(
+        coordinate: Coordinate,
+        key: String,
+        location: String,
+        copy: Path,
+        detail: String,
+    ): ModuleArtifactUntrustedException =
+        ModuleArtifactUntrustedException(
+            "The jar for module \"$key\" is NOT THE ARTIFACT THIS BUILD PRODUCED and has not been " +
+                "loaded: $detail. Coordinate: ${coordinate.gav}. Location searched: $location. Copy " +
+                "read: $copy. This is refused rather than retried -- intact bytes read the same way " +
+                "every time, so there is nothing transient here. Two causes, in order of likelihood: " +
+                "(1) the clojure-compat jar and the shaded module jar it pins came from DIFFERENT " +
+                "builds. The backend jars are not byte-reproducible, so the recorded digest identifies " +
+                "one build's artifact rather than any build of the same sources; republish both " +
+                "together with `bb backend-publish` " +
+                "(cd backend && ./gradlew publishToMavenLocal) and retry. (2) the artifact at that " +
+                "location has been replaced. If a republish does not resolve it, treat the location as " +
+                "compromised: verify the release artifact against its `.sha256` sidecar, and note that " +
+                "this check pins the MODULE artifact against this compat artifact -- an attacker who " +
+                "can rewrite the compat jar or the release uberjar itself rewrites the expectation too."
         )
 
     /** A failed cleanup must not mask the failure that caused it, but must not be silent either. */
@@ -1451,6 +2290,31 @@ class ModuleClassLoader private constructor(
          */
         @JvmStatic
         fun readModuleCoordinates(): Map<String, String> = ModuleArtifactLocator.readCoordinates()
+
+        /**
+         * The `ModuleHandler` implementation(s) the artifact serving [routePrefix] is allowed to
+         * declare, as this compat artifact's trust manifest records it -- exactly one in production
+         * (QA finding S7-1).
+         *
+         * `RingEntryPoint` asserts the provider `ServiceLoader` selected against this, before `init`
+         * and before any `handle`. That assertion is defence in depth and is deliberately NOT the
+         * primary control: by the time `ServiceLoader` has produced an instance, the class has been
+         * loaded and its static initialiser has run, so the check that actually prevents execution is
+         * the descriptor comparison [ModuleArtifactLocator] performs on the zip. This exists because
+         * the two are reached by different paths -- a caller that hands a loader a jar directly
+         * (`ModuleClassLoader(url)`, every unit test, any future embedding) bypasses the locator
+         * entirely, and a mounted module should not be one class name away from being unverified.
+         *
+         * `internal`: it is a compat-internal contract between two files of this module, not part of
+         * the SPI a ported module may call (AAP 0.2.4 fixes that at eight types, and this is not one).
+         *
+         * @throws ModuleArtifactUntrustedException if no provider is recorded for that prefix.
+         * @throws ModuleArtifactNotFoundException if the manifest is absent or unreadable.
+         */
+        internal fun expectedProvidersFor(routePrefix: String): List<String> {
+            val key = ModuleArtifactLocator.moduleKey(routePrefix)
+            return ModuleArtifactLocator.trustFor(key, routePrefix).expectedProviders
+        }
 
         /**
          * Runs [block] with [loader] installed as the thread context classloader.

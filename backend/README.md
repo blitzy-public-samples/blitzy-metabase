@@ -73,7 +73,7 @@ is a defect.
 | Exposed | 1.3.0 | Request pin. `exposed-core`, `-jdbc`, `-java-time`; the DSL only, no DAO, and neither Spring integration module — both target the wrong Spring generation. |
 | Gradle | 9.5.1 | Request pin. A vendor distribution, deliberately **not** catalogued: it has no Maven coordinate. |
 | Clojure | 1.12.3 | *Mirrors* [`deps.edn`](../deps.edn); `compileOnly`, in `clojure-compat` only. |
-| jackson-module-kotlin | 3.1.4 | Group `tools.jackson.module` — Jackson **3**. `spring-boot-webmvc` does not bring Jackson, so this and `spring-boot-jackson` are declared explicitly. |
+| jackson-module-kotlin | 3.1.5 | Group `tools.jackson.module` — Jackson **3**. `spring-boot-webmvc` does not bring Jackson, so this and `spring-boot-jackson` are declared explicitly. **Not** a request pin, and deliberately ahead of the 3.1.4 Spring Boot 4.1.0 manages: 3.1.4 is affected by CVE-2026-59889 / GHSA-5gvw-p9qm-jgwh, fixed in 3.1.5. Boot stays at its own pinned 4.1.0, so `strictly("3.1.5")` constraints on `jackson-databind`, `jackson-core` and this module are what make the upgrade stick. |
 | Jakarta Servlet API | 6.1.0 | A **runtime** dependency of the shaded module, not `compileOnly`: the child loader must physically carry it. |
 | Shadow | 9.6.1 | Produces the single no-transitive-dependency module artifact. |
 | Detekt | 1.23.8 | In-editor feedback only, not a gate. |
@@ -100,6 +100,24 @@ cd backend
 ./gradlew check            # verification only
 ./gradlew publishToMavenLocal
 ```
+
+### The Gradle build cache is off, and that is a security setting
+
+`gradle.properties` sets `org.gradle.caching=false`. It was `true` as a pure speed measure until
+2026-08-27, when QA finding S8-2 established that the pinned Kotlin Gradle Plugin 2.3.20 is inside the
+affected range of CVE-2026-53914 / GHSA-r937-wjx7-w2jp — unsafe deserialization of build-**cache
+metadata**, which executes code in the build JVM. The plugin version cannot move here: Kotlin 2.3.20 is
+one of the four versions the port request pins, and the only fixed releases (2.4.20-Beta1 onwards) are
+pre-stable, with the latest stable 2.4.10 still affected.
+
+So the removable half of the exposure is removed: with no cache there is no cache entry to deserialize.
+No remote cache node is configured anywhere in this tree, and cache metadata from any outside origin
+must never be restored — including by passing `--build-cache` for a one-off. What is given up is
+wall-clock time on repeated builds; no gate, no test and not the content-derived publication version
+depends on it. **A human must schedule** the upgrade to a stable Kotlin ≥ 2.4.20 — coherently across
+`[versions].kotlin`, the `strictly("2.3.20")` constraints in `build.gradle.kts` and the Scope A audit's
+literal expectations — and only then re-enable caching. The same instruction is written above the
+setting in `gradle.properties`, so it survives without this document.
 
 ### Detekt cannot run on a JDK 25 daemon
 
@@ -672,6 +690,30 @@ located instead through `metabase/compat/modules.properties` *inside the compat 
 `<prefix>=<group>:<artifact>:<version>` line per module, resolved against the local Maven repository;
 in a release build, from `META-INF/metabase-modules/bookmarks-<version>.jar` inside the uberjar.
 
+### Located is not the same as trusted
+
+Being findable used to be the whole of the contract, and QA finding S7-1 showed what that costs: a
+ZIP-valid, CRC-clean jar substituted at the coordinate — or as the embedded resource, or as the nested
+jar inside a real release uberjar — was mounted, and `ServiceLoader` ran whatever provider it declared,
+at `/bookmark`, under the Metabase service account. Since 2026-08-27 a located artifact is also
+*identified* before any of its classes load:
+
+| Recorded by the build, inside the compat jar | Checked at run time, before class loading |
+| --- | --- |
+| `<prefix>.provider` in `modules.properties`, read from the module's own committed `META-INF/services/metabase.compat.ModuleHandler` | the provider descriptor **inside the artifact** is read as inert zip text and must name exactly that class; `RingEntryPoint` then re-checks the selected instance's class before `init` |
+| `<prefix>.sha256` in `module-digests.properties`, over the shaded jar | the SHA-256 of the very copy about to be loaded must equal it |
+
+Both manifests are read from **compat's own code source**, so a copy planted earlier on the classpath
+cannot redirect the coordinate. A missing digest or provider entry **fails closed**, and an untrusted
+artifact is never retried — only a publication caught in flight is.
+
+What this is not: a signature. It pins the module artifact against *this* compat artifact, so an
+attacker who can rewrite the compat jar or the release uberjar rewrites the expectation too;
+`bin/build.sh` now writes `<uberjar>.sha256` beside the release artifact for that outer layer, which is
+a checksum and not a signature either. And because these jars are not byte-reproducible, the two
+publications are one unit: **publish both together** (`./bin/mage backend-publish`), which is what every
+diagnostic tells you to do first.
+
 ### What the parent classpath actually gains
 
 Two figures, both measured, and they are **not** the same figure. Conflating them is how three
@@ -775,14 +817,26 @@ whose reports land under `<module>/build/reports/seam/`:
   empty, so it is not evidence of anything — and that no Clojure, no Tomcat servlet container and no
   Logback artifact resolves, with exactly one Jakarta Servlet API at 6.1.0.
 
-  What "no Tomcat servlet container" covers is deliberately narrower than "no Tomcat": the audit
-  forbids `tomcat-embed-core`, `tomcat-embed-websocket` and `spring-boot-starter-tomcat`, because
-  only those can register a `ServletWebServerFactory` in place of `NoOpWebServerFactory` or bind a
-  second listener beside the host's Jetty. `org.apache.tomcat.embed:tomcat-embed-el:11.0.22` **does**
-  resolve, and legitimately: it is the Jakarta EL engine that `spring-boot-starter-validation` brings
-  in (through `spring-boot-validation`) for Hibernate Validator's message interpolation. It registers
-  no servlet and binds no port, and removing it would break the validation-400 bodies the REST parity
-  gate compares.
+  "No Tomcat" means no Tomcat: the audit forbids the whole `org.apache.tomcat.embed` group as well as
+  `org.apache.tomcat:*` and `spring-boot-starter-tomcat`. It was narrower until 2026-08-27, admitting
+  `org.apache.tomcat.embed:tomcat-embed-el:11.0.22` on the grounds that only a servlet container can
+  register a `ServletWebServerFactory` or bind a listener, and that Hibernate Validator needs Jakarta
+  EL to interpolate messages. QA finding S7-2 read the requirement at artifact and class-entry level,
+  which is also how AAP §0.10.3 states it — "no Tomcat artifact" — and it was right: 107
+  `org.apache.el` classes were being shaded into the child, where `ExpressionFactoryImpl` loaded
+  child-first and instantiated.
+
+  The interpolation argument turned out not to hold either. Every constraint in this module declares a
+  literal `message`, so no `${…}` expression is ever evaluated, and Hibernate Validator's own
+  `ParameterMessageInterpolator` — which needs no EL implementation and ships inside
+  `hibernate-validator` — renders them unchanged. `config/WebConfig.kt` therefore declares the
+  `defaultValidator` bean itself with that interpolator, Boot's `ValidationAutoConfiguration` backs
+  off, and **no EL artifact is substituted**: not Tomcat's, not Expressly, not even `jakarta.el-api`.
+  The validation-400 bodies are unchanged, which is asserted rather than asserted-to: the 163-case
+  differential suite compares them against the retained leg, and `verifyShadedModuleArtifact` now
+  fails the build on any `org/apache/el/`, `jakarta/el/`, `org/apache/tomcat/`, `org/apache/catalina/`,
+  `org/apache/coyote/`, `org/apache/jasper/`, `ch/qos/logback/` or `metabase/compat/` class entry in
+  the produced jar — a class-entry gate, because the GAV gate alone did not see these.
 
 - **`verifyParentClasspathContribution`** (Scope B, `:clojure-compat`'s `runtimeClasspath`) asserts
   the **exact** dependency closure the compat publication contributes to the retained-Clojure

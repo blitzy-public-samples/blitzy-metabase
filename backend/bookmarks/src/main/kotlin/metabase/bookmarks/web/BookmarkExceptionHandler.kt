@@ -193,6 +193,7 @@ import metabase.bookmarks.service.BookmarkContentRejectedException
 import metabase.bookmarks.service.BookmarkServiceException
 import metabase.bookmarks.service.BookmarkTargetNotFoundException
 import metabase.bookmarks.servlet.SUBMITTED_BODY_ATTRIBUTE
+import metabase.bookmarks.web.dto.BookmarkOrderingDto
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
@@ -536,8 +537,16 @@ internal object BookmarkValidationErrors {
      *   this path. Only a fallback for bean validation, whose own constraint message is authoritative
      *   (see [failureOf]); it is the primary source for a body Jackson could not bind at all, where
      *   no constraint ever ran.
+     * @property decodesInteger whether the schema at this path is `[:int …]`, whose DECODER runs
+     *   before its validator and therefore decides what the `, received: …` clause prints. See
+     *   [reportedValueOf]; `false` for every path whose schema decodes nothing, which is every path
+     *   but one.
      */
-    private class PathContract(val description: String, val invalidValueMessage: String)
+    private class PathContract(
+        val description: String,
+        val invalidValueMessage: String,
+        val decodesInteger: Boolean = false,
+    )
 
     /**
      * Every path the two frozen schemas can fail at, in declaration order.
@@ -545,13 +554,23 @@ internal object BookmarkValidationErrors {
      * `orderings` covers the container and, because [insertDescription] drops indices, an element as
      * well -- which is exactly what the retained projection does, and why both captured cases agree
      * on `DESCRIBE_BOOKMARK_ORDERINGS` and `invalid type`.
+     *
+     * Only [PATH_ORDERINGS_ITEM_ID] decodes: it is the one path in either schema whose value arrives
+     * inside the request BODY and is declared `[:int {:min 1}]`. `id` is declared the same way but
+     * arrives as a route segment, which [invalidIdFailure] decodes through [routeParameterValue]
+     * before this table is ever consulted, and the other three paths are an enum, a string and a
+     * container, none of which the retained transformers rewrite.
      */
     private val PATH_CONTRACTS: Map<String, PathContract> = linkedMapOf(
         FIELD_MODEL to PathContract(DESCRIBE_MODELS_ENUM, MESSAGE_MODELS_ENUM),
         FIELD_ID to PathContract(DESCRIBE_POSITIVE_INT, MESSAGE_POSITIVE_INT),
         FIELD_ORDERINGS to PathContract(DESCRIBE_BOOKMARK_ORDERINGS, MESSAGE_INVALID_TYPE),
         PATH_ORDERINGS_TYPE to PathContract(DESCRIBE_MODELS_ENUM, MESSAGE_MODELS_ENUM),
-        PATH_ORDERINGS_ITEM_ID to PathContract(DESCRIBE_POSITIVE_INT, MESSAGE_POSITIVE_INT),
+        PATH_ORDERINGS_ITEM_ID to PathContract(
+            DESCRIBE_POSITIVE_INT,
+            MESSAGE_POSITIVE_INT,
+            decodesInteger = true,
+        ),
     )
 
     /**
@@ -678,6 +697,11 @@ internal object BookmarkValidationErrors {
      * [SUBMITTED_BODY_ATTRIBUTE], because the message converter has already drained the stream and
      * `servlet/HostServletRequest` memoizes it.
      *
+     * The node then passes through [reportedValueOf], because at a path whose schema decodes, the
+     * retained humanizer prints the decoded value rather than the submitted one. Only
+     * `orderings[…].item_id` is affected, and the effect is confined to this one clause: the status,
+     * the message and the `errors` projection are all decided before it.
+     *
      * With no Jackson path at all -- a missing or `null` body -- the failure is reported as an absent
      * `orderings` key, which is exactly what the retained leg answers: an empty body decodes to an
      * empty parameter map, and the schema then reports `missing required key` at `orderings`.
@@ -704,7 +728,7 @@ internal object BookmarkValidationErrors {
                     contractFor(segments)?.invalidValueMessage ?: MESSAGE_INVALID_TYPE
                 },
                 rejectedValue = when (submitted) {
-                    is SubmittedValue.Present -> submitted.node
+                    is SubmittedValue.Present -> reportedValueOf(segments, submitted.node)
                     is SubmittedValue.Absent -> null
                     is SubmittedValue.Unknown -> rejectedValueOf(cause)
                 },
@@ -1105,6 +1129,57 @@ internal object BookmarkValidationErrors {
     private fun contractFor(segments: List<PathSegment>): PathContract? =
         PATH_CONTRACTS[fieldNamesOf(segments).joinToString(PATH_SEPARATOR)]
 
+    /**
+     * The value to report for a submitted [node] at [segments]: DECODED where the schema at that path
+     * decodes, verbatim everywhere else.
+     *
+     * ## Why a decode step sits between the document and the rendering
+     *
+     * `mu/humanize-include-value` prints the value the retained schema was VALIDATING
+     * (`src/metabase/util/malli.cljc:23-27`), and for `[:int {:min 1}]` that is not the value the JSON
+     * decoder produced: `api.macros`' decode transformer runs first
+     * (`src/metabase/api/macros.clj:305-319`), so by the time `:min 1` refuses the value it has
+     * already been rewritten. Measured on the retained leg: `item_id: -1e3` answers
+     * `received: -1000` and `0e0` answers `received: 0` -- the decoded `Long`, not the `-1000.0` and
+     * `0.0` the decoder was handed. Reading the node and rendering it verbatim, which is right for
+     * every other path, printed those two as floats (QA P5-1).
+     *
+     * ## Both retained decoders, for the one path that has them
+     *
+     * The transformer is a composition, so both arms apply and both are delegated to the DTO that
+     * owns the rule rather than restated here -- the binder and the humanizer must not be able to
+     * disagree about what an integer is:
+     *
+     *  - a floating-point node -> `-number->long` ([BookmarkOrderingDto.decodedItemId] over a
+     *    `Double`). `-1000.0` prints `-1000`; `1.5` and `1.0E19` are left alone and print as floats,
+     *    because the retained decoder leaves them alone too.
+     *  - a string node -> `-string->long` ([BookmarkOrderingDto.decodedItemId] over a `String`).
+     *    `"-5"` prints `-5` and `"0"` prints `0`, both BARE; `"abc"`, `"1.5"` and
+     *    `"99999999999999999999"` stay strings and keep their quotes. Measured against the retained
+     *    leg for all six.
+     *
+     * An integral node needs no arm: `(integer? x)` returns it unchanged and [renderNode] already
+     * prints its digits bare, at any magnitude. A container or a boolean reaches the `:else` arm of
+     * the same `cond` and is likewise untouched -- captured retained renderings `[1.0]` and `{:a 1.0}`
+     * confirm the decoder does not descend into one.
+     *
+     * @param segments the parsed path the failure was reported at, or `null` when it could not be
+     *   parsed -- in which case no contract can be looked up and [node] is reported as it stands.
+     * @param node the submitted value, exactly as the request's JSON carried it.
+     * @return the decoded `Long`, or [node] itself where the retained decoder would have left it.
+     */
+    private fun reportedValueOf(segments: List<PathSegment>?, node: JsonNode): Any? {
+        if (segments == null || contractFor(segments)?.decodesInteger != true) {
+            return node
+        }
+        val decoded: Long? = when {
+            node.isFloatingPointNumber -> BookmarkOrderingDto.decodedItemId(node.doubleValue())
+            node.isString -> BookmarkOrderingDto.decodedItemId(node.stringValue())
+            else -> null
+        }
+        return decoded ?: node
+    }
+
     // ---------------------------------------------------------------------------------
     // Deterministic ordering
     // ---------------------------------------------------------------------------------
@@ -1330,6 +1405,11 @@ internal object BookmarkValidationErrors {
      * `String` member and Jackson stringifies a number into it before validation runs. An absent key
      * reports `nil`. With no document, `getRejectedValue()` again -- the value the binder held.
      *
+     * Where the path's schema DECODES, the decoded value: `item_id: -1e3` binds as `-1000`, fails
+     * `@Positive`, and is reported `received: -1000` rather than `-1000.0` -- which is what the
+     * retained leg answers, because its `:min 1` also sees a value the decoder has already
+     * rewritten. [reportedValueOf] owns that rule and reaches no other path.
+     *
      * @param fieldError the field error Spring reported.
      * @param submittedBody the request entity as parsed JSON, or `null` when it is unavailable.
      */
@@ -1350,7 +1430,7 @@ internal object BookmarkValidationErrors {
             propertyPath = path,
             message = message,
             rejectedValue = when (submitted) {
-                is SubmittedValue.Present -> submitted.node
+                is SubmittedValue.Present -> reportedValueOf(segments, submitted.node)
                 is SubmittedValue.Absent -> null
                 is SubmittedValue.Unknown -> fieldError.rejectedValue
             },

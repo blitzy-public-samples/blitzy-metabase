@@ -105,6 +105,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Properties
 import java.util.jar.JarEntry
 import java.util.jar.JarFile
@@ -120,6 +121,7 @@ import javax.tools.ToolProvider
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
@@ -393,6 +395,20 @@ class ModuleClassLoaderTest {
     @AfterEach
     fun restoreContextClassLoader() {
         Thread.currentThread().contextClassLoader = contextClassLoaderOnEntry
+    }
+
+    /**
+     * Restores the generated trust manifests as the artifact-trust source after every test.
+     *
+     * [publishSyntheticModuleJar] installs a `ModuleTrustAnchor` override, because the artifacts this
+     * class publishes are synthetic and the recorded digest belongs to the real shaded bookmarks jar
+     * (which `clojure-compat` must not depend on -- AAP 0.4.1). The override is process-wide state, so
+     * it is cleared here for the same reason `maven.repo.local` is restored: nothing in this class may
+     * leak into another test, or into the two sibling classes in this Gradle task.
+     */
+    @AfterEach
+    fun clearArtifactTrustOverride() {
+        ModuleTrustAnchor.clear()
     }
 
     // =============================================================================================
@@ -1379,6 +1395,307 @@ class ModuleClassLoaderTest {
         )
     }
 
+    // =============================================================================================
+    // 9. Artifact TRUST: intact is not the same as ours (QA finding S7-1)
+    // =============================================================================================
+    //
+    // Region 8 establishes that a damaged artifact is refused. That is a different question from the
+    // one QA asked, and answering it is not enough: QA built a structurally valid jar whose every CRC
+    // was intact, put it at the coordinate `modules.properties` names, and watched `ServiceLoader`
+    // instantiate the provider it declared -- static initialiser, constructor, `routePrefix`,
+    // `operations`, `init` and `handle` all ran, and the tampered release answered HTTP 418 from
+    // `qa.tamper.UnexpectedProvider`. A zip's CRCs are written by whoever wrote the zip, so no amount
+    // of structural checking can distinguish "intact" from "ours".
+    //
+    // These tests drive the same public locator region 8 uses, and each one states which of the five
+    // vectors QA proved it closes. The local-repository leg is exercised here because it is the one a
+    // compat unit test can construct; the embedded-resource and nested-uberjar legs are exercised
+    // against the real shaded artifact in `ModulePackagingTest`, which forks a JVM per classpath shape.
+
+    @Test
+    @DisplayName("An intact, CRC-clean artifact substituted at the registered coordinate is refused")
+    fun anIntactArtifactSubstitutedAtTheCoordinateIsRefused(@TempDir repository: Path) {
+        // Vector: same-GAV replacement in the local Maven repository. The digest recorded for this
+        // key is the one the FIRST publication produced; the second is a different artifact.
+        val coordinate = registeredBookmarkCoordinate()
+        assertNoEmbeddedCopyOnThisClasspath(coordinate)
+        publishSyntheticModuleJar(repository, coordinate, healthyModuleJarEntries())
+        val substituted = republishWithoutTrusting(
+            repository,
+            coordinate,
+            healthyModuleJarEntries() + mapOf("data/attacker.txt" to "attacker payload"),
+        )
+
+        // The premise, asserted rather than assumed: this jar is not damaged in any way region 8 can
+        // see. Its central directory parses and every entry inflates to its recorded CRC, so the
+        // structural and CRC passes both succeed and only the digest can refuse it.
+        JarFile(substituted.toFile()).use { jar ->
+            val entries = jar.entries().toList()
+            assertTrue(entries.isNotEmpty(), "the substituted jar must be a readable archive")
+            entries.forEach { entry ->
+                jar.getInputStream(entry).use { stream -> stream.readBytes() }
+            }
+            assertNotNull(
+                jar.getJarEntry(MODULE_HANDLER_SERVICE_RESOURCE),
+                "the substituted jar must declare a provider descriptor, so it LOOKS mountable"
+            )
+        }
+
+        val startedAt = System.nanoTime()
+        val failure = assertFailsWith<ModuleArtifactUntrustedException> {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        }
+        val elapsedMilliseconds = (System.nanoTime() - startedAt) / 1_000_000
+
+        val message = assertNotNull(failure.message)
+        assertTrue(
+            message.contains("NOT THE ARTIFACT THIS BUILD PRODUCED"),
+            "the refusal must say what is wrong -- these are intact bytes from elsewhere: $message"
+        )
+        assertTrue(
+            message.contains("has not been loaded"),
+            "the message must state that nothing from the artifact ran: $message"
+        )
+        assertTrue(
+            message.contains(sha256Hex(substituted)),
+            "the ACTUAL digest must be named, so an operator can identify the artifact on disk: $message"
+        )
+        assertTrue(
+            message.contains(coordinate.gav),
+            "the coordinate must be named: $message"
+        )
+        assertTrue(
+            message.contains(substituted.toString()),
+            "the location searched must be named: $message"
+        )
+        assertTrue(
+            message.contains("backend-publish"),
+            "the likeliest cause is two builds, so the republish command must be given: $message"
+        )
+        assertTrue(
+            message.contains(".sha256"),
+            "the message must point at the release sidecar for the case a republish does not fix: $message"
+        )
+
+        // Not retried, and this is a behavioural difference from corruption rather than a nicety: a
+        // publication caught in flight is transient, intact-but-foreign bytes read the same way every
+        // time. A retried failure would sleep through the whole backoff chain (250 ms + 1000 ms, see
+        // RETRY_BACKOFF_MILLISECONDS in ModuleClassLoader.kt) and would say so in its message.
+        assertFalse(
+            message.contains("attempted"),
+            "an untrusted artifact must not be reported as having been re-read: $message"
+        )
+        assertTrue(
+            elapsedMilliseconds < UNTRUSTED_MUST_FAIL_WITHIN_MILLISECONDS,
+            "the refusal must be immediate rather than retried: took $elapsedMilliseconds ms, and the " +
+                "first two backoffs alone are ${UNTRUSTED_MUST_FAIL_WITHIN_MILLISECONDS} ms"
+        )
+
+        // And the module is genuinely unusable, not merely reported: the same call fails again, so no
+        // remembered verdict from the trusted first publication is left standing.
+        assertFailsWith<ModuleArtifactUntrustedException> {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("An artifact whose descriptor names an unexpected provider is refused as inert text")
+    fun anArtifactDeclaringAnUnexpectedProviderIsRefused(@TempDir repository: Path) {
+        // Vector: the payload QA actually executed -- a descriptor naming `qa.tamper.UnexpectedProvider`.
+        // Staged with the digest deliberately RIGHT and the descriptor wrong, because that is the only
+        // way to reach this pass: pass 3 would otherwise refuse the artifact one step earlier. It is
+        // the state an attacker who also rewrote the digest record would engineer, and the state a
+        // half-republished pair of jars produces, so it is worth a pass of its own.
+        val coordinate = registeredBookmarkCoordinate()
+        val rogue = republishWithoutTrusting(
+            repository,
+            coordinate,
+            mapOf(
+                MODULE_HANDLER_SERVICE_RESOURCE to "# repackaged\n$ROGUE_PROVIDER_CLASS\n",
+                PAYLOAD_ENTRY to "$PAYLOAD_MARKER-rogue",
+            ),
+        )
+        ModuleTrustAnchor.trustLiterally(
+            BOOKMARK_MANIFEST_KEY,
+            sha256Hex(rogue),
+            listOf(SYNTHETIC_PROVIDER_CLASS),
+        )
+
+        val failure = assertFailsWith<ModuleArtifactUntrustedException> {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        }
+        val message = assertNotNull(failure.message)
+        assertTrue(
+            message.contains(ROGUE_PROVIDER_CLASS),
+            "the class the artifact declares must be named: $message"
+        )
+        assertTrue(
+            message.contains(SYNTHETIC_PROVIDER_CLASS),
+            "the class this build recorded must be named alongside it: $message"
+        )
+        assertTrue(
+            message.contains("THE DECLARED CLASS HAS NOT BEEN LOADED"),
+            "the message must state the one fact that makes this control worth having: $message"
+        )
+        assertTrue(
+            message.contains("before any classloader was given this jar"),
+            "the message must say WHY nothing ran -- the descriptor was read as text: $message"
+        )
+
+        // The proof that nothing from the artifact ran is structural rather than observational: the
+        // name refused does not exist anywhere on this classpath, so had the locator handed the jar to
+        // `ServiceLoader` the failure would have been a ClassNotFoundException from a load attempt
+        // instead of this refusal. `RingEntryPointTest` makes the same point observationally, with a
+        // real provider class whose static initialiser would have written a marker.
+        assertNull(
+            javaClass.classLoader.getResource("${ROGUE_PROVIDER_CLASS.replace('.', '/')}.class"),
+            "this test's premise is that the rogue class is not loadable at all"
+        )
+    }
+
+    @Test
+    @DisplayName("A module with no trust record is refused rather than accepted for being readable")
+    fun aModuleWithNoTrustRecordFailsClosed(@TempDir repository: Path) {
+        // Vector: the pre-fix state itself. Before S7-1 an artifact was accepted on the strength of
+        // being readable; the control has to fail closed when the expectation is MISSING, or deleting
+        // one manifest line would turn it off. Staged through the override because that is the only
+        // trust source a test can empty -- the production branch reaches the same `trustFor` refusal
+        // when `<key>.provider` or `<key>.sha256` is absent from the generated manifests, and
+        // [theShippedManifestsPinThisTreesModule] asserts the shipped pair is not in that state.
+        val coordinate = registeredBookmarkCoordinate()
+        publishSyntheticModuleJar(repository, coordinate, healthyModuleJarEntries())
+        ModuleTrustAnchor.install(emptyMap())
+
+        val failure = assertFailsWith<ModuleArtifactUntrustedException> {
+            withLocalMavenRepository(repository) {
+                ModuleClassLoader.locateModuleArtifact(BOOKMARK_ROUTE_PREFIX)
+            }
+        }
+        val message = assertNotNull(failure.message)
+        assertTrue(
+            message.contains(BOOKMARK_MANIFEST_KEY),
+            "the module refused must be named: $message"
+        )
+        assertTrue(
+            message.contains("refused"),
+            "an absent record must be reported as a refusal, not as an unchecked pass: $message"
+        )
+    }
+
+    @Test
+    @DisplayName("The shipped manifests pin this tree's module: provider and digest are both recorded")
+    fun theShippedManifestsPinThisTreesModule() {
+        // The other half of failing closed. Every negative test above installs an override, so none of
+        // them would notice the generated manifests losing a record -- and losing one takes the
+        // production path straight to the refusal above, which looks like a broken build rather than a
+        // build that lost its trust manifest. This asserts the two Gradle tasks in
+        // backend/clojure-compat/build.gradle.kts really did write both records for the one hosted
+        // module, and that the digest is a well-formed SHA-256.
+        val coordinate = registeredBookmarkCoordinate()
+        val modules = loadTestClasspathProperties(MODULES_PROPERTIES_RESOURCE)
+        val digests = loadTestClasspathProperties(MODULE_DIGESTS_RESOURCE)
+
+        val provider = assertNotNull(
+            modules.getProperty("$BOOKMARK_MANIFEST_KEY.provider"),
+            "$MODULES_PROPERTIES_RESOURCE must record the provider `generateModulesProperties` read " +
+                "out of the module's committed META-INF/services descriptor"
+        )
+        assertEquals(
+            "metabase.bookmarks.BookmarksModule",
+            provider,
+            "the recorded provider must be the class backend/bookmarks' committed descriptor names " +
+                "(AAP 0.5.1); a different value means the generator read the wrong file"
+        )
+
+        val digest = assertNotNull(
+            digests.getProperty("$BOOKMARK_MANIFEST_KEY.sha256"),
+            "$MODULE_DIGESTS_RESOURCE must record a digest for \"$BOOKMARK_MANIFEST_KEY\": it is " +
+                "written by `generateModuleDigests` over :bookmarks:shadowJar's output"
+        )
+        assertEquals(
+            SHA256_HEX_CHARACTERS,
+            digest.length,
+            "a digest that is not 64 hex characters cannot be compared against anything: \"$digest\""
+        )
+        assertTrue(
+            digest.all { character -> character in "0123456789abcdef" },
+            "the digest must be lower-case hex: \"$digest\""
+        )
+        assertTrue(
+            modules.getProperty(BOOKMARK_MANIFEST_KEY)?.endsWith(":${coordinate.version}") == true,
+            "the coordinate and the pin must describe one build: ${modules.getProperty(BOOKMARK_MANIFEST_KEY)}"
+        )
+    }
+
+    @Test
+    @DisplayName("The trust manifest read is this compat artifact's own copy, not the first on the classpath")
+    fun theTrustManifestReadIsThisArtifactsOwnCopy() {
+        // Vector: manifest-coordinate redirect. Before the fix the manifest was read with
+        // `getResource`, which answers with whatever copy sits earliest on the classpath -- so a
+        // planted copy could rewrite the coordinate and point the loader at an artifact of the
+        // attacker's choosing. The reader now enumerates `getResources` and reads the copy that belongs
+        // to `ModuleClassLoader`'s own code source.
+        //
+        // This JVM really does have more than one copy, and not by contrivance: `deps.edn` lists the
+        // published `metabase.backend/clojure-compat` coordinate in its top-level `:deps`, so the
+        // retained-Clojure classpath this Gradle task appends (`clojure -A:dev:test:ee:ee-dev -Spath`)
+        // carries an OLDER compat jar whose manifest names an OLDER version of the module. That is why
+        // the reader ignores foreign copies with a warning rather than counting them: counting would
+        // refuse every mount in this suite, while anchoring makes a planted copy inert.
+        //
+        // What this test can and cannot show, stated rather than implied: it asserts the SELECTION
+        // RULE -- the value used is the one in compat's own copy, whatever else is visible -- against a
+        // classpath that genuinely holds a differing copy. It does not control the enumeration order,
+        // so it cannot by itself prove the rule beats a copy planted EARLIER than compat's own; that
+        // ordering is constructed deliberately in `ModulePackagingTest`, which forks a JVM per
+        // classpath shape and can put the planted copy first.
+        val copies = javaClass.classLoader.getResources(MODULES_PROPERTIES_RESOURCE).toList()
+        assertTrue(copies.isNotEmpty(), "the generated manifest must be on the test classpath")
+
+        val selected = assertNotNull(
+            ModuleClassLoader.readModuleCoordinates()[BOOKMARK_MANIFEST_KEY],
+            "the reader must resolve the one hosted module"
+        )
+        val ownCopyValue = assertNotNull(
+            copies.firstOrNull { url -> url.protocol == "file" && !url.path.endsWith(".jar") }
+                ?.let { url ->
+                    Properties().also { properties -> url.openStream().use(properties::load) }
+                }
+                ?.getProperty(BOOKMARK_MANIFEST_KEY),
+            "this Gradle test runtime resolves compat from exploded directories, so exactly one copy " +
+                "is expected to sit outside a jar: ${copies.joinToString()}"
+        )
+        assertEquals(
+            ownCopyValue,
+            selected,
+            "the coordinate used must come from this build's own manifest copy, whatever else is on " +
+                "the classpath. Copies visible: ${copies.joinToString()}"
+        )
+
+        val foreignValues = copies
+            .filter { url -> url.path.endsWith(".jar") || url.protocol == "jar" }
+            .mapNotNull { url ->
+                Properties().also { properties -> url.openStream().use(properties::load) }
+                    .getProperty(BOOKMARK_MANIFEST_KEY)
+            }
+            .filter { value -> value != ownCopyValue }
+        // Not a precondition of the test -- it passes either way -- but when a differing copy IS
+        // present the assertion above is discriminating rather than tautological, and saying so keeps
+        // the next reader from assuming it always is.
+        if (foreignValues.isNotEmpty()) {
+            assertFalse(
+                selected in foreignValues,
+                "a differing copy is visible on this classpath and must not have been used: $foreignValues"
+            )
+        }
+    }
+
     // ---- Region 8 helpers -----------------------------------------------------------------------
 
     /** `group:artifact:version` for the one module this tree publishes, as the manifest states it. */
@@ -1427,12 +1744,80 @@ class ModuleClassLoaderTest {
 
     /** The entries a healthy module artifact must have for the locator to accept it. */
     private fun healthyModuleJarEntries(): Map<String, String> = mapOf(
-        MODULE_HANDLER_SERVICE_RESOURCE to "metabase.bookmarks.SyntheticModule\n",
+        MODULE_HANDLER_SERVICE_RESOURCE to "$SYNTHETIC_PROVIDER_CLASS\n",
         PAYLOAD_ENTRY to "$PAYLOAD_MARKER-${"y".repeat(PAYLOAD_ENTRY_BYTES)}",
     )
 
-    /** Writes a synthetic artifact into standard Maven layout under [repositoryRoot]. */
+    /**
+     * Writes a synthetic artifact into standard Maven layout under [repositoryRoot], and trusts it.
+     *
+     * Trusting it is not a convenience: since QA finding S7-1 the locator refuses any artifact whose
+     * SHA-256 is not the one `metabase/compat/module-digests.properties` records, and that generated
+     * digest belongs to the real shaded bookmarks jar -- which `clojure-compat` neither depends on nor
+     * may depend on (AAP 0.4.1, 0.6.1). Every artifact this class publishes is therefore untrusted by
+     * construction, and without an override every test in region 8 would fail on the digest instead of
+     * on the property it exists to measure.
+     *
+     * What is installed is exact and derived, never asserted:
+     *  - the digest is computed by `ModuleTrustAnchor.trust` from the bytes just written, so a test
+     *    cannot pass by naming a digest it also invented; and
+     *  - the provider list is parsed out of the descriptor this call is writing, so an artifact that
+     *    declares an unexpected provider is still refused (see the mismatch test below), because the
+     *    override describes what was published rather than blessing whatever turns up.
+     *
+     * Tests that then DAMAGE the file on disk stay honest: the locator's passes run structural, then
+     * CRC, then digest (`ModuleClassLoader.validateArtifact`), so truncation and a flipped payload byte
+     * are still reported as corruption -- they never reach the digest comparison. A test that wants the
+     * digest to be the failing pass must republish with a matching descriptor and then repack, which is
+     * exactly what [republishWithoutTrusting] is for.
+     *
+     * @param trustPublishedBytes false to write the artifact and deliberately LEAVE the previously
+     *        installed trust in place, which is how an intact-but-substituted artifact is staged.
+     */
     private fun publishSyntheticModuleJar(
+        repositoryRoot: Path,
+        coordinate: RegisteredCoordinate,
+        entries: Map<String, String>,
+        trustPublishedBytes: Boolean = true,
+    ): Path {
+        val jar = writeSyntheticModuleJar(repositoryRoot, coordinate, entries)
+        if (trustPublishedBytes) {
+            ModuleTrustAnchor.trust(BOOKMARK_MANIFEST_KEY, jar, declaredProvidersIn(entries))
+        }
+        return jar
+    }
+
+    /**
+     * Publishes [entries] over an existing coordinate WITHOUT updating the installed trust.
+     *
+     * The substitution QA proved: an artifact that is structurally valid, whose every CRC is intact,
+     * and which sits at the coordinate the manifest names -- but is not the artifact the shipped
+     * `clojure-compat` recorded a digest for.
+     */
+    private fun republishWithoutTrusting(
+        repositoryRoot: Path,
+        coordinate: RegisteredCoordinate,
+        entries: Map<String, String>,
+    ): Path = writeSyntheticModuleJar(repositoryRoot, coordinate, entries)
+
+    /**
+     * The provider classes a descriptor body declares, in order, by the `ServiceLoader` rules.
+     *
+     * Mirrors what the locator reads out of the zip, so the override cannot describe a different list
+     * from the one the artifact carries. An artifact with no descriptor at all is trusted for the
+     * provider this class's healthy artifacts declare, so the missing-descriptor test still fails on
+     * the descriptor -- the pass it is about -- rather than one pass later.
+     */
+    private fun declaredProvidersIn(entries: Map<String, String>): List<String> {
+        val body = entries[MODULE_HANDLER_SERVICE_RESOURCE] ?: return listOf(SYNTHETIC_PROVIDER_CLASS)
+        return body.lineSequence()
+            .map { line -> line.substringBefore('#').trim() }
+            .filter(String::isNotEmpty)
+            .toList()
+    }
+
+    /** Writes the jar itself; trust is a separate decision, made by the two callers above. */
+    private fun writeSyntheticModuleJar(
         repositoryRoot: Path,
         coordinate: RegisteredCoordinate,
         entries: Map<String, String>,
@@ -1480,6 +1865,30 @@ class ModuleClassLoaderTest {
                 System.setProperty(MAVEN_REPO_LOCAL_PROPERTY, previous)
             }
         }
+    }
+
+    // ---- Region 9 helpers -----------------------------------------------------------------------
+
+    /**
+     * Lower-case hex SHA-256 of [file], computed independently of the production helper.
+     *
+     * Deliberately its own implementation rather than a call into `ModuleArtifactLocator.sha256Hex`:
+     * these tests assert that the locator's message names the digest of the file on disk, and reusing
+     * the locator's own arithmetic to check its own arithmetic would assert nothing.
+     */
+    private fun sha256Hex(file: Path): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file))
+        return digest.joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    /** Loads a generated `.properties` resource from this test's own classpath. */
+    private fun loadTestClasspathProperties(resourceName: String): Properties {
+        val resource = assertNotNull(
+            javaClass.classLoader.getResource(resourceName),
+            "$resourceName must be on the test classpath: it is generated into the compat jar and " +
+                "attached to this source set by backend/clojure-compat/build.gradle.kts"
+        )
+        return Properties().also { properties -> resource.openStream().use(properties::load) }
     }
 
     /** First index of [needle] in [haystack], or -1. */
@@ -1546,6 +1955,22 @@ class ModuleClassLoaderTest {
         /** Honoured by the locator before `~/.m2/repository`, and by the Gradle publication. */
         const val MAVEN_REPO_LOCAL_PROPERTY = "maven.repo.local"
 
+        /** The generated manifest that pins each module's SHA-256 (QA finding S7-1). */
+        const val MODULE_DIGESTS_RESOURCE = "metabase/compat/module-digests.properties"
+
+        /** The provider a healthy synthetic artifact declares; it is never loaded, only compared. */
+        const val SYNTHETIC_PROVIDER_CLASS = "metabase.bookmarks.SyntheticModule"
+
+        /**
+         * The provider an ATTACKER's artifact declares, in the substitution QA demonstrated.
+         *
+         * `qa.tamper.UnexpectedProvider` is the class QA's own tampered release answered HTTP 418
+         * from; the name is reused here so the test reads against the finding. Nothing in this tree
+         * defines it, which is part of the assertion: the locator must refuse the artifact by reading
+         * the descriptor as text, so a class that does not exist is never looked up.
+         */
+        const val ROGUE_PROVIDER_CLASS = "qa.tamper.UnexpectedProvider"
+
         /** A stored entry the corruption tests damage; it is not the descriptor, on purpose. */
         const val PAYLOAD_ENTRY = "data/payload.txt"
 
@@ -1563,5 +1988,21 @@ class ModuleClassLoaderTest {
          * short of the second, so the third attempt succeeds on any machine.
          */
         const val REPAIR_DELAY_MILLISECONDS = 400L
+
+        // ---- Region 9: artifact trust -----------------------------------------------------------
+
+        /**
+         * The wall-clock budget an untrusted artifact must be refused inside.
+         *
+         * Set to the locator's first two retry backoffs (250 ms + 1000 ms, `RETRY_BACKOFF_MILLISECONDS`
+         * in ModuleClassLoader.kt): a retried refusal cannot come in under this, and the work actually
+         * done -- copying a few kilobytes and hashing them -- is three orders of magnitude below it, so
+         * the margin is enormous in the direction that matters and the test discriminates the one thing
+         * it is about.
+         */
+        const val UNTRUSTED_MUST_FAIL_WITHIN_MILLISECONDS = 1_250L
+
+        /** Characters in a hex SHA-256, which is the shape a recorded digest must have. */
+        const val SHA256_HEX_CHARACTERS = 64
     }
 }

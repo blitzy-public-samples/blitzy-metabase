@@ -936,10 +936,36 @@ val forbiddenCategories = listOf(
             "provider. A Logback binding here would capture them instead.",
     ) { path, name -> path.contains("/ch/qos/logback/") || name.startsWith("logback-") },
     ForbiddenCategory(
-        "Tomcat",
-        "AAP §0.4.4: nothing binds a port. Tomcat is excluded from the shaded jar and must not exist " +
-            "on this classpath either, or a real servlet container could be auto-configured.",
-    ) { path, name -> path.contains("/org/apache/tomcat/") || name.contains("tomcat") },
+        "Tomcat or Jakarta EL",
+        "AAP §0.4.4/§0.10.3: nothing binds a port, and no Tomcat artifact belongs on either side of " +
+            "the loader boundary. Tomcat is excluded from the shaded jar and must not exist here " +
+            "either, or a real servlet container could be auto-configured. The EL engine is included " +
+            "in this category because it is a Tomcat artifact (org.apache.tomcat.embed:tomcat-embed-el) " +
+            "whose CLASSES live under org/apache/el and jakarta/el — QA finding S7-2: the previous " +
+            "matcher tested only `/org/apache/tomcat/` and a file name containing \"tomcat\", which is " +
+            "why 107 org/apache/el/** entries were invisible to it. `config/WebConfig.kt` fixes an " +
+            "EL-free message interpolator, so no EL implementation is needed anywhere in this tree.",
+    ) { path, name ->
+        // Two kinds of match, because the two subjects have different shapes. A repository
+        // ARTIFACT is matched by its Maven path segment or its file name; a classes DIRECTORY
+        // or an unpacked tree is matched by the package directories it contains. Both are
+        // listed for Tomcat and for EL so that neither shape can slip past, and the EL
+        // package prefixes are what the earlier matcher lacked entirely.
+        val tomcatOrElArtifact = path.contains("/org/apache/tomcat/") ||
+            name.contains("tomcat") ||
+            name.startsWith("jakarta.el") ||
+            name.startsWith("expressly") ||
+            name.startsWith("el-api")
+        val tomcatOrElPackage = listOf(
+            "/org/apache/tomcat/",
+            "/org/apache/el/",
+            "/jakarta/el/",
+            "/org/apache/catalina/",
+            "/org/apache/coyote/",
+            "/org/apache/jasper/",
+        ).any { packagePath -> path.contains(packagePath) || path.endsWith(packagePath.trimEnd('/')) }
+        tomcatOrElArtifact || tomcatOrElPackage
+    },
 )
 
 /** True when a jar or classes directory contains a compiled class from the Kotlin bookmarks module. */

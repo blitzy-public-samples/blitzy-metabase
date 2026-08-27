@@ -170,29 +170,35 @@ data class ReorderRequest(
      * Ports the `:orderings` entry of the body schema (`src/metabase/bookmarks/api.clj:84-85`) and
      * its `BookmarkOrderings` value schema (`:19-23`).
      *
-     * Cascading into the elements is declared **twice, on purpose**, because the two forms are read
-     * by different machinery and only one of them is guaranteed to survive this build:
+     * Cascading into the elements is declared **once**, on the container's TYPE ARGUMENT:
+     * `List<@Valid BookmarkOrderingDto>`. That is the form Jakarta Bean Validation defines for
+     * cascading into the elements of a container, and it is the form Hibernate Validator wants —
+     * `@Valid` on the container itself still cascades, but is deprecated, and the validator says so
+     * on every run: `HV000271: Using @Valid on a container (java.util.List) is deprecated. You should
+     * apply the annotation on the type argument(s). Affected element: orderings`.
      *
-     *  - `List<@Valid BookmarkOrderingDto>` is the container-element form, and it is the
-     *    intent-carrying declaration a reader should copy. On its own it does **not** work here:
-     *    Kotlin emits JVM type annotations only under `-Xemit-jvm-type-annotations`, which this
-     *    build deliberately does not set (the root build script sets no opt-in compiler flags), and
-     *    `javap -v` on the compiled class confirms the consequence — the field carries
-     *    `RuntimeVisibleAnnotations` for [NotNull] and [Valid] and **no**
-     *    `RuntimeVisibleTypeAnnotations` at all, so a validator reading the bytecode never sees this
-     *    form. Verified, not assumed.
-     *  - `@field:Valid` is the container form, cascading from the field to every element of an
-     *    `Iterable`. It is an ordinary field annotation, so it is always present in the bytecode,
-     *    and it is therefore the declaration that actually fires today.
+     * ### Why this needs a compiler argument, and where it is set
      *
-     * Together they make element cascading true by construction rather than by compiler-flag
-     * accident: `{"orderings": [{"type": "card"}]}` and
-     * `{"orderings": [{"type": "snippet", "item_id": 1}]}` are 400s, not 204s, which is what the
-     * retained Malli element schema does. The two declarations describe the same cascade, so a
-     * violation is reported **once**, at the path `orderings[<index>].<member>` — measured, because
-     * a doubled violation would double an entry in the `specific-errors` map of the 400 body. Should
-     * that compiler flag ever be switched on, re-measure rather than assuming, and keep both forms:
-     * the type-use one states the intent and the field one is what the validator currently reads.
+     * The type-use form is invisible in Kotlin's default output. Kotlin emits JVM type annotations
+     * only under `-Xemit-jvm-type-annotations`, so without it the field carried
+     * `RuntimeVisibleAnnotations` for [NotNull] and [Valid] and **no** `RuntimeVisibleTypeAnnotations`
+     * at all — measured with `javap -v`, not assumed — which is why this class previously declared
+     * the cascade a second time as a container-level `@field:Valid` and why the validator was
+     * reporting the deprecated form. `backend/bookmarks/build.gradle.kts` now sets that argument for
+     * this module, and only for this module: this annotation is the sole type-use annotation site in
+     * the whole `backend/` tree, so the argument's blast radius is exactly this line. With it, `javap`
+     * shows `RuntimeVisibleTypeAnnotations` naming [Valid] at the type argument and
+     * `RuntimeVisibleAnnotations` carrying [NotNull] alone.
+     *
+     * Do **not** re-add `@field:Valid` alongside it. The two forms describe the same cascade, so the
+     * pair is not merely redundant — it is what the deprecation warning is about, and a second
+     * declaration is a second chance for the `specific-errors` map of the 400 body to carry a doubled
+     * entry. The effect is asserted from both ends instead: `BookmarkControllerTest` measures the
+     * cascade through the production dispatch route (an element missing `item_id`, a `type` outside
+     * the five, a fractional or over-`Long` `item_id`, and a multi-element body whose second element
+     * is invalid are all 400s at the path `orderings[<index>].<member>`, reported once), and the same
+     * class reads the emitted annotation attributes back through reflection, so neither the compiler
+     * argument nor the placement of this annotation can change without a test failing.
      *
      * [NotNull] is required *in addition to* the cascade because a cascade over a `null` container
      * traverses nothing and reports nothing: without it, a body omitting `orderings` entirely — or
@@ -205,7 +211,6 @@ data class ReorderRequest(
     @param:JsonProperty(WIRE_NAME_ORDERINGS)
     @get:JsonProperty(WIRE_NAME_ORDERINGS)
     @field:NotNull(message = MESSAGE_ORDERINGS_REQUIRED)
-    @field:Valid
     val orderings: List<@Valid BookmarkOrderingDto>? = null,
 ) {
 

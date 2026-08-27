@@ -38,6 +38,17 @@
  *     "already exists" when nothing exists. And a duplicate ordering element, which is a constraint
  *     violation on a path this fix does not touch, must still surface as it did before: AAP 0.7.2
  *     requires the non-atomic ordering replacement and its failure to stay exactly as they are.
+ *  4. **The delete-first END STATE of a refused ordering replacement** -- QA finding **Issue 6**, and
+ *     the one thing in this file that is about what the database holds rather than about what the
+ *     caller was told. `PUT /api/bookmark/ordering` with an `item_id` wider than the 32-bit column
+ *     answered a sanitized `500` on both implementations, so the response was never the defect; the
+ *     divergence was that the retained leg had already committed its `DELETE` and the ported leg had
+ *     not issued one. Committed state is the only way to see that, which is why the case lives here
+ *     rather than in the differential harness, whose fixtures are rollback-only. It also cannot live
+ *     in the two-leg harness for a second reason: on PostgreSQL the retained leg's refused `INSERT`
+ *     aborts the ambient transaction, so a follow-up read inside the same fixture would fail for a
+ *     reason unrelated to the measurement. The retained end state is the baseline QA captured (zero
+ *     rows); what this asserts is that the ported implementation now reaches it too.
  *
  * ## Why "byte for byte" is asserted the way it is
  *
@@ -1123,7 +1134,141 @@ class BookmarkConcurrentCreateTest {
         }
     }
 
-    /** How many `bookmark_ordering` rows the caller has. Evidence for the case above, not an assertion. */
+    // ==============================================================================================
+    // Region 8b -- Issue 6: a refused ordering replacement leaves the caller with NO ordering rows
+    // ==============================================================================================
+
+    /**
+     * QA Issue 6: an `item_id` too wide for the column must still leave the DELETE committed.
+     *
+     * ## What diverged, and what did not
+     *
+     * `PUT /api/bookmark/ordering` with `item_id` = 2^63 - 1 is a valid request as far as the retained
+     * schema is concerned: `BookmarkOrderings` constrains each element's `item_id` with
+     * `ms/PositiveInt`, which is `pos-int?`, and every positive `Long` satisfies it
+     * (`src/metabase/bookmarks/api.clj:19-23`). So the value reaches the write path on both
+     * implementations, and both answer the same sanitized `500` -- QA measured that agreement, and it
+     * is asserted below so a change to the response cannot hide behind this case.
+     *
+     * What diverged was the row the caller was left with. `save-ordering!` issues `t2/delete!` and
+     * then `t2/insert!` as two independent statements with no surrounding transaction
+     * (`src/metabase/bookmarks/models/bookmark.clj:180-187`), so the retained leg COMMITS the delete
+     * and then fails inside the driver on the insert: zero ordering rows afterwards. The ported
+     * implementation narrowed every submitted `item_id` to `Int` *before* opening the delete's
+     * transaction, so the width check raised first and the caller's previous ordering survived intact.
+     * Same response, different database. AAP 0.7.2 requires the two to be indistinguishable, so the
+     * width check now runs after the delete has committed and before any `INSERT` is issued.
+     *
+     * ## Why the assertion is what it is
+     *
+     * Three steps, and the first is not decoration. A seed ordering is written through the endpoint
+     * itself and its row is counted, because "zero rows afterwards" is satisfied trivially by a user
+     * who had none to begin with -- this case has to start from a non-zero count for the final count
+     * to mean anything. The refused replacement then names a DIFFERENT `type` from the seed, so the
+     * row it would write could not collide with the seed row on
+     * `unique_bookmark_user_id_type_item_id`: the only reason it fails is the width of the id.
+     *
+     * The count is read with `metabase.app-db.core/query` outside any transaction of the module's, so
+     * it sees committed state only -- which is the whole question. Reading it through
+     * `GET /api/bookmark` instead would not answer it: an ordering row that joins to no item is simply
+     * absent from that response, so an empty list and a surviving row are indistinguishable there.
+     *
+     * Cleanup sweeps in a `finally`, because a surviving ordering row would silently reorder every
+     * later list assertion in this JVM.
+     */
+    @Test
+    @DisplayName("Issue 6: an over-wide ordering item_id leaves the caller's DELETE committed and no rows behind")
+    fun anOverWideOrderingItemIdStillCommitsTheDelete() {
+        val cardTarget = targets.first { it.urlSegment == SEGMENT_CARD }
+        val dashboardTarget = targets.first { it.urlSegment == SEGMENT_DASHBOARD }
+        try {
+            // 1. A valid ordering, written through the endpoint under test, so the starting state is
+            //    the endpoint's own and not something inserted around it.
+            val seeded = putOrdering(
+                clojureMap(
+                    keyword(ORDERING_BODY_KEY) to clojureVector(
+                        clojureMap(
+                            keyword(KEY_TYPE) to SEGMENT_CARD,
+                            keyword(KEY_ITEM_ID) to itemIdOf(cardTarget),
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(
+                HTTP_NO_CONTENT,
+                seeded.status,
+                "The seed replacement must be accepted; without it there is no prior ordering for the " +
+                    "refused replacement to have to delete. It answered ${seeded.status} with " +
+                    describe(seeded.body) + ".",
+            )
+            assertEquals(
+                1,
+                orderingRowCount(),
+                "Exactly one committed `$TABLE_BOOKMARK_ORDERING` row must exist before the refused " +
+                    "replacement, or the final count below is satisfied vacuously.",
+            )
+
+            // 2. The refused replacement. A `dashboard` element, so a collision with the seeded `card`
+            //    row on `unique_bookmark_user_id_type_item_id` cannot be what fails it.
+            val refused = putOrdering(
+                clojureMap(
+                    keyword(ORDERING_BODY_KEY) to clojureVector(
+                        clojureMap(
+                            keyword(KEY_TYPE) to SEGMENT_DASHBOARD,
+                            keyword(KEY_ITEM_ID) to ITEM_ID_BEYOND_INT_COLUMN,
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(
+                HTTP_UNEXPECTED_FAILURE,
+                refused.status,
+                "An `item_id` of $ITEM_ID_BEYOND_INT_COLUMN passes `ms/PositiveInt` and cannot be stored, " +
+                    "so both implementations answer the sanitized unexpected-failure response. It " +
+                    "answered ${refused.status} with ${describe(refused.body)}.",
+            )
+            assertEquals(
+                SANITIZED_MESSAGE_TEXT,
+                valueAt(refused.body, keyword(RESPONSE_KEY_MESSAGE)),
+                "The response contract is unchanged by this fix: the refusal is still the sanitized " +
+                    "envelope, not a new error body. Body: ${describe(refused.body)}.",
+            )
+            assertNotNull(
+                valueAt(refused.body, keyword(RESPONSE_KEY_ERROR_ID)),
+                "And it still carries the correlation id an operator needs to find the protected record.",
+            )
+
+            // 3. The measurement. The retained leg commits its DELETE and then fails on the INSERT, so
+            //    the caller is left with nothing; the ported leg must reach the same end state.
+            val remaining = orderingRowCount()
+            assertEquals(
+                0,
+                remaining,
+                "QA Issue 6: the refused replacement must leave NO `$TABLE_BOOKMARK_ORDERING` row for the " +
+                    "caller. The retained implementation commits `t2/delete!` before `t2/insert!` fails " +
+                    "(`src/metabase/bookmarks/models/bookmark.clj:180-187`), so it ends on zero rows; " +
+                    "$remaining row(s) survived here, which means the width check ran before the delete " +
+                    "and the caller's previous ordering was preserved instead. AAP 0.7.2 requires the " +
+                    "two implementations to be indistinguishable, response AND database.",
+            )
+            recordEvidence(
+                "Issue 6: seeded 1 ordering row, then PUT item_id=$ITEM_ID_BEYOND_INT_COLUMN -> " +
+                    "${refused.status} ${describe(refused.body)}; ordering rows left: $remaining " +
+                    "(retained baseline: 0, delete committed before the insert failed)",
+            )
+        } finally {
+            sweepBookmarkRows()
+        }
+    }
+
+    /**
+     * How many committed `bookmark_ordering` rows the caller has.
+     *
+     * Evidence for the narrowness case above, and the ASSERTION of the Issue 6 case: `SELECT id` and a
+     * Kotlin `size` rather than `SELECT count(*)`, for the same reason [bookmarkRowCount] gives -- the
+     * alias a count would arrive under differs in case between the engines. Issued outside any
+     * transaction of the module's, so it sees committed state only.
+     */
     private fun orderingRowCount(): Int {
         val rows = queryFn.invoke(
             clojureMap(
@@ -1220,9 +1365,34 @@ class BookmarkConcurrentCreateTest {
         const val RESPONSE_KEY_BODY = "body"
         const val RESPONSE_KEY_HEADERS = "headers"
 
+        /** The two members of the sanitized error envelope `RingEntryPoint.errorBoundary` emits. */
+        const val RESPONSE_KEY_MESSAGE = "message"
+        const val RESPONSE_KEY_ERROR_ID = "error_id"
+
+        /**
+         * The text of that envelope's `message`.
+         *
+         * A local literal rather than a reference to `metabase.compat.RingEntryPoint`'s own private
+         * constant, for the reason [INTEGRITY_VIOLATION_CLASS] gives: a test that read the expected
+         * value out of the code under test would agree with it by construction.
+         */
+        const val SANITIZED_MESSAGE_TEXT = "Something went wrong"
+
         const val HTTP_OK = 200
+        const val HTTP_NO_CONTENT = 204
         const val HTTP_DUPLICATE = 400
         const val HTTP_UNEXPECTED_FAILURE = 500
+
+        /**
+         * An `item_id` that satisfies `ms/PositiveInt` and cannot be stored — QA Issue 6's input.
+         *
+         * `bookmark_ordering.item_id` is a 32-bit `integer` on all three supported engines, while the
+         * request schema's only numeric constraint is `pos-int?`
+         * (`src/metabase/bookmarks/api.clj:19-23`), so `Long.MAX_VALUE` is accepted by validation and
+         * refused by the column. The widest such value is used deliberately: it cannot be mistaken for
+         * a plausible id by any layer, and it is the exact value QA submitted.
+         */
+        const val ITEM_ID_BEYOND_INT_COLUMN: Long = Long.MAX_VALUE
 
         /** The unquoted literal of `src/metabase/bookmarks/api.clj:57`. */
         const val DUPLICATE_MESSAGE = "Bookmark already exists"

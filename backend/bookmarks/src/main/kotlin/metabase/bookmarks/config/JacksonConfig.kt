@@ -3,17 +3,25 @@
  *  JacksonConfig — the mapper configuration that freezes the JSON contract
  * ============================================================================
  *
- *  Three settings, and a long list of settings deliberately NOT made. That ratio
+ *  Four settings, and a long list of settings deliberately NOT made. That ratio
  *  is the point of this file: the four `/api/bookmark` operations must answer
  *  byte-for-byte what the retained Clojure endpoints answer today, and almost
  *  every knob a mapper offers would change that. AAP §0.2.4 freezes the wire
  *  format; AAP §0.10.2 measures it exactly — the complete top-level key set,
  *  with no key added, dropped or renamed, and the JSON type of every value.
  *
- *  Two of the three are additions; the third is a REMOVAL of a Jackson default
- *  that quietly accepts input the retained schema rejects. A coercion that turns
- *  a malformed request into a successful one is the one class of default this
- *  file cannot leave alone, because nothing downstream can tell that it happened.
+ *  Two of the four are additions; the other two are corrections of a Jackson 3
+ *  default that DIVERGES from the host — one that quietly accepts input the
+ *  retained schema rejects, and one that refuses a body the host itself accepted
+ *  and handed on. A default that turns a malformed request into a successful one,
+ *  or a legal request into an error, is the class of default this file cannot
+ *  leave alone, because nothing downstream can tell that it happened.
+ *
+ *  They are contributed through TWO customizer beans, because Boot assembles the
+ *  mapper from two builders: a `JsonMapperBuilderCustomizer` reaches the
+ *  databind-level settings, and a `JsonFactoryBuilderCustomizer` reaches the
+ *  stream-level read constraints. Both are ordered last, and both end up on the
+ *  ONE mapper the module reads and writes every body with.
  *
  *  Why the file exists at all. `spring-boot-webmvc` does NOT bring Jackson
  *  (verified against the 4.1.0 POM), so `backend/bookmarks/build.gradle.kts`
@@ -21,7 +29,7 @@
  *  (AAP §0.6.1). Spring Boot 4.1.0 wires JACKSON 3, whose groups and packages
  *  are `tools.jackson.*`. Jackson 3 is a different library from Jackson 2 in
  *  package, builder shape and defaults, so every symbol below was read off the
- *  resolved 3.1.4 / 4.1.0 artifacts rather than recalled from Jackson 2:
+ *  resolved 3.1.5 / 4.1.0 artifacts rather than recalled from Jackson 2:
  *
  *    - the customizer hook is `JsonMapperBuilderCustomizer`, whose single
  *      method takes a `JsonMapper.Builder`;
@@ -59,11 +67,13 @@
 package metabase.bookmarks.config
 
 import com.fasterxml.jackson.annotation.JsonInclude
+import org.springframework.boot.jackson.autoconfigure.JsonFactoryBuilderCustomizer
 import org.springframework.boot.jackson.autoconfigure.JsonMapperBuilderCustomizer
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.Ordered
 import org.springframework.core.annotation.Order
+import tools.jackson.core.StreamReadConstraints
 import tools.jackson.databind.DeserializationFeature
 import tools.jackson.module.kotlin.KotlinModule
 
@@ -129,7 +139,7 @@ import tools.jackson.module.kotlin.KotlinModule
  *  - **No visibility change.** `web/dto/BookmarkOrderingDto.kt` exposes non-null read
  *    accessors annotated `@get:JsonIgnore`. Enabling field or any-getter visibility would
  *    re-expose them as phantom JSON members, so the default visibility checker stands.
- *  - **No `FAIL_ON_UNKNOWN_PROPERTIES` change.** Jackson 3.1.4 defaults it to false
+ *  - **No `FAIL_ON_UNKNOWN_PROPERTIES` change.** Jackson 3.1.5 defaults it to false
  *    (measured on the resolved artifact), and the retained request schemas are OPEN Malli
  *    maps — `[:map [:orderings BookmarkOrderings]]` and the element map at
  *    `src/metabase/bookmarks/api.clj:19-23,84-85` carry no `{:closed true}`, unlike the
@@ -139,7 +149,7 @@ import tools.jackson.module.kotlin.KotlinModule
  *    baselines: the differential full-response suite is the authority on what an extra
  *    member does, and if it shows a rejection this is where the pin belongs.
  *  - **No pretty printing, no `WRAP_ROOT_VALUE`, no default typing, no other feature
- *    flag.** Each is a parity risk with no upside; all three are off by default in 3.1.4
+ *    flag.** Each is a parity risk with no upside; all three are off by default in 3.1.5
  *    and stay off.
  *  - **No `Content-Type` or other header decision.** `servlet/HostServletResponse.kt` owns
  *    every header, including omitting `Content-Type` entirely for a null body. Nothing
@@ -177,7 +187,7 @@ class JacksonConfig {
      * request body it is given. `kotlin-reflect` is a declared dependency of this module
      * precisely so the module can read that constructor's parameter metadata.
      *
-     * Registration is explicit, and has to be. `jackson-module-kotlin` 3.1.4 does ship a
+     * Registration is explicit, and has to be. `jackson-module-kotlin` 3.1.5 does ship a
      * `META-INF/services` descriptor, but Boot's `jsonMapperBuilder` calls plain
      * `JsonMapper.builder(factory)` — it never calls `findAndAddModules()` (read from the
      * method's bytecode) — so nothing would load the module on our behalf. Adding it here
@@ -185,7 +195,7 @@ class JacksonConfig {
      * and out of any other mapper Boot might build.
      *
      * No `KotlinFeature` is toggled: the module is built from its own defaults, measured
-     * on the resolved 3.1.4 artifact as `SingletonSupport` and `StrictNullChecks` enabled
+     * on the resolved 3.1.5 artifact as `SingletonSupport` and `StrictNullChecks` enabled
      * and the rest disabled. `NullIsSameAsDefault` staying DISABLED is load-bearing — the
      * ordering DTO's members are nullable with defaults and guarded by `jakarta.validation`
      * constraints, so an explicit JSON null must survive binding as a null and be rejected
@@ -231,9 +241,8 @@ class JacksonConfig {
      *
      * This is REST parity rather than general input hardening, and the distinction matters
      * for scope: nothing else about number binding is touched. `ACCEPT_FLOAT_AS_INT` is
-     * disabled because the retained schema rejects that input; features that would reject
-     * input the retained schema ACCEPTS are deliberately left alone, exactly as the
-     * inclusion list above leaves `FAIL_ON_UNKNOWN_PROPERTIES` at its default.
+     * disabled because the retained schema rejects that input, exactly as the inclusion
+     * list above leaves `FAIL_ON_UNKNOWN_PROPERTIES` at its default.
      *
      * Disabled on the builder rather than fixed in the DTO because the mapper is where the
      * coercion happens: by the time a DTO constructor runs, the fractional value is already
@@ -241,6 +250,21 @@ class JacksonConfig {
      * which `web/BookmarkExceptionHandler.kt` already translates into the same 400
      * validation body as any other unreadable body, so no exception handling changes with
      * this setting.
+     *
+     * **The switch is too coarse on its own, and the other half of the contract lives in
+     * the DTO.** One flag governs two behaviours the retained schema separates: enabled it
+     * truncates `1.5`, disabled it also refuses `1e3` and `1.0`, which the retained
+     * pipeline ACCEPTS -- `[:int]`'s decoder runs before its validator and
+     * `mt/json-transformer`'s `-number->long` turns any number equal to its own
+     * `Math/round` into that `Long` (`malli/transform.cljc:99-103`, reached from
+     * `src/metabase/api/macros.clj:305-319`). Leaving the flag enabled to buy those cases
+     * back would reinstate the silent truncation, so the flag stays off and
+     * `web/dto/BookmarkOrderingDto.kt`'s `RetainedItemIdDeserializer` restores that one
+     * decoder for that one property -- narrower than a mapper-wide setting by construction,
+     * because it cannot reach any other number in any other body (QA P5-1). Nothing about
+     * this bean changed for it: a per-property `@JsonDeserialize` is invisible to the
+     * builder, and every value the decoder declines still travels the unreadable-body path
+     * this section describes.
      *
      * ### Ordering
      *
@@ -266,4 +290,81 @@ class JacksonConfig {
             }
             builder.disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
         }
+
+    /**
+     * Raises the parser's maximum nesting depth to the HOST's, which is 1000 rather than 500.
+     *
+     * ### The two limits, and the request that falls between them
+     *
+     * The host parses every JSON request body before the route map, with Jackson 2.21.5 through
+     * Cheshire (`src/metabase/server/middleware/json.clj:93-103`), whose
+     * `StreamReadConstraints.DEFAULT_MAX_DEPTH` is **1000**. Jackson 3 lowered that default to
+     * **500** (read off the resolved artifact, not recalled). So a body the host accepted and handed
+     * on could still be refused by the module, and the window between the two limits is 500 levels
+     * wide.
+     *
+     * Measured on the retained implementation: an ignored field nested 499, 500 and 999 deep beside a
+     * valid `orderings` array all answer 204, and 1000 is refused by the HOST before any handler is
+     * reached. This module answered 204 at 499 and, at 500, a 400 whose body reported
+     * `{"orderings":["missing required key, received: nil"]}` -- misleading twice over, because the
+     * key was present and the real failure was a stream constraint (QA P5-2). The second half of that
+     * came from the same limit applying to the diagnostic re-read: `web/BookmarkExceptionHandler.kt`'s
+     * `submittedBodyOf` parses the published body to recover the submitted value, hit the same ceiling,
+     * got nothing, and therefore reported every value as `nil`.
+     *
+     * ### One factory, so both reads are covered by construction
+     *
+     * `JacksonAutoConfiguration.jsonFactory(List<JsonFactoryBuilderCustomizer>)` builds the single
+     * `JsonFactory` bean and applies every customizer to it, and `jsonMapperBuilder(customizers,
+     * JsonFactory)` passes that factory to `JsonMapper.builder(factory)`. There is therefore exactly
+     * one factory behind exactly one mapper, and both the WebMVC message converter and
+     * `submittedBodyOf` -- which injects that mapper rather than constructing one -- read through it.
+     * Setting the constraint on a second, hand-built mapper would have fixed one of the two and left
+     * the other reporting `nil`.
+     *
+     * ### Why the whole constraint object is replaced, and what that preserves
+     *
+     * `StreamReadConstraints` is immutable and `JsonFactoryBuilder` exposes no getter for the value
+     * currently set (the field is `protected` on `TSFBuilder`), so the only way to change one limit is
+     * to install a complete object. It is built from `StreamReadConstraints.defaults().rebuild()`,
+     * which copies every other default -- document length, token count, number, string and name
+     * lengths -- and changes the one limit named here. Nothing is loosened: a deeper body than the
+     * host itself accepts is still refused, and refused by the module's own parser.
+     *
+     * This bean is ordered last, after Boot's own factory customizer, which installs constraints
+     * built from `StreamReadConstraints.builder()` plus whatever `spring.jackson.factory.constraints.*`
+     * properties are set. This module sets none -- neither `application.properties` nor
+     * `application-test.properties` declares a `spring.jackson.*` key at all -- so replacing the
+     * object discards nothing today. Were such a property ever added, it would have to be applied
+     * here as well, because a later customizer wins and this one is deliberately last.
+     *
+     * @return the customizer Boot applies to the one `JsonFactory` in the context.
+     */
+    @Bean
+    @Order(Ordered.LOWEST_PRECEDENCE)
+    fun bookmarksJsonFactoryBuilderCustomizer(): JsonFactoryBuilderCustomizer =
+        JsonFactoryBuilderCustomizer { builder ->
+            builder.streamReadConstraints(
+                StreamReadConstraints.defaults()
+                    .rebuild()
+                    .maxNestingDepth(HOST_MAX_NESTING_DEPTH)
+                    .build(),
+            )
+        }
+
+    private companion object {
+
+        /**
+         * The host's own maximum JSON nesting depth: `StreamReadConstraints.DEFAULT_MAX_DEPTH` of
+         * Jackson 2.21.5, the version `deps.edn:35-36` pins and Cheshire parses request bodies with.
+         *
+         * Stated as a literal rather than read from the host's Jackson, and deliberately: this
+         * module's classloader carries its own Jackson 3, the host's Jackson 2 is a different library
+         * behind a different package, and reaching across the seam for a constant would be a
+         * dependency on the retained runtime that AAP 0.2.4 forbids this module outright. The number
+         * is therefore a measured parity fact with its source cited, like every other frozen value in
+         * this module.
+         */
+        private const val HOST_MAX_NESTING_DEPTH: Int = 1000
+    }
 }

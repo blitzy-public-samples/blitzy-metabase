@@ -5,6 +5,11 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import jakarta.validation.constraints.NotNull
 import jakarta.validation.constraints.Pattern
 import jakarta.validation.constraints.Positive
+import tools.jackson.core.JsonParser
+import tools.jackson.core.JsonToken
+import tools.jackson.databind.DeserializationContext
+import tools.jackson.databind.ValueDeserializer
+import tools.jackson.databind.annotation.JsonDeserialize
 import java.util.Collections
 
 /**
@@ -159,7 +164,8 @@ data class BookmarkOrderingDto(
      * [Positive] enforces `ms/PositiveInt`'s `:min 1`, so `0` and negative values are rejected;
      * [NotNull] is separate because [Positive], like every Jakarta value constraint, passes `null`.
      *
-     * ### A fractional number is rejected before validation, by the mapper
+     * ### A FRACTIONAL number is rejected before validation; an INTEGRAL one written in
+     * floating-point form is not
      *
      * `ms/PositiveInt` is `[:int ...]`, so `1.5` is not merely out of range for the retained
      * schema -- it is the wrong type, and the retained endpoint answers 400. No constraint on this
@@ -168,10 +174,25 @@ data class BookmarkOrderingDto(
      * and the request would succeed while writing an ordering row for an item the caller never
      * named. `config/JacksonConfig.kt` therefore DISABLES that feature on the module's mapper, and
      * the failure arrives as an unreadable body that `web/BookmarkExceptionHandler.kt` maps to the
-     * same 400 validation shape. The constraints here are the range check; the type check is the
-     * mapper's, and it has to be.
+     * same 400 validation shape.
+     *
+     * Disabling the feature is necessary and, on its own, too broad: it rejects `1e3` and `1.0` as
+     * well, and the retained pipeline ACCEPTS both. `[:int]`'s decoder runs before its validator --
+     * `mt/json-transformer`'s `-number->long` (`malli/transform.cljc:99-103`) -- and turns any
+     * number equal to its own `Math/round` into that `Long`, so `1e3` becomes `1000` and is stored
+     * as `1000`. [RetainedItemIdDeserializer] reproduces exactly that one decoder for exactly this
+     * property, which is why the mapper-wide feature can stay off: `1.5` still reaches
+     * `web/BookmarkExceptionHandler.kt` as an unreadable body, through Jackson's own default `Long`
+     * deserializer and with Jackson's own exception, path and value (QA P5-1).
+     *
+     * The constraints here remain the RANGE check and nothing more, and they are what reject the
+     * decoded value where the retained `:min 1` rejects it: `-1e3` decodes to `-1000` and `0e0` to
+     * `0`, both of which [Positive] refuses -- with the humanized value rendered from the DECODED
+     * form, `received: -1000`, by the same rule (`web/BookmarkExceptionHandler.kt`'s
+     * `PathContract.decodesInteger`).
      */
     @param:JsonProperty(WIRE_NAME_ITEM_ID)
+    @param:JsonDeserialize(using = RetainedItemIdDeserializer::class)
     @get:JsonProperty(WIRE_NAME_ITEM_ID)
     @field:NotNull(message = MESSAGE_ITEM_ID_REQUIRED)
     @field:Positive(message = MESSAGE_ITEM_ID_POSITIVE)
@@ -306,5 +327,154 @@ data class BookmarkOrderingDto(
         const val MESSAGE_TYPE_INVALID: String = "should be either \"" + TYPE_CARD + "\", \"" +
             TYPE_DASHBOARD + "\", \"" + TYPE_COLLECTION + "\", \"" + TYPE_DOCUMENT + "\" or \"" +
             TYPE_EXPLORATION + "\""
+
+        /**
+         * Malli's `:int` decode of a JSON **number**, or `null` where it leaves the number alone.
+         *
+         * The retained pipeline decodes before it validates: `api.macros`' decode transformer
+         * composes `mt/string-transformer` with `mt/json-transformer`
+         * (`src/metabase/api/macros.clj:305-319`), and the JSON transformer's decoder for `:int` is
+         *
+         * ```clojure
+         * ;; malli/transform.cljc:99-103, reached through the `:int -number->long` entry at :282
+         * (defn -number->long [x]
+         *   (cond
+         *     (integer? x)                           x
+         *     (and (number? x) (== x (math/round x))) (math/round x)
+         *     :else                                  x))
+         * ```
+         *
+         * So a `Double` equal to its own `Math/round` becomes that `Long`, and any other number is
+         * handed to `[:int {:min 1}]` unchanged -- where it fails, because it is not an integer.
+         * This function is that one `cond` arm and nothing else: `Math.round` first, then equality
+         * of the rounded value's own `double` against the input, which is exactly what Clojure's
+         * `==` compares once it widens the `Long` to a `double`.
+         *
+         * Three properties of that formulation are load-bearing, and each was measured against the
+         * retained implementation rather than reasoned about (QA P5-1):
+         *
+         *  - **`Double`, never `BigDecimal`.** The retained decoder sees what Cheshire produced,
+         *    and Cheshire yields a `Double` for every floating-point token, so
+         *    `1.00000000000000001` has ALREADY lost its tail and decodes to `1`. Reading the token
+         *    as a `BigDecimal` would see a fraction and reject it -- a 400 where the retained leg
+         *    answers 204.
+         *  - **`Math.round` saturates, and the equality is what catches it.** `1e19` rounds to
+         *    `Long.MAX_VALUE`, whose `double` is `9.223372036854776E18` rather than `1.0E19`, so
+         *    the equality fails and the value stays a number the validator refuses -- matching the
+         *    retained `received: 1.0E19`. At exactly `9.223372036854776E18` the two ARE equal and
+         *    both implementations coerce, so the boundary agrees on both sides of itself.
+         *  - **Non-finite is not integral.** `Math.round(Double.NaN)` is `0` and
+         *    `Math.round(Double.POSITIVE_INFINITY)` is `Long.MAX_VALUE`; neither survives the
+         *    equality, but the explicit finiteness test states the intent rather than relying on
+         *    that coincidence.
+         *
+         * @param value the number exactly as the request's JSON carried it.
+         * @return the decoded `Long`, or `null` when the retained decoder would leave [value] a
+         *   number -- which for this schema means the request is a 400.
+         */
+        internal fun decodedItemId(value: Double): Long? {
+            if (!value.isFinite()) {
+                return null
+            }
+            val rounded: Long = Math.round(value)
+            return if (value == rounded.toDouble()) rounded else null
+        }
+
+        /**
+         * Malli's `:int` decode of a JSON **string**, or `null` where it leaves the string alone.
+         *
+         * The other half of the composed decode transformer above: `mt/string-transformer` maps
+         * `:int` to `-string->long`, which is `(Long/parseLong x)` with the exception swallowed and
+         * the input returned unchanged (`malli/transform.cljc:60-71`, mapped at `:242`). Kotlin's
+         * [String.toLongOrNull] accepts precisely what `Long.parseLong` accepts -- an optional
+         * leading `+` or `-`, digits, and no surrounding whitespace -- which is the same
+         * equivalence `web/BookmarkExceptionHandler.kt`'s `routeParameterValue` already relies on
+         * for a route segment.
+         *
+         * Nothing in the module's BINDING path uses this: Jackson's own `Long` deserializer already
+         * accepts a numeric string, and its acceptance rule is deliberately left alone. It exists
+         * for the humanized `, received: …` clause, which must print `-5` for a submitted `"-5"`
+         * because the retained humanizer prints the DECODED value -- measured, together with
+         * `"0"` -> `0` and `"abc"` -> `"abc"`, against a running retained instance.
+         *
+         * @param value the string exactly as the request's JSON carried it.
+         * @return the decoded `Long`, or `null` when `Long/parseLong` would have thrown and the
+         *   retained decoder would therefore have left the string in place.
+         */
+        internal fun decodedItemId(value: String): Long? = value.toLongOrNull()
+    }
+}
+
+/**
+ * The one Malli decoder the module's mapper cannot express as a feature flag: `:int` over a JSON
+ * floating-point token.
+ *
+ * ## Why a per-property deserializer, and not a mapper feature
+ *
+ * `DeserializationFeature.ACCEPT_FLOAT_AS_INT` is a single switch over two behaviours the retained
+ * schema separates. Enabled, it TRUNCATES -- `1.5` becomes `1` and a 400 becomes a 204 that
+ * persists a row for an item nobody named. Disabled, it rejects every floating-point token,
+ * including the integral ones (`1e3`, `1.0`, `0.0000001e7`) that the retained `-number->long`
+ * decoder accepts and stores as `1000` and `1`. Neither setting reproduces the retained contract, so
+ * the feature stays DISABLED (`config/JacksonConfig.kt`) and this deserializer adds back the one
+ * case it over-rejects -- for one property, in one schema, and for no other number anywhere in the
+ * module.
+ *
+ * ## Everything except an integral float is handed to Jackson's own deserializer
+ *
+ * The single interesting branch is [JsonToken.VALUE_NUMBER_FLOAT] with an integral value. Every
+ * other token -- an integer, a string, a boolean, an object, an array, a number beyond `Long` -- and
+ * every float the decoder leaves alone go to `context.readValue(parser, Long::class.javaObjectType)`,
+ * which resolves the DEFAULT `Long` deserializer for the BOXED type -- a type lookup does not see
+ * this property's `@JsonDeserialize`, so there is no recursion -- and therefore produces the failure the
+ * module produced before this class existed: the same `InvalidFormatException` or
+ * `InputCoercionException` or `MismatchedInputException`, carrying the same reference path and the
+ * same rejected value, which `web/BookmarkExceptionHandler.kt` then translates as it already did.
+ * Measured against Jackson 3.1.5 for the whole matrix rather than assumed: `1.5` and `1e19` keep
+ * their `InvalidFormatException` with values `1.5` and `1.0E19` at
+ * `orderings[0].item_id`; `99999999999999999999` keeps its `InputCoercionException`; `"12"` is
+ * still coerced to `12`; `"abc"` still fails with the string as its value; an explicit `null` still
+ * binds as `null` and is still rejected by [NotNull].
+ *
+ * Reading the token as a `double` does not advance the parser, so the delegate re-reads the same
+ * token and cannot observe that this class looked at it first.
+ *
+ * ## What it deliberately does NOT do
+ *
+ *  - **No range pre-screen.** A value beyond the 32-bit `integer` column is still rejected by the
+ *    database, exactly as it is today ([BookmarkOrderingDto.itemId]).
+ *  - **No sign or minimum check.** `-1e3` and `0e0` decode to `-1000` and `0` and are refused by
+ *    [Positive], which is where the retained `:min 1` refuses them too. Rejecting them here would
+ *    move the failure to a different translation path and change the response body.
+ *  - **No change to how a STRING binds.** Jackson trims surrounding whitespace before
+ *    `Long.parseLong` and the retained `-string->long` does not, so a submitted `" 12"` is accepted
+ *    here and refused there. That is a divergence in the opposite direction, outside QA P5-1's
+ *    contract, and closing it would change acceptance rather than restore it; it is recorded, not
+ *    silently altered.
+ *  - **No leniency for non-finite tokens.** `1e400` parses to an infinity, which is not integral, so
+ *    it takes the delegate's rejection path and is rendered `##Inf` by the exception handler --
+ *    matching the retained humanizer for a request whose bytes reach the module unchanged. Over the
+ *    composed host stack those bytes do NOT reach the module unchanged, and that boundary is
+ *    documented where it is measured (`BookmarkDifferentialResponseTest`).
+ *
+ * Stateless and immutable: Jackson caches one instance per property and calls it from the request
+ * thread, and nothing here retains anything between calls.
+ */
+internal class RetainedItemIdDeserializer : ValueDeserializer<Long>() {
+
+    /**
+     * @param parser positioned on the `item_id` value token.
+     * @param context the active deserialization context, used only to reach the default `Long`
+     *   deserializer for every token this class does not itself decode.
+     * @return the decoded id, or `null` for a JSON `null` -- which [NotNull] then rejects.
+     */
+    override fun deserialize(parser: JsonParser, context: DeserializationContext): Long? {
+        if (parser.currentToken() == JsonToken.VALUE_NUMBER_FLOAT) {
+            val decoded: Long? = BookmarkOrderingDto.decodedItemId(parser.doubleValue)
+            if (decoded != null) {
+                return decoded
+            }
+        }
+        return context.readValue(parser, Long::class.javaObjectType)
     }
 }

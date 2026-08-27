@@ -295,7 +295,18 @@ public interface BookmarkOrderingRepository {
      *   endpoint discards `save-ordering!`'s value and answers `204` with an empty body regardless.
      * @throws IllegalArgumentException if [userId], or any element's
      *   [BookmarkOrderingEntry.itemId], lies outside the range the 32-bit `integer` columns can
-     *   store. See the implementation for why this is raised rather than truncated.
+     *   store. See the implementation for why this is raised rather than truncated, and for **when**
+     *   — the timing is part of this contract rather than an implementation detail, because it
+     *   decides what the database holds afterwards. [userId] is narrowed *before* the delete, since
+     *   the delete predicate needs it and the retained implementation's own delete would equally
+     *   fail on an out-of-range `user_id` before writing anything. Every element's
+     *   [BookmarkOrderingEntry.itemId] is narrowed *after* the delete has committed and before any
+     *   insert is issued, which is what the retained statement pair does: `t2/delete!` and
+     *   `t2/insert!` are two independent statements with no surrounding transaction
+     *   (`src/metabase/bookmarks/models/bookmark.clj:180-187`), and `ms/PositiveInt` — `pos-int?` —
+     *   admits a value far wider than the column, so the retained leg commits the delete and only
+     *   then fails inside the driver. An over-wide item id therefore leaves the caller with **no**
+     *   ordering rows on either implementation. AAP §0.7.2 is what requires that agreement.
      */
     public fun replaceOrdering(userId: Long, orderings: List<BookmarkOrderingEntry>): Int
 }
@@ -389,8 +400,10 @@ internal interface OrderingIdentifierQuoting {
  *
  * `Int` throughout, because these values are on their way into three 32-bit `integer` columns
  * and the narrowing has already happened — see
- * [ExposedBookmarkOrderingRepository.replaceOrdering], which performs it before the first
- * statement runs so that an unstorable id cannot fail *between* the two commits.
+ * [ExposedBookmarkOrderingRepository.replaceOrdering], which performs the item-id half of it after
+ * the delete has committed and before any `INSERT` is issued. That ordering is deliberate: it is
+ * what the retained statement pair does, so an unstorable id leaves the caller with no ordering
+ * rows on either implementation, and no wrapped value can ever be stored.
  */
 internal data class OrderingInsertRow(
     val userId: Int,
@@ -631,24 +644,23 @@ public class ExposedBookmarkOrderingRepository : BookmarkOrderingRepository {
      * alone in the first. If a future reader finds one transaction here, or three, it is wrong —
      * read the warning on [BookmarkOrderingRepository.replaceOrdering] before changing either.
      *
+     * Between them sit two things whose position is equally load-bearing: the empty-list
+     * short-circuit, and the item-id width check. Both are placed after the delete has committed
+     * because that is where the retained statement pair puts the equivalent failure, and moving
+     * either above the delete changes what the database holds after a refused replacement.
+     *
      * @see BookmarkOrderingRepository.replaceOrdering for the full contract, the deliberate
      *   non-atomicity and the reason it must stay that way.
      */
     override fun replaceOrdering(userId: Long, orderings: List<BookmarkOrderingEntry>): Int {
-        // Narrowed once, up front, so that a value too wide for the `integer` column fails before
-        // anything has been written rather than between the two commits. The retained
-        // implementation hands the value to the driver and lets the database reject it; this
-        // rejects it one layer earlier. Both refuse the write and neither stores a wrong row,
-        // which is the property that matters — and unlike an unchecked `toInt()`, neither silently
-        // wraps a 33-bit id into a plausible-looking small one. See [toColumnValue].
+        // The OWNER id is narrowed here, before the delete, and that is faithful where it is: the
+        // `WHERE user_id = ?` predicate below needs an `Int`, and on the retained leg a `user_id`
+        // too wide for the column fails the DELETE itself — so nothing is written there either, and
+        // no ordering row is removed. Raising one layer earlier reaches the same end state.
+        //
+        // The ITEM ids are deliberately NOT narrowed yet; see the block after the delete for why
+        // moving that check later is a fidelity requirement rather than a style choice.
         val ownerId = toColumnValue(userId, FIELD_USER_ID)
-        val rows = orderings.map { entry ->
-            OrderingInsertRow(
-                userId = ownerId,
-                type = entry.type,
-                itemId = toColumnValue(entry.itemId, FIELD_ITEM_ID),
-            )
-        }
 
         // -------------------------------------------------------------------------------------
         // Transaction 1 — the delete, and nothing else.       (`bookmark.clj:184`, `t2/delete!`)
@@ -673,9 +685,43 @@ public class ExposedBookmarkOrderingRepository : BookmarkOrderingRepository {
         // statement when given an empty sequence, so no INSERT is emitted here either — and the
         // second transaction is not opened at all, which also spares a pointless connection
         // acquisition. Returning zero rather than falling through keeps that decision in one
-        // place and visible.
-        if (rows.isEmpty()) {
+        // place and visible. Asked of `orderings` rather than of the narrowed rows because the
+        // narrowing has not happened yet, and because an empty list has no item id to narrow: an
+        // empty replacement must never be able to fail the width check.
+        if (orderings.isEmpty()) {
             return 0
+        }
+
+        // -------------------------------------------------------------------------------------
+        // The item-id width check — after the delete has committed, before any INSERT is issued.
+        // -------------------------------------------------------------------------------------
+        // The POSITION of this block is a fidelity requirement, not a tidiness one, and moving it
+        // back above the delete is the defect QA recorded as Issue 6 (`item_id` = 2^63 - 1 left the
+        // caller's previous ordering rows in place on this implementation while the retained one had
+        // already emptied them).
+        //
+        // The retained implementation issues `t2/delete!` and then `t2/insert!` as two independent
+        // statements with no surrounding transaction (`bookmark.clj:180-187`), and its only numeric
+        // constraint on a submitted `item_id` is `ms/PositiveInt` — `pos-int?`, which admits every
+        // positive `Long`. So an id beyond the 32-bit column reaches the driver on the retained leg:
+        // the DELETE has already committed by then and the INSERT is what fails. Final state, zero
+        // ordering rows for the caller. Checking the width before the delete produced the opposite
+        // end state — the previous ordering preserved — which is a divergence the differential
+        // comparison reads (AAP §0.7.2).
+        //
+        // Raising here rather than letting the driver raise is still the right refusal, for the
+        // reason [toColumnValue] documents: an unchecked `toInt()` would WRAP a 33-bit id into a
+        // plausible-looking small one and store a row pointing at nothing. What matters is that the
+        // check runs after the delete commits and before any INSERT is issued, so no wrapped value
+        // can ever be stored and no delete is skipped. Whether the throw lands just before the
+        // second transaction opens or inside it is unobservable, so the connection that transaction
+        // would acquire is not taken at all.
+        val rows = orderings.map { entry ->
+            OrderingInsertRow(
+                userId = ownerId,
+                type = entry.type,
+                itemId = toColumnValue(entry.itemId, FIELD_ITEM_ID),
+            )
         }
 
         // -------------------------------------------------------------------------------------
@@ -776,10 +822,20 @@ public class ExposedBookmarkOrderingRepository : BookmarkOrderingRepository {
          * insert would succeed, and the row would point at nothing. That is a silent data fault and
          * strictly worse than any error. The retained implementation hands the value to the driver
          * and lets the database reject it as out of range; this raises first. Both outcomes are a
-         * refused write with a non-success response, neither stores a wrong row, and no assertion
-         * in the ported suite or in the captured baselines distinguishes them — a submitted
-         * `item_id` beyond 32 bits appears in none of them, because the request schema's only
-         * numeric constraint is that it be positive.
+         * refused write with a non-success response and neither stores a wrong row.
+         *
+         * ### The refusal is interchangeable; its TIMING is not
+         *
+         * *Where* this is called from is a fidelity question and the caller decides it, not this
+         * function. A submitted `item_id` beyond 32 bits passes `ms/PositiveInt` — `pos-int?` —
+         * untouched, so the retained leg reaches its `t2/insert!` with the delete already committed
+         * and fails there, leaving the caller with no ordering rows. Calling this before the delete
+         * instead preserved the previous ordering, which QA measured as a divergence between the two
+         * legs — same response, different database (Issue 6).
+         * [ExposedBookmarkOrderingRepository.replaceOrdering]
+         * therefore narrows `user_id` before the delete — whose own predicate needs it, and which the
+         * retained delete would equally fail on — and every `item_id` after it, and that split is
+         * asserted against a live database rather than left to prose.
          *
          * @param value the id to narrow.
          * @param field the column name, so the message says which value was rejected without

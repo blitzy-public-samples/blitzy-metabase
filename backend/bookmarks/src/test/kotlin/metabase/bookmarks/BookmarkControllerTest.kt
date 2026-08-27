@@ -136,6 +136,8 @@
 package metabase.bookmarks
 
 import jakarta.servlet.ServletContext
+import jakarta.validation.Valid
+import jakarta.validation.constraints.NotNull
 import metabase.bookmarks.db.BookmarkCreateOutcome
 import metabase.bookmarks.db.BookmarkOrderingEntry
 import metabase.bookmarks.db.BookmarkOrderingRepository
@@ -147,7 +149,9 @@ import metabase.bookmarks.servlet.HostServletRequest
 import metabase.bookmarks.servlet.HostServletResponse
 import metabase.bookmarks.servlet.NoOpWebServerFactory
 import metabase.bookmarks.service.BookmarkTargets
+import metabase.bookmarks.web.dto.BookmarkOrderingDto
 import metabase.bookmarks.web.dto.BookmarkRowDto
+import metabase.bookmarks.web.dto.ReorderRequest
 import metabase.compat.AccessResult
 import metabase.compat.BoundaryFacade
 import metabase.compat.ContentCheck
@@ -173,6 +177,7 @@ import org.springframework.web.servlet.DispatcherServlet
 import tools.jackson.databind.json.JsonMapper
 import java.io.ByteArrayInputStream
 import java.io.PrintWriter
+import java.lang.reflect.AnnotatedParameterizedType
 import java.sql.Connection
 import java.time.Instant
 import java.util.Locale
@@ -984,6 +989,41 @@ class BookmarkControllerTest {
         entries.joinToString(separator = ",", prefix = "{\"orderings\":[", postfix = "]}") { entry ->
             "{\"type\":\"" + entry.first + "\",\"item_id\":" + entry.second + "}"
         }
+
+    /**
+     * A single-element `PUT /ordering` body whose `item_id` is the supplied JSON text VERBATIM.
+     *
+     * [orderingsBody] takes a `Long` and can therefore only ever produce one lexical form. The
+     * `item_id` decode rows need the others -- `1e3`, `1.00000000000000001`, `"abc"`, `1e400` -- and
+     * a lexical contract cannot be asserted through a builder that normalizes the literal away, so
+     * the text is interpolated exactly as given, including its quotes when it is a JSON string.
+     *
+     * @param rawItemId the `item_id` value as JSON source text.
+     */
+    /**
+     * A `PUT /ordering` body whose `orderings` member is [orderings] verbatim and which additionally
+     * carries an UNDECLARED member nested [depth] arrays deep.
+     *
+     * The nesting hangs off a member the schema ignores, so the depth is the only thing under test:
+     * `orderings` is whatever the case wants it to be, and a refusal can only have come from the
+     * parser. Built with a `StringBuilder` rather than `repeat` so a thousand-level body costs one
+     * allocation, since these cases run at depths up to 1000.
+     *
+     * @param depth how many arrays to nest the ignored member inside.
+     * @param orderings the `orderings` value as JSON source text.
+     */
+    private fun deeplyNestedOrderingBody(depth: Int, orderings: String): String {
+        val builder = StringBuilder(2 * depth + orderings.length + 32)
+        builder.append("{\"orderings\":").append(orderings).append(",\"junk\":")
+        repeat(depth) { builder.append('[') }
+        builder.append('1')
+        repeat(depth) { builder.append(']') }
+        return builder.append('}').toString()
+    }
+
+    private fun orderingBodyWithRawItemId(rawItemId: String): String =
+        "{\"orderings\":[{\"type\":\"" + BookmarkTargets.wireNameOf(TargetKind.CARD) +
+            "\",\"item_id\":" + rawItemId + "}]}"
 
     // -------------------------------------------------------------------------------------
     // Seeding -- the equivalent of `mt/with-temp` plus `bookmark-models`
@@ -2603,6 +2643,85 @@ class BookmarkControllerTest {
     private fun atElement(message: String): Map<String, Any?> =
         mapOf("orderings" to listOf(listOf(message)))
 
+    /**
+     * The element cascade is declared exactly once, and on the container's TYPE ARGUMENT — QA Issue 7.
+     *
+     * The behavioural cases around this one prove the cascade *fires*; they cannot distinguish which
+     * declaration made it fire, so they passed while `web/dto/ReorderRequest` carried both a
+     * container-level `@field:Valid` and a type-use `List<@Valid …>`. Hibernate Validator 9.1.0.Final
+     * reports the container form as deprecated whenever it builds the class's constraint metadata:
+     * `HV000271: Using @Valid on a container (java.util.List) is deprecated. You should apply the
+     * annotation on the type argument(s). Affected element: orderings`. It is emitted on every engine
+     * — H2 included — and it is the finding this case closes.
+     *
+     * ## Why this is a reflection assertion and not a log assertion
+     *
+     * The defect is a declaration, and the warning is only its symptom. Asserting on the absence of a
+     * log line would pass for the wrong reason the moment logging configuration changed, and the fix
+     * would then look done while the deprecated declaration was still there. So this reads exactly
+     * what the validator reads — the field's runtime annotations, and the annotations on its annotated
+     * type argument — and asserts the shape rather than the message.
+     *
+     * ## What it is really guarding
+     *
+     * `-Xemit-jvm-type-annotations`, set for this module in `backend/bookmarks/build.gradle.kts`.
+     * Kotlin emits `RuntimeVisibleTypeAnnotations` only under that argument, so without it the type
+     * argument carries nothing at runtime, this case fails, and the failure names the argument rather
+     * than leaving a maintainer to discover that element validation had silently stopped cascading.
+     * Measured after the change with `javap -v`: `RuntimeVisibleAnnotations` carries `NotNull` alone
+     * and `RuntimeVisibleTypeAnnotations` carries `0: FIELD, location=[TYPE_ARGUMENT(0)]
+     * jakarta.validation.Valid`.
+     *
+     * [NotNull] is asserted present in the same breath, because it is not interchangeable with the
+     * cascade: a cascade over a `null` container traverses nothing, so removing it would make an
+     * absent `orderings` key validate.
+     */
+    @Test
+    @DisplayName("cascade: @Valid is declared once, on the type argument, and not on the field itself")
+    fun theElementCascadeIsDeclaredOnlyOnTheContainersTypeArgument() {
+        val field = ReorderRequest::class.java.getDeclaredField(ReorderRequest::orderings.name)
+
+        assertNull(
+            field.getAnnotation(Valid::class.java),
+            "`ReorderRequest.orderings` must not carry a container-level @Valid. Hibernate Validator " +
+                "still cascades from it, but reports HV000271 on every run and the pair of " +
+                "declarations is a second chance for the `specific-errors` map to carry a doubled " +
+                "entry. The type-argument declaration below is the one that must do the work.",
+        )
+        assertNotNull(
+            field.getAnnotation(NotNull::class.java),
+            "@field:NotNull must stay: a cascade over a null container traverses nothing, so without " +
+                "it a body omitting `orderings` — or sending it as null — would validate.",
+        )
+
+        val annotatedType = field.annotatedType
+        val parameterized = annotatedType as? AnnotatedParameterizedType
+            ?: fail(
+                "The field's annotated type must be parameterized for a type-argument annotation to " +
+                    "exist at all; it was ${annotatedType.javaClass.name}.",
+            )
+        val typeArguments = parameterized.annotatedActualTypeArguments
+        assertEquals(
+            1,
+            typeArguments.size,
+            "`List<…>` has exactly one type argument, and it is the one the cascade must annotate.",
+        )
+        assertEquals(
+            BookmarkOrderingDto::class.java,
+            typeArguments[0].type,
+            "The annotated type argument must be the element DTO, or this case would be asserting the " +
+                "cascade onto something other than the elements being validated.",
+        )
+        assertNotNull(
+            typeArguments[0].getAnnotation(Valid::class.java),
+            "The element cascade must be visible on the type argument at RUNTIME. It is absent, which " +
+                "means `-Xemit-jvm-type-annotations` is no longer being passed to this module's Kotlin " +
+                "compilation (`backend/bookmarks/build.gradle.kts`): Kotlin emits " +
+                "`RuntimeVisibleTypeAnnotations` only under that argument, and without them nothing " +
+                "cascades into the elements at all.",
+        )
+    }
+
     @Test
     @DisplayName("failure: an invalid ordering element is reported at its indexed path, through the @Valid cascade")
     fun anInvalidOrderingElementIsReportedAtItsIndexedPath() {
@@ -2735,6 +2854,302 @@ class BookmarkControllerTest {
             ),
             orderingRepository.calls.last(),
             "Both entries reach the repository, in the order the caller sent them.",
+        )
+    }
+
+    // =====================================================================================
+    // `item_id`: the retained `[:int]` DECODER, and the value the humanizer prints
+    //
+    // The two tests above prove that a FRACTIONAL id is refused rather than truncated, which is what
+    // disabling `ACCEPT_FLOAT_AS_INT` buys. That setting is too coarse on its own: it refuses every
+    // floating-point token, and the retained pipeline ACCEPTS the integral ones. `[:int]`'s decoder
+    // runs before its validator -- `mt/json-transformer`'s `-number->long`
+    // (`malli/transform.cljc:99-103`), composed at `src/metabase/api/macros.clj:305-319` -- and
+    // rewrites any number equal to its own `Math/round` into that `Long`. So `1e3` is stored as
+    // `1000`, `1.0` as `1`, and `-1e3` is refused by `:min 1` while REPORTING the decoded `-1000`.
+    // Measured on a running retained instance, all twelve rows below (QA P5-1).
+    //
+    // `web/dto/BookmarkOrderingDto.kt`'s `RetainedItemIdDeserializer` is the acceptance half and
+    // `web/BookmarkExceptionHandler.kt`'s `reportedValueOf` the rendering half; both delegate to the
+    // one decode function, so they cannot disagree about what an integer is. Both halves are asserted
+    // here through production dispatch, because the decode happens inside the message converter and
+    // the rendering inside the exception resolver -- neither is observable from above.
+    //
+    // What is NOT asserted here: the byte sequence a client's `1e3` actually arrives as. The host
+    // parses the body before the route map and compat re-encodes the parsed value
+    // (`src/metabase/server/middleware/json.clj`, `RingTypes.reEncodedBody`), so over the composed
+    // stack the module is handed Cheshire's rendering -- `1000.0` for `1e3`, and the JSON STRING
+    // `"Infinity"` for `1e400`. That seam belongs to the differential suite, which is the only leg
+    // that can see both sides of it; the rows here fix the module's own behaviour for every form,
+    // re-encoded or not, which is what makes the module correct wherever it is mounted.
+    // =====================================================================================
+
+    @TestFactory
+    @DisplayName("item_id decode: an integral value in floating-point form is accepted and stored decoded")
+    fun integralFloatingPointItemIdFormsAreAcceptedAndStoredDecoded(): List<DynamicTest> =
+        listOf(
+            // The bare integer, which never depended on the decoder -- the control row.
+            "1000" to 1000L,
+            // Exponent notation, in all three spellings JSON allows.
+            "1e3" to 1000L,
+            "1E3" to 1000L,
+            "1e+3" to 1000L,
+            // What Cheshire re-encodes every one of those three as, so the composed stack is covered too.
+            "1000.0" to 1000L,
+            // A trailing zero fraction, and an exponent that cancels a leading one.
+            "1.0" to 1L,
+            "0.0000001e7" to 1L,
+            // Beyond `Double`'s precision: the tail is ALREADY lost by the time any decoder sees the
+            // value, so the retained leg answers 204 and stores `1`. Reading the token as a
+            // `BigDecimal` would see a fraction and answer 400 -- which is why it is read as a `Double`.
+            "1.00000000000000001" to 1L,
+        ).map { (literal, expected) ->
+            DynamicTest.dynamicTest("item_id decode: $literal") {
+                resetCollaborators()
+
+                val response = dispatch(METHOD_PUT, ORDERING_PATH, orderingBodyWithRawItemId(literal))
+
+                assertEquals(
+                    STATUS_NO_CONTENT,
+                    response.status,
+                    "`item_id: $literal` is an integer to the retained decoder, so the request succeeds.",
+                )
+                assertEquals(
+                    ACTING_USER_ID.toLong() to listOf(BookmarkOrderingEntry(BookmarkTargets.wireNameOf(TargetKind.CARD), expected)),
+                    orderingRepository.calls.last(),
+                    "The DECODED value is what is written: `$literal` must persist as $expected, not as " +
+                        "the `Double` the parser produced and not as a truncation of it.",
+                )
+            }
+        }
+
+    @TestFactory
+    @DisplayName("item_id decode: a value the decoder leaves alone is 400, reporting exactly what retained reports")
+    fun itemIdFormsTheDecoderLeavesAloneAreRejectedWithTheRetainedRendering(): List<DynamicTest> =
+        listOf(
+            // A fraction: not equal to its own round, so the decoder leaves it and `:int` refuses it.
+            "1.5" to "1.5",
+            // Outside `Long`: `Math/round` saturates to `Long/MAX_VALUE`, whose `double` is
+            // `9.223372036854776E18` rather than `1.0E19`, so the equality fails and the value stays a
+            // float -- printed as `pr-str` prints the `Double`, exponent and all.
+            "1e19" to "1.0E19",
+            // Non-finite: not integral either, and Clojure spells all three its own way. A client
+            // cannot reach this over the composed stack (see the note above), but a module must not
+            // print `Infinity` where the retained humanizer prints `##Inf`.
+            "1e400" to "##Inf",
+            "-1e400" to "##-Inf",
+            // DECODED, then refused by `:min 1` -- the two rows that were printing `-1000.0` and `0.0`.
+            "-1e3" to "-1000",
+            "0e0" to "0",
+            // A float so small it decodes to zero, which `:min 1` then refuses.
+            "1e-400" to "0",
+            // The string arm of the same composed transformer: `-string->long` parses these two, so the
+            // report is BARE, and leaves the rest, so the report keeps its quotes.
+            "\"-5\"" to "-5",
+            "\"0\"" to "0",
+            "\"abc\"" to "\"abc\"",
+            "\"1.5\"" to "\"1.5\"",
+            // Integral but beyond `Long`: `(integer? x)` returns it unchanged and it prints bare, with
+            // no `N` suffix, because the decoder produces a `java.math.BigInteger`.
+            "99999999999999999999" to "99999999999999999999",
+        ).map { (literal, received) ->
+            DynamicTest.dynamicTest("item_id reject: $literal") {
+                resetCollaborators()
+
+                val response = dispatch(METHOD_PUT, ORDERING_PATH, orderingBodyWithRawItemId(literal))
+
+                assertEquals(
+                    STATUS_BAD_REQUEST,
+                    response.status,
+                    "`item_id: $literal` is not an integer greater than zero once decoded, so this is a 400.",
+                )
+                val body = jsonObject(response)
+                assertEquals(
+                    mapOf("orderings" to mapOf("item_id" to DESCRIBE_POSITIVE_INT)),
+                    objectAt(body, WIRE_KEY_ERRORS),
+                    "The `errors` projection is the schema's `describe`, whatever the value was.",
+                )
+                assertEquals(
+                    mapOf(
+                        "orderings" to listOf(
+                            mapOf(
+                                "item_id" to listOf(
+                                    DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + received,
+                                ),
+                            ),
+                        ),
+                    ),
+                    objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+                    "The `, received: ` clause must read `$received`: the humanized value follows the " +
+                        "retained DECODER, not the submitted token.",
+                )
+                assertEquals(
+                    0,
+                    journal.countOf(EVENT_REPLACE_ORDERING),
+                    "A rejected body reaches no repository, so nothing is written for `$literal`.",
+                )
+                assertEquals(
+                    emptyList(),
+                    db.orderingOf(ACTING_USER_ID.toLong()),
+                    "And nothing was persisted, which is what separates a rejection from a quiet success.",
+                )
+            }
+        }
+
+    /**
+     * The decode function itself, at the two boundaries no request body can express.
+     *
+     * Everything above goes through dispatch, which is the right instrument for a wire contract but
+     * cannot reach the saturation boundary of `Math/round`: the values on either side of it are
+     * `9.223372036854776E18` and `1.0E19`, and the first of them is accepted, written, and then
+     * refused by a 32-bit column -- a database answer that would say nothing about the decoder. So
+     * the boundary is asserted on the function, and the wire rows above assert the values a client
+     * can actually observe.
+     *
+     * `9.223372036854776E18` is exactly `Long.MAX_VALUE` as a `Double`, so `Math/round` returns
+     * `Long/MAX_VALUE` and the equality HOLDS: the retained decoder coerces it, and so must this one.
+     * One step further out, `1.0E19` rounds to the same `Long/MAX_VALUE` whose `double` is no longer
+     * equal, so the value stays a float -- which is why the retained leg reports `received: 1.0E19`
+     * rather than a coerced integer.
+     */
+    @Test
+    @DisplayName("item_id decode: the Math.round saturation boundary is coerced on one side and left alone on the other")
+    fun theItemIdDecoderMatchesRetainedAtTheSaturationBoundary() {
+        assertEquals(
+            Long.MAX_VALUE,
+            BookmarkOrderingDto.decodedItemId(9.223372036854776E18),
+            "`Long/MAX_VALUE` as a `Double` is equal to its own round, so the retained decoder coerces it.",
+        )
+        assertNull(
+            BookmarkOrderingDto.decodedItemId(1.0E19),
+            "One step beyond, the saturated round is no longer equal, so the value stays a float.",
+        )
+        assertEquals(
+            0L,
+            BookmarkOrderingDto.decodedItemId(-0.0),
+            "Negative zero rounds to zero and is equal to it, so it decodes -- and `:min 1` then refuses it.",
+        )
+        assertNull(
+            BookmarkOrderingDto.decodedItemId(Double.NaN),
+            "`Math/round` of NaN is 0, which is NOT equal to NaN; the explicit finiteness test says so.",
+        )
+        assertNull(
+            BookmarkOrderingDto.decodedItemId(Double.POSITIVE_INFINITY),
+            "An infinity is not integral, however `Math/round` saturates it.",
+        )
+        assertEquals(
+            -5L,
+            BookmarkOrderingDto.decodedItemId("-5"),
+            "The string arm is `Long/parseLong`, which accepts a leading sign.",
+        )
+        assertNull(
+            BookmarkOrderingDto.decodedItemId("1.5"),
+            "`Long/parseLong` refuses a fraction, and the retained decoder then leaves the STRING in " +
+                "place -- which is why the humanized clause keeps its quotes.",
+        )
+        assertNull(
+            BookmarkOrderingDto.decodedItemId(" 12"),
+            "And refuses surrounding whitespace, matching `Long/parseLong` exactly.",
+        )
+    }
+
+    // =====================================================================================
+    // JSON nesting depth: the module's parser must not be stricter than the host's
+    //
+    // The host parses every JSON body before the route map, with Jackson 2.21.5 through Cheshire
+    // (`src/metabase/server/middleware/json.clj:93-103`), whose maximum nesting depth is 1000.
+    // Jackson 3.1.4 defaults to 500, so a body the host accepted and handed on was refused by this
+    // module -- and refused with a body that reported `missing required key, received: nil` for a key
+    // that was present, because the same limit also defeated the diagnostic re-read the exception
+    // handler performs (QA P5-2). `config/JacksonConfig.kt`'s factory customizer raises the limit to
+    // the host's; these cases measure both reads at once, since the misleading message can only be
+    // produced by the re-read and the 204 can only be produced by the bind.
+    //
+    // Depth here counts nested arrays under an IGNORED member, which is what makes the case a depth
+    // case and not a schema case: `orderings` itself stays valid, so the only thing that can refuse
+    // the request is the parser.
+    // =====================================================================================
+
+    @TestFactory
+    @DisplayName("nesting depth: a body nested as deeply as the host allows is accepted, not refused")
+    fun bodiesNestedAsDeeplyAsTheHostAllowsAreAccepted(): List<DynamicTest> =
+        listOf(
+            // Below Jackson 3's old default, so this row passed before the fix -- the control that
+            // shows the depths are being counted the same way on both sides of it.
+            499,
+            // Exactly Jackson 3's old default: the first depth the module used to refuse.
+            500,
+            // The deepest body the host can hand on: 1000 is refused by the host itself, so no
+            // request can reach a handler deeper than this.
+            999,
+        ).map { depth ->
+            DynamicTest.dynamicTest("nesting depth: $depth is accepted") {
+                resetCollaborators()
+
+                val response = dispatch(METHOD_PUT, ORDERING_PATH, deeplyNestedOrderingBody(depth, "[]"))
+
+                assertEquals(
+                    STATUS_NO_CONTENT,
+                    response.status,
+                    "A body nested $depth deep is within the host's own limit, so the module must accept " +
+                        "it: the retained endpoint answers 204 for exactly this body.",
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("nesting depth: a deep body with an invalid entry is the ordinary 400, never a 500")
+    fun aDeepBodyWithAnInvalidEntryStillProducesTheOrdinaryValidationBody() {
+        val response = dispatch(
+            METHOD_PUT,
+            ORDERING_PATH,
+            deeplyNestedOrderingBody(999, "[{\"type\":\"card\",\"item_id\":1.5}]"),
+        )
+
+        assertEquals(
+            STATUS_BAD_REQUEST,
+            response.status,
+            "The depth is legal and the entry is not, so this is the ordinary validation 400.",
+        )
+        assertEquals(
+            mapOf(
+                "orderings" to listOf(
+                    mapOf("item_id" to listOf(DESCRIBE_POSITIVE_INT + RECEIVED_CLAUSE + "1.5")),
+                ),
+            ),
+            objectAt(jsonObject(response), WIRE_KEY_SPECIFIC_ERRORS),
+            "The diagnostic re-read must reach the value at this depth as well. `submittedBodyOf` is " +
+                "documented never to fail -- a re-read that hit a limit the BIND did not would report " +
+                "every value as `nil`, turning an accurate 400 into a misleading one, and a re-read " +
+                "that threw would turn it into a 500.",
+        )
+        assertEquals(
+            0,
+            journal.countOf(EVENT_REPLACE_ORDERING),
+            "And an invalid entry writes nothing, however deep the body around it is.",
+        )
+    }
+
+    @Test
+    @DisplayName("nesting depth: a body deeper than the host allows is refused rather than parsed")
+    fun aBodyDeeperThanTheHostAllowsIsRefused() {
+        // 1000 nested arrays inside the outer object is 1001 levels, which is one past the limit --
+        // the same arithmetic on both sides, which is the point: the module's ceiling is the host's,
+        // not higher. In production this request never reaches the module at all; the host refuses it
+        // while parsing and answers before the route map, so what is asserted here is only that the
+        // module did not raise its own ceiling above the host's.
+        val response = dispatch(METHOD_PUT, ORDERING_PATH, deeplyNestedOrderingBody(1000, "[]"))
+
+        assertEquals(
+            STATUS_BAD_REQUEST,
+            response.status,
+            "One level past the host's limit is refused by the module's parser, and a body the parser " +
+                "cannot read is an unreadable body -- the 400 path, not an unhandled failure.",
+        )
+        assertEquals(
+            0,
+            journal.countOf(EVENT_REPLACE_ORDERING),
+            "Nothing is written for a body that was never read.",
         )
     }
 

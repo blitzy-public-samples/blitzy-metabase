@@ -82,7 +82,7 @@ import com.fasterxml.jackson.annotation.JsonProperty
  *
  * Every snake_case wire name is pinned explicitly, with the `JsonProperty` annotation on
  * the *getter* (`get:` use-site target) rather than on the constructor parameter. Measured
- * against Jackson 3.1.4, those two are not equivalent for serialization: with the Kotlin
+ * against Jackson 3.1.5, those two are not equivalent for serialization: with the Kotlin
  * module registered both forms emit `user_id`, but *without* it a constructor-parameter
  * annotation is invisible to the serializer and the property is emitted as `userId`. The
  * getter form is correct either way — which matters because this contract must not depend on
