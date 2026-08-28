@@ -74,17 +74,23 @@ import java.net.URISyntaxException
 import java.net.URL
 import java.net.URLClassLoader
 import java.nio.charset.StandardCharsets
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.LinkOption
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import java.time.Duration
+import java.time.Instant
 import java.util.Collections
 import java.util.Enumeration
 import java.util.Properties
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
@@ -650,6 +656,52 @@ private fun fileIdentity(path: Path): String =
 private class ValidatedArtifact(val identity: String, val path: Path, val url: URL)
 
 /**
+ * What one sweep of abandoned private copies did (QA finding #3).
+ *
+ * It exists so the outcome is reported ONCE, as facts rather than as a running commentary, and so a
+ * test asserts the outcome instead of parsing a log line: "reclaimed 78 MB" and "the sweep is broken"
+ * are indistinguishable in a silent log, which is precisely the complaint the finding records.
+ *
+ * `internal` for the same reason [ModuleTrustAnchor] is: it is a contract between this file and
+ * `:clojure-compat`'s own test source set, which the Kotlin plugin compiles as a friend of `main`.
+ * It is NOT one of the eight SPI types a ported module may reference (AAP 0.2.4), and
+ * `:module-verification` -- a separate Gradle project -- cannot see it either.
+ *
+ * @param directory the directory examined: the one `Files.createTempFile` writes private copies into.
+ * @param examined prefixed directory entries considered, whatever the verdict. It can exceed the sum
+ *   of the counts below by the number of entries that disappeared mid-walk -- their owner, or another
+ *   sweep, got there first, which is neither this sweep's work nor a fault in it.
+ * @param reclaimed entries unlinked.
+ * @param bytesReclaimed what those entries occupied, read from their attributes before the unlink.
+ * @param retainedInUse entries a live process still holds open, so old enough but demonstrably alive.
+ * @param retainedRecent entries younger than the staleness cutoff, or created by this JVM.
+ * @param retainedNotRegular entries that are not regular files -- a directory or a symbolic link is
+ *   never followed and never removed.
+ * @param failed entries whose inspection or unlink failed; each one is logged where it happened.
+ * @param holderProbeAvailable whether the platform could answer "which live process holds this
+ *   open". `false` means the age rule alone decided, which is a weaker statement and is reported as
+ *   such rather than being read as "nobody holds it".
+ */
+internal class PrivateCopySweepReport(
+    val directory: Path,
+    val examined: Int,
+    val reclaimed: Int,
+    val bytesReclaimed: Long,
+    val retainedInUse: Int,
+    val retainedRecent: Int,
+    val retainedNotRegular: Int,
+    val failed: Int,
+    val holderProbeAvailable: Boolean,
+) {
+    /** One line, ordered the way an operator asks the questions. */
+    val summary: String
+        get() = "reclaimed $reclaimed of $examined private module copy/copies ($bytesReclaimed byte(s)) " +
+            "from $directory; retained $retainedInUse still held open, $retainedRecent too recent, " +
+            "$retainedNotRegular not a regular file; $failed could not be processed; live-holder probe " +
+            (if (holderProbeAvailable) "answered" else "unavailable, so age alone decided")
+}
+
+/**
  * Resolves a route prefix to the shaded jar that serves it, using the two mechanisms AAP 0.6.3
  * specifies and no others.
  *
@@ -727,6 +779,73 @@ private object ModuleArtifactLocator {
 
     /** Prefix of every private copy, shared by both legs so one glob finds them in diagnostics. */
     private const val PRIVATE_COPY_PREFIX: String = "metabase-module-"
+
+    /**
+     * The property `Files.createTempFile` resolves a temporary file against, and therefore the ONE
+     * directory the stale-copy sweep looks in. Named here rather than at the two use sites so the
+     * sweep and the copy can never drift apart onto two different directories.
+     */
+    private const val TEMPORARY_DIRECTORY_PROPERTY: String = "java.io.tmpdir"
+
+    /**
+     * How old a private copy must be before [sweepStalePrivateCopies] will treat it as abandoned.
+     *
+     * ### Why there is a threshold at all, and why it is the load-bearing rule
+     *
+     * A private copy is created by `Files.createTempFile` and then opened for writing WITHOUT
+     * `CREATE` (see [createPrivateCopy]), so between those two calls a sibling JVM's copy exists as
+     * an empty file that nothing holds and nothing has written. Unlinking a path in that window does
+     * not inconvenience that JVM -- it fails its boot outright, with a
+     * [ModuleArtifactNotFoundException] naming a path the operator will not be able to explain. The
+     * threshold is what makes that window unreachable, and it is the only rule that holds on every
+     * platform: the live-holder probe below answers on Linux and answers "cannot tell" elsewhere.
+     *
+     * ### Why one hour
+     *
+     * One hour is roughly 3 600 times the measured cost of the copy this protects (~0.8 s for the
+     * 26 MB, 16 310-entry shaded bookmarks jar, the same figure [locate]'s documentation quotes), and
+     * it is far longer than the create-to-open window of every leg: in production the copy is made
+     * inside `resolveArtifactUrl` and the `URLClassLoader` opens it during `ServiceLoader` discovery
+     * milliseconds later, so a copy that has been untouched for an hour and is held by nobody was
+     * created by a JVM that is gone. The asymmetry decides the direction to round: a threshold that
+     * is too long costs disk that the next start reclaims anyway, while one that is too short costs
+     * a concurrent JVM its boot. So it errs long, and the holder probe -- not the clock -- is what
+     * reclaims sooner where the platform can answer.
+     *
+     * QA's own inventory is the calibration: the orphans it found were 1.5 to 6 hours old, so an
+     * hour reclaims every one of them on the next start, while the copy belonging to the JVM that
+     * was still running (69 minutes old, and therefore already past this threshold) was retained
+     * because a live process held it open.
+     */
+    private val STALE_PRIVATE_COPY_MINIMUM_AGE: Duration = Duration.ofHours(1)
+
+    /**
+     * Linux's process filesystem, consulted only to ask "does a live process hold this file open".
+     * Absent on every other platform, which is a "cannot tell" and never a "nobody holds it".
+     */
+    private const val PROCESS_FILESYSTEM: String = "/proc"
+
+    /** The per-process directory of open file descriptors, each entry a symbolic link to its target. */
+    private const val PROCESS_DESCRIPTORS_DIRECTORY: String = "fd"
+
+    /**
+     * When this class was first touched, and therefore a sound lower bound on "created by this JVM":
+     * nothing else in the JVM writes a [PRIVATE_COPY_PREFIX] file, and [createPrivateCopy] cannot run
+     * before the object that declares it is initialised.
+     *
+     * It exists so a long-lived JVM cannot sweep its own copy: after an hour of uptime this JVM's own
+     * private copy is older than [STALE_PRIVATE_COPY_MINIMUM_AGE], and while it is also in
+     * [validatedArtifacts] and held open by its loader, a hygiene task should not depend on two other
+     * facts being true to avoid deleting the artifact its own classes are loading from.
+     */
+    private val LOCATOR_INITIALISED_AT: Instant = Instant.now()
+
+    /**
+     * Flipped by the first sweep, so the second module in a multi-module JVM -- or a retry inside
+     * [locate] -- walks the temporary directory zero further times. Atomic rather than a plain
+     * `Boolean` because [sweepStalePrivateCopiesOnce] is reachable without [validationLock].
+     */
+    private val stalePrivateCopySweepPerformed = AtomicBoolean(false)
 
     /** Drain buffer for the integrity pass. 64 KiB: large enough that 16k entries cost one pass. */
     private const val DRAIN_BUFFER_BYTES: Int = 64 * 1024
@@ -1126,6 +1245,12 @@ private object ModuleArtifactLocator {
         // JVM first spending a 26 MB copy and a full read on bytes it was never going to accept.
         val trust = trustFor(key, routePrefix)
         synchronized(validationLock) {
+            // Before the first private copy of this JVM's life, and at most once however many
+            // modules or retries follow: reclaim the copies abandoned by JVMs that were killed
+            // rather than shut down (QA finding #3). It runs first so a temporary directory filled
+            // by previous boots is relieved BEFORE 26 MB more is written into it, and it is a
+            // precondition for nothing -- every failure inside it is logged and dropped.
+            reclaimStalePrivateCopies()
             var attempt = 1
             val startedAt = System.nanoTime()
             while (true) {
@@ -1537,6 +1662,17 @@ private object ModuleArtifactLocator {
      * artefact of this JVM only, and no static registry keeps it alive beyond the loader that asked
      * for it.
      *
+     * **`deleteOnExit` is kept, and it is not the whole answer.** It reclaims the copy on an ORDERLY
+     * exit, which QA confirmed directly (SIGTERM to a running instance took the temporary directory
+     * from five copies to four), it costs one entry on a JVM-wide list, and it is the only mechanism
+     * that reclaims within the lifetime of the JVM that made the copy. What it cannot do is survive
+     * `kill -9` or a cgroup OOM kill, because the hook never runs -- and that left 26 MB per killed
+     * JVM on disk forever, three orphans and ~78 MB in QA's own inventory (finding #3). The two
+     * mechanisms are therefore complementary rather than alternatives:
+     * [sweepStalePrivateCopies] reclaims on the NEXT start what an abnormal termination stranded, and
+     * this hook keeps reclaiming immediately in the ordinary case rather than leaving every copy to
+     * wait an hour for a successor process that may never start.
+     *
      * **The write opens the file this method just created, and refuses to create or follow
      * anything else.** `Files.createTempFile` has already created the path atomically, with
      * owner-only permissions and a name the caller cannot predict, so by the time the copy runs the
@@ -1592,6 +1728,494 @@ private object ModuleArtifactLocator {
         }
         temporaryFile.toFile().deleteOnExit()
         return temporaryFile
+    }
+
+    // =============================================================================================
+    // Reclaiming the copies an abnormal termination stranded (QA finding #3)
+    // =============================================================================================
+
+    /**
+     * The production entry to the sweep: once per JVM, before the first private copy, never fatal.
+     *
+     * Called from [locate] while [validationLock] is held, so the sweep and the copy that follows it
+     * cannot interleave with a second thread doing the same thing. Two conditions gate it, and both
+     * are stated as facts about this JVM rather than as configuration -- there is no property, no
+     * setting and no public entry point that turns the sweep on or off:
+     *
+     *  * **A test trust override means this is not a host to sweep.** [ModuleTrustAnchor] documents
+     *    that an override can only be installed from `:clojure-compat`'s own test source set. In that
+     *    JVM the temporary directory belongs to a developer's machine or a CI agent, shared with
+     *    processes this suite knows nothing about, and the copies it makes are synthetic artifacts
+     *    measured in kilobytes rather than the 26 MB this sweep exists to reclaim. Acting on files it
+     *    cannot attribute is the one thing a hygiene task must not do, so it declines -- and the
+     *    behaviour itself is still covered, because the tests drive [sweepStalePrivateCopies]
+     *    directly against directories they create.
+     *  * **Nothing it can raise may reach the caller.** The sweep is housekeeping on the path that
+     *    mounts a module; a boot that fails because a temporary directory could not be listed would
+     *    be a far worse defect than the 26 MB it was trying to reclaim. `IOException` is caught
+     *    inside the walk, and this net additionally catches the runtime failures a filesystem can
+     *    still produce at the edges -- `DirectoryIteratorException`, `InvalidPathException`,
+     *    `SecurityException` -- so the outcome of a broken sweep is one DEBUG line.
+     */
+    private fun reclaimStalePrivateCopies() {
+        if (ModuleTrustAnchor.installedTrust() != null) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "Stale private-copy sweep declined: a test trust override is installed, so this JVM is " +
+                    "clojure-compat's own suite and the temporary directory is not one it may act on.",
+            )
+            return
+        }
+        try {
+            val directory = temporaryFileDirectory() ?: return
+            val report = sweepStalePrivateCopiesOnce(directory) ?: return
+            // Reported once, with the two numbers the finding asks for -- how many and how much --
+            // because a silent reclamation of 78 MB reads exactly like a sweep that never ran.
+            logger.log(
+                if (report.reclaimed > 0) System.Logger.Level.INFO else System.Logger.Level.DEBUG,
+                "Stale module private copies: ${report.summary}",
+            )
+        } catch (failure: IOException) {
+            logger.log(System.Logger.Level.DEBUG, "The stale private-copy sweep could not run", failure)
+        } catch (failure: RuntimeException) {
+            logger.log(System.Logger.Level.DEBUG, "The stale private-copy sweep could not run", failure)
+        }
+    }
+
+    /**
+     * The directory `Files.createTempFile` writes into, or `null` when the platform will not say.
+     *
+     * Read from the same property the JDK reads rather than remembered from a previous copy, so the
+     * sweep looks where the next copy will actually be written.
+     */
+    private fun temporaryFileDirectory(): Path? {
+        val configured = System.getProperty(TEMPORARY_DIRECTORY_PROPERTY)
+        if (configured.isNullOrBlank()) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "No $TEMPORARY_DIRECTORY_PROPERTY is set, so there is no directory to sweep for stale " +
+                    "module private copies.",
+            )
+            return null
+        }
+        return try {
+            Paths.get(configured)
+        } catch (invalid: InvalidPathException) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "$TEMPORARY_DIRECTORY_PROPERTY=$configured does not name a directory on this platform",
+                invalid,
+            )
+            null
+        }
+    }
+
+    /**
+     * Runs the sweep at most once per JVM, over [directory], and reports what it did.
+     *
+     * @return the outcome, or `null` when this JVM has already swept -- a second module mounting, or
+     *   [locate] retrying a publication in flight, must not walk the temporary directory again.
+     */
+    internal fun sweepStalePrivateCopiesOnce(directory: Path): PrivateCopySweepReport? {
+        if (!stalePrivateCopySweepPerformed.compareAndSet(false, true)) {
+            return null
+        }
+        // Reentrant: `locate` already holds this monitor when it calls in, and the internal test
+        // entry does not, so the lock is taken here rather than assumed.
+        val ownCopies: Set<Path> = synchronized(validationLock) {
+            validatedArtifacts.values.mapNotNull { validated -> absolutePathOrNull(validated.path) }.toSet()
+        }
+        return sweepStalePrivateCopies(
+            directory = directory,
+            staleBefore = Instant.now().minus(STALE_PRIVATE_COPY_MINIMUM_AGE),
+            ownedSince = LOCATOR_INITIALISED_AT,
+            retain = ownCopies,
+            holders = ::pathsHeldByLiveProcesses,
+        )
+    }
+
+    /** The staleness threshold, for a caller -- a test -- that must not restate the policy. */
+    internal fun stalePrivateCopyMinimumAge(): Duration = STALE_PRIVATE_COPY_MINIMUM_AGE
+
+    /** The one prefix every private copy carries, for a caller that must plant a realistic file. */
+    internal fun privateCopyPrefix(): String = PRIVATE_COPY_PREFIX
+
+    /** How one prefixed entry was disposed of, so the walk reads as a tally rather than as branches. */
+    private enum class PrivateCopyVerdict {
+        /** Unlinked, and its bytes counted. */
+        RECLAIMED,
+
+        /** Old enough, but a live process demonstrably holds it open. */
+        IN_USE,
+
+        /** Younger than the staleness cutoff, or created during this JVM's own lifetime. */
+        RECENT,
+
+        /** Not a regular file: a directory or a symbolic link, neither followed nor removed. */
+        NOT_REGULAR,
+
+        /** Gone before this sweep could act -- its owner, or another sweep, got there first. */
+        VANISHED,
+
+        /** Could not be inspected or unlinked; the reason is logged where it was seen. */
+        FAILED,
+    }
+
+    /** One entry's verdict and, when it was reclaimed, what it occupied. */
+    private class PrivateCopyOutcome(val verdict: PrivateCopyVerdict, val bytes: Long = 0L)
+
+    /**
+     * Reclaims the private copies that abnormal JVM terminations left behind in [directory]
+     * (QA finding #3), and reports what it did.
+     *
+     * ### The problem, exactly as QA framed it
+     *
+     * [createPrivateCopy] registers `deleteOnExit`, which reclaims on an orderly exit and cannot
+     * reclaim on `kill -9` or a cgroup OOM kill, because the hook never runs. Each killed JVM
+     * therefore stranded a 26 MB copy that nothing would ever remove: QA measured three orphans
+     * (~78 MB) and 130 MB across five copies. Nothing here changes the copy itself -- it is the
+     * documented fix for the time-of-check/time-of-use gap of finding #9, which the QA run hit 20
+     * times in 3 129 reads while two publishers raced. This adds the reclamation the copy always
+     * needed.
+     *
+     * ### The five rules, each of which is load-bearing
+     *
+     *  1. **Scope.** Only regular files DIRECTLY in [directory] whose name starts with
+     *     [PRIVATE_COPY_PREFIX] -- the same constant [createPrivateCopy] builds the name from, read
+     *     rather than restated, so a rename cannot leave the sweep hunting for a name nothing writes.
+     *     There is no recursion, no glob, and no directory is ever removed. Attributes are read with
+     *     [LinkOption.NOFOLLOW_LINKS], so a symbolic link planted under a matching name is reported
+     *     as "not a regular file" instead of being followed to whatever it now points at.
+     *  2. **Nothing this JVM owns.** [retain] carries the copies this JVM has already validated, and
+     *     [ownedSince] its own start, so neither the artifact its classes are loading from nor a copy
+     *     it is in the middle of making can be a candidate -- independently of the two other facts
+     *     (in the cache, and held open) that would also protect it.
+     *  3. **Age, which is the safety rule and not a nicety.** A sibling JVM sits in a window between
+     *     `Files.createTempFile` and the `WRITE`-without-`CREATE` open, and unlinking its path there
+     *     turns its boot into a [ModuleArtifactNotFoundException]. Only files last modified strictly
+     *     before [staleBefore] are candidates; [STALE_PRIVATE_COPY_MINIMUM_AGE] explains the value.
+     *  4. **Ask the platform where it can answer.** [holders] returns the paths live processes hold
+     *     open -- on Linux, from `/proc/<pid>/fd`. A file in that set is retained however old it is:
+     *     QA's own inventory contained a copy 69 minutes old, past the threshold, belonging to a
+     *     running instance. A `null` return means "cannot tell" (no `/proc`, or a non-root user that
+     *     sees only its own processes) and falls back to rule 3 alone. It never means "nobody holds
+     *     it", which is the reading that would turn a diagnostic into a defect.
+     *  5. **It cannot fail a boot.** Every failure is counted and logged at DEBUG: an unlistable
+     *     directory ends the sweep, an unreadable or unremovable entry ends only itself. No exception
+     *     leaves this function.
+     *
+     * ### What it deliberately does not attempt
+     *
+     * It does not sweep any directory other than the one the next copy will be written into; it does
+     * not try to identify or signal the process that stranded a copy; it does not remove a file whose
+     * name it does not recognise, however plausibly it sits in a temporary directory; it does not
+     * verify that a candidate is a jar, because a truncated or empty copy is exactly what an abnormal
+     * termination leaves and refusing to reclaim it would defeat the purpose; and it takes no lock
+     * over the directory, because there is no lock a killed JVM could have released.
+     *
+     * `internal` rather than private so `ModuleClassLoaderTest` can drive it against directories it
+     * creates itself -- the host temporary directory is shared, and a test must act only on files it
+     * planted, which is also why [reclaimStalePrivateCopies] declines to sweep at all in that JVM.
+     *
+     * @param directory the directory to examine; nothing outside it is read or written.
+     * @param staleBefore a candidate must have been last modified strictly before this instant.
+     * @param ownedSince this JVM's lower bound: an entry modified at or after it is left alone.
+     * @param retain absolute paths that must survive whatever their age -- this JVM's own copies.
+     * @param holders the live-holder probe, or a function returning `null` where none is available.
+     */
+    internal fun sweepStalePrivateCopies(
+        directory: Path,
+        staleBefore: Instant,
+        ownedSince: Instant,
+        retain: Set<Path>,
+        holders: () -> Set<Path>?,
+    ): PrivateCopySweepReport {
+        val held: Set<Path>? = liveHolders(holders)
+        val protectedPaths: Set<Path> = retain.mapNotNull(::absolutePathOrNull).toSet()
+        var examined = 0
+        var reclaimed = 0
+        var bytesReclaimed = 0L
+        var inUse = 0
+        var recent = 0
+        var notRegular = 0
+        var failed = 0
+        try {
+            Files.newDirectoryStream(directory) { entry -> isPrivateCopyName(entry) }.use { entries ->
+                for (entry in entries) {
+                    examined += 1
+                    val outcome = disposeOfPrivateCopy(entry, staleBefore, ownedSince, protectedPaths, held)
+                    when (outcome.verdict) {
+                        PrivateCopyVerdict.RECLAIMED -> {
+                            reclaimed += 1
+                            bytesReclaimed += outcome.bytes
+                        }
+                        PrivateCopyVerdict.IN_USE -> inUse += 1
+                        PrivateCopyVerdict.RECENT -> recent += 1
+                        PrivateCopyVerdict.NOT_REGULAR -> notRegular += 1
+                        PrivateCopyVerdict.FAILED -> failed += 1
+                        // Counted in `examined` and nowhere else: an entry that disappeared while the
+                        // walk was in progress is neither this sweep's work nor a problem with it.
+                        PrivateCopyVerdict.VANISHED -> Unit
+                    }
+                }
+            }
+        } catch (unlistable: IOException) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "Cannot list $directory for stale module private copies; the sweep stops here having " +
+                    "reclaimed $reclaimed of $examined",
+                unlistable,
+            )
+        } catch (interrupted: DirectoryIteratorException) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "Listing $directory for stale module private copies failed part way through, having " +
+                    "reclaimed $reclaimed of $examined",
+                interrupted,
+            )
+        } catch (denied: SecurityException) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "Not permitted to list $directory for stale module private copies",
+                denied,
+            )
+        }
+        return PrivateCopySweepReport(
+            directory = directory,
+            examined = examined,
+            reclaimed = reclaimed,
+            bytesReclaimed = bytesReclaimed,
+            retainedInUse = inUse,
+            retainedRecent = recent,
+            retainedNotRegular = notRegular,
+            failed = failed,
+            holderProbeAvailable = held != null,
+        )
+    }
+
+    /** Whether a directory entry carries the one name [createPrivateCopy] gives a private copy. */
+    private fun isPrivateCopyName(entry: Path): Boolean =
+        entry.fileName?.toString()?.startsWith(PRIVATE_COPY_PREFIX) == true
+
+    /**
+     * Applies rules 1 to 4 to one entry and, when all four allow it, unlinks it.
+     *
+     * The unlink is `deleteIfExists`, which removes the NAME and never follows it, so a path swapped
+     * for a symbolic link between the attribute read and the unlink costs the link rather than
+     * whatever it points at -- the same reasoning that makes [createPrivateCopy]'s open strict.
+     */
+    private fun disposeOfPrivateCopy(
+        candidate: Path,
+        staleBefore: Instant,
+        ownedSince: Instant,
+        retain: Set<Path>,
+        held: Set<Path>?,
+    ): PrivateCopyOutcome {
+        val attributes: BasicFileAttributes = try {
+            Files.readAttributes(candidate, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (vanished: NoSuchFileException) {
+            logger.log(System.Logger.Level.DEBUG, "$candidate vanished before it could be examined", vanished)
+            return PrivateCopyOutcome(PrivateCopyVerdict.VANISHED)
+        } catch (unreadable: IOException) {
+            logger.log(System.Logger.Level.DEBUG, "Cannot read the attributes of $candidate", unreadable)
+            return PrivateCopyOutcome(PrivateCopyVerdict.FAILED)
+        } catch (denied: SecurityException) {
+            logger.log(System.Logger.Level.DEBUG, "Not permitted to read the attributes of $candidate", denied)
+            return PrivateCopyOutcome(PrivateCopyVerdict.FAILED)
+        }
+        if (!attributes.isRegularFile) {
+            return PrivateCopyOutcome(PrivateCopyVerdict.NOT_REGULAR)
+        }
+        val absolute = absolutePathOrNull(candidate)
+            ?: return PrivateCopyOutcome(PrivateCopyVerdict.FAILED)
+        if (absolute in retain) {
+            return PrivateCopyOutcome(PrivateCopyVerdict.RECENT)
+        }
+        val modified: Instant = attributes.lastModifiedTime().toInstant()
+        if (!modified.isBefore(ownedSince) || !modified.isBefore(staleBefore)) {
+            return PrivateCopyOutcome(PrivateCopyVerdict.RECENT)
+        }
+        if (held != null && isHeldOpen(absolute, candidate, held)) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "Retaining $candidate: it is older than the staleness threshold but a live process " +
+                    "holds it open, so the JVM that made it is still running.",
+            )
+            return PrivateCopyOutcome(PrivateCopyVerdict.IN_USE)
+        }
+        val size = attributes.size()
+        return try {
+            if (Files.deleteIfExists(candidate)) {
+                logger.log(
+                    System.Logger.Level.DEBUG,
+                    "Reclaimed the abandoned module private copy $candidate ($size byte(s), last " +
+                        "modified $modified)",
+                )
+                PrivateCopyOutcome(PrivateCopyVerdict.RECLAIMED, size)
+            } else {
+                PrivateCopyOutcome(PrivateCopyVerdict.VANISHED)
+            }
+        } catch (failure: IOException) {
+            logger.log(System.Logger.Level.DEBUG, "Cannot remove the abandoned copy $candidate", failure)
+            PrivateCopyOutcome(PrivateCopyVerdict.FAILED)
+        } catch (denied: SecurityException) {
+            logger.log(System.Logger.Level.DEBUG, "Not permitted to remove $candidate", denied)
+            PrivateCopyOutcome(PrivateCopyVerdict.FAILED)
+        }
+    }
+
+    /** [path] as an absolute, normalised path, or `null` when the platform will not say. */
+    private fun absolutePathOrNull(path: Path): Path? =
+        try {
+            path.toAbsolutePath().normalize()
+        } catch (denied: SecurityException) {
+            logger.log(System.Logger.Level.DEBUG, "Not permitted to resolve $path against the working directory", denied)
+            null
+        }
+
+    /**
+     * Whether [held] names this candidate, comparing both the normalised path and the real one.
+     *
+     * Both, because the two sides can spell the same file differently: `/proc` reports the path with
+     * every directory link already resolved, while [TEMPORARY_DIRECTORY_PROPERTY] may name a
+     * directory reached through one (`/tmp` on macOS being the standard example). A mismatch would
+     * silently downgrade rule 4 to rule 3, which is safe but weaker, so it is spelled out here
+     * instead of being left to chance.
+     */
+    private fun isHeldOpen(absolute: Path, candidate: Path, held: Set<Path>): Boolean {
+        if (absolute in held) {
+            return true
+        }
+        return try {
+            candidate.toRealPath() in held
+        } catch (unreadable: IOException) {
+            false
+        } catch (denied: SecurityException) {
+            false
+        }
+    }
+
+    /** Runs the live-holder probe, treating any failure of the probe itself as "cannot tell". */
+    private fun liveHolders(holders: () -> Set<Path>?): Set<Path>? =
+        try {
+            holders()
+        } catch (failure: IOException) {
+            logger.log(System.Logger.Level.DEBUG, "The live-holder probe failed; age alone will decide", failure)
+            null
+        } catch (failure: RuntimeException) {
+            logger.log(System.Logger.Level.DEBUG, "The live-holder probe failed; age alone will decide", failure)
+            null
+        }
+
+    /**
+     * The private-copy paths that live processes currently hold open, or `null` when this platform
+     * cannot be asked.
+     *
+     * Reads `/proc/<pid>/fd`, whose entries are symbolic links to the files each process has open, and
+     * keeps only targets carrying [PRIVATE_COPY_PREFIX] -- so the returned set is bounded by the
+     * number of module copies on the host rather than by the number of open files on it.
+     *
+     * Three "cannot tell" outcomes, all reported as `null` rather than as an empty set, because an
+     * empty set asserts that nobody holds anything:
+     *
+     *  * there is no `/proc` -- every platform other than Linux;
+     *  * `/proc` cannot be listed at all;
+     *  * no process's descriptor directory could be read, which is what a hardened kernel
+     *    (`hidepid`) produces.
+     *
+     * A partially readable `/proc` -- the ordinary case for a non-root user, which sees only its own
+     * processes -- returns what it could see. Rule 3 is what covers the rest, which is why the age
+     * threshold and not this probe is the load-bearing safety rule.
+     */
+    private fun pathsHeldByLiveProcesses(): Set<Path>? {
+        val processFilesystem: Path = try {
+            Paths.get(PROCESS_FILESYSTEM)
+        } catch (invalid: InvalidPathException) {
+            return null
+        }
+        if (!Files.isDirectory(processFilesystem)) {
+            logger.log(
+                System.Logger.Level.DEBUG,
+                "$PROCESS_FILESYSTEM is not available, so which processes hold a module copy open " +
+                    "cannot be established on this platform; the staleness threshold alone decides.",
+            )
+            return null
+        }
+        val held = HashSet<Path>()
+        var processesRead = 0
+        var processesUnreadable = 0
+        try {
+            Files.newDirectoryStream(processFilesystem) { entry -> isProcessDirectory(entry) }.use { processes ->
+                for (process in processes) {
+                    when (collectHolders(process.resolve(PROCESS_DESCRIPTORS_DIRECTORY), held)) {
+                        true -> processesRead += 1
+                        false -> processesUnreadable += 1
+                    }
+                }
+            }
+        } catch (unlistable: IOException) {
+            logger.log(System.Logger.Level.DEBUG, "Cannot list $PROCESS_FILESYSTEM", unlistable)
+            return null
+        } catch (interrupted: DirectoryIteratorException) {
+            logger.log(System.Logger.Level.DEBUG, "Listing $PROCESS_FILESYSTEM was interrupted", interrupted)
+            return null
+        } catch (denied: SecurityException) {
+            logger.log(System.Logger.Level.DEBUG, "Not permitted to list $PROCESS_FILESYSTEM", denied)
+            return null
+        }
+        logger.log(
+            System.Logger.Level.DEBUG,
+            "Live-holder probe: read the open files of $processesRead process(es), could not read " +
+                "$processesUnreadable, and found ${held.size} module private copy/copies held open.",
+        )
+        return if (processesRead > 0) held else null
+    }
+
+    /** Whether a `/proc` entry is a process directory, which is to say a numeric one. */
+    private fun isProcessDirectory(entry: Path): Boolean {
+        val name = entry.fileName?.toString() ?: return false
+        return name.isNotEmpty() && name.all { character -> character in '0'..'9' }
+    }
+
+    /**
+     * Adds every private copy [descriptors] shows open into [into].
+     *
+     * @return `true` when the directory was read, `false` when it could not be -- another user's
+     *   process, or one that exited between the listing and this call, both of which are ordinary and
+     *   neither of which is an error.
+     */
+    private fun collectHolders(descriptors: Path, into: MutableSet<Path>): Boolean {
+        try {
+            Files.newDirectoryStream(descriptors).use { entries ->
+                for (entry in entries) {
+                    addHolderTarget(entry, into)
+                }
+            }
+        } catch (unreadable: IOException) {
+            return false
+        } catch (interrupted: DirectoryIteratorException) {
+            return false
+        } catch (denied: SecurityException) {
+            return false
+        }
+        return true
+    }
+
+    /** Resolves one descriptor link and records its target when that target is a private copy. */
+    private fun addHolderTarget(descriptor: Path, into: MutableSet<Path>) {
+        val target: Path = try {
+            Files.readSymbolicLink(descriptor)
+        } catch (notAvailable: IOException) {
+            // The descriptor was closed, or the process exited, between the listing and this read;
+            // and a socket or a pipe is not a link to a path at all. Neither names a holder.
+            return
+        } catch (unsupported: UnsupportedOperationException) {
+            return
+        }
+        if (!isPrivateCopyName(target)) {
+            return
+        }
+        absolutePathOrNull(target)?.let(into::add)
     }
 
     /**
@@ -2315,6 +2939,53 @@ class ModuleClassLoader private constructor(
             val key = ModuleArtifactLocator.moduleKey(routePrefix)
             return ModuleArtifactLocator.trustFor(key, routePrefix).expectedProviders
         }
+
+        /**
+         * Sweeps [directory] of the private copies abandoned by JVMs that were killed rather than
+         * shut down, and reports what it did (QA finding #3).
+         *
+         * The seam the compat test suite drives, for one reason that is a safety requirement rather
+         * than a convenience: the production sweep looks in `java.io.tmpdir`, which on a developer
+         * machine or a CI agent is shared with processes the suite knows nothing about, so a test must
+         * be able to act on a directory it created and planted itself. Every rule is a parameter, so
+         * the clock, this JVM's own boundary, the retained set and the live-holder probe are all
+         * stated by the caller rather than observed.
+         *
+         * `internal`, exactly like [ModuleTrustAnchor]: only `:clojure-compat`'s own `main` and `test`
+         * compilations can see it. It is not part of the eight-type SPI a ported module may reference
+         * (AAP 0.2.4), and `:module-verification` cannot reach it either, which is why the packaging
+         * gate keeps exercising the production entry point instead.
+         *
+         * @param directory the directory to examine; nothing outside it is read or written.
+         * @param staleBefore a candidate must have been last modified strictly before this instant.
+         * @param ownedSince entries modified at or after this instant are treated as this JVM's own.
+         * @param retain absolute paths that must survive whatever their age.
+         * @param holders the live-holder probe; `null` from it means "cannot tell", never "nobody".
+         */
+        internal fun sweepStalePrivateCopies(
+            directory: Path,
+            staleBefore: Instant,
+            ownedSince: Instant,
+            retain: Set<Path>,
+            holders: () -> Set<Path>?,
+        ): PrivateCopySweepReport =
+            ModuleArtifactLocator.sweepStalePrivateCopies(directory, staleBefore, ownedSince, retain, holders)
+
+        /**
+         * The once-per-JVM gate in front of the sweep, over [directory].
+         *
+         * @return what the sweep did, or `null` when this JVM has already swept -- which is the whole
+         *   contract: a second module mounting, or a retry inside [locateModuleArtifact], must not
+         *   walk the temporary directory again.
+         */
+        internal fun sweepStalePrivateCopiesOnce(directory: Path): PrivateCopySweepReport? =
+            ModuleArtifactLocator.sweepStalePrivateCopiesOnce(directory)
+
+        /** The staleness threshold the production sweep applies, so a test states no policy of its own. */
+        internal fun stalePrivateCopyMinimumAge(): Duration = ModuleArtifactLocator.stalePrivateCopyMinimumAge()
+
+        /** The prefix every private copy carries, so a test plants a file production would recognise. */
+        internal fun privateCopyPrefix(): String = ModuleArtifactLocator.privateCopyPrefix()
 
         /**
          * Runs [block] with [loader] installed as the thread context classloader.

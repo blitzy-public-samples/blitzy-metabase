@@ -22,6 +22,12 @@
  * | request validation         | 400    | object with exactly `specific-errors`+`errors` | JSON       |
  * | DELETE, PUT /ordering      | 204    | empty -- no body at all                       | none       |
  *
+ * The validation object's KEY SET is frozen at those two and its key ORDER at `specific-errors` then
+ * `errors`, but the JSON TYPE of the `specific-errors` VALUE is not one shape: it is a map for a
+ * failure at a named path and a top-level ARRAY of message strings for one at the root of the request
+ * body. Both are measured retained shapes, and [BookmarkSpecificErrors] is where the distinction and
+ * its evidence live.
+ *
  * ## Why four of the five error bodies are not JSON
  *
  * This is the one fact a reader will not guess, and it comes from the retained middleware rather
@@ -175,6 +181,29 @@
  * extra key in an ordering element is ignored, which matches the retained
  * `strip-extra-keys-transformer` (`src/metabase/api/macros.clj:319`).
  *
+ * **A top-level NON-OBJECT `PUT /ordering` body reported an absent `orderings` key** where the
+ * retained leg reports a root-level invalid type -- QA Issue 1, an open wire divergence the previous
+ * checkpoint carried without recording it, closed for every body the module can observe and recorded
+ * in `backend/bookmarks/PARITY.md` §10.15. The cause was a fall-through: Jackson raises its
+ * `MismatchedInputException` at the ROOT for such a body, so its reference chain is empty,
+ * [BookmarkValidationErrors.jacksonCauseOf] answered `null` and the translation dropped into
+ * [BookmarkValidationErrors.missingOrderingsFailure]. The retained answer is a property of the decoded
+ * body rather than of the binding failure, so [BookmarkValidationErrors.rootRefusalOf] now decides it
+ * from the submitted document before Jackson's diagnostics are consulted, and `specific-errors`
+ * becomes the top-level array the retained humanizer produces at an empty path. **Two shapes that look
+ * like they belong to that rule do not**, and both are asserted as controls: JSON `null` and JSON
+ * `false` keep the absent-key answer, because the retained arm is `(or params {})` and `false` is
+ * falsey in Clojure while `0` and `""` are not.
+ *
+ * **Two of that finding's bodies still diverge in production, and neither is fixable here.** A
+ * top-level JSON **string** is decoded by `wrap-json-body` and then forwarded by
+ * `metabase.compat.RingTypes.requestBody` as its RAW characters rather than re-encoded as the JSON
+ * value it became, so this advice is handed `str` -- unparseable -- or, for `""`, nothing at all; the
+ * measured divergence and its one-line fix, which is in `clojure-compat` and not in this module, are
+ * PARITY.md §10.16, which is OPEN. A top-level `1e400` reaches the module as the JSON string
+ * `"Infinity"` by the same seam's re-encode and is PARITY.md §10.14's third row. Both are pinned on
+ * both legs in `BookmarkDifferentialResponseTest` rather than left to drift.
+ *
  * No user-specified rules were provided for this project: `review_rules` reports exactly that, and
  * AAP §0.8 and §0.11.2 record it independently. No rule governs this file and none is invented here.
  * What binds instead is the AAP, and the absence of rules is not licence to lower the bar -- hence
@@ -260,10 +289,86 @@ internal const val PERMISSION_DENIED_BODY: String = "You don't have permissions 
 internal const val EMPTY_BODY: String = ""
 
 /**
+ * The `specific-errors` value of a validation body, in the ONE of its two frozen JSON shapes that
+ * applies to the failure being reported.
+ *
+ * ## Why two shapes, and why they are a type rather than an `Any?`
+ *
+ * `me/humanize` is applied with `{:wrap mu/humanize-include-value}` to whatever explanation Malli
+ * produced (`src/metabase/api/macros.clj:415-424`), and the shape of that explanation follows the
+ * DEPTH at which validation failed:
+ *
+ *  - a failure at a member -- `orderings`, `orderings[0].item_id`, a route parameter -- humanizes
+ *    into a nested MAP keyed by that path, whose leaf is a list of message strings. That is [ByPath],
+ *    and it is what every failure the two frozen schemas can report at a named path produces.
+ *  - a failure at the ROOT -- the body was decoded successfully and is simply not a map, so
+ *    `[:map [:orderings …]]` refuses the whole value -- humanizes into a top-level VECTOR of message
+ *    strings, because the failing path is empty and there is no key to nest under. That is [AtRoot].
+ *    Measured on the retained leg: `[]`, `"str"`, `42`, `true` and `[{"type":"card","item_id":1}]`
+ *    each answer `{"specific-errors":["invalid type, received: …"],"errors":{}}`.
+ *
+ * A JSON array and a JSON object are different types on the wire, and AAP §0.10.2 compares the JSON
+ * type of every value by direct equality — so this is a wire-format distinction, not an internal
+ * convenience. Modelling it as a sealed type rather than as an untyped `Any?` is what makes
+ * `web/BookmarkExceptionHandler.validationBody` unable to serialize a shape nobody chose: there are
+ * exactly two, each carries its own already-projected value, and adding a third is a compile error at
+ * every consumer.
+ *
+ * Both implementations copy defensively on construction and expose an unmodifiable view: the value is
+ * read on the response path after the throw site has returned, so a caller that kept a mutable
+ * reference could otherwise change a body already being serialized.
+ */
+public sealed interface BookmarkSpecificErrors {
+
+    /**
+     * The value Jackson serializes under the `specific-errors` key.
+     *
+     * Non-null, and deliberately typed `Any` rather than narrowed: the two shapes are a `Map` and a
+     * `List`, and the point of this property is that `validationBody` hands over whichever one this
+     * instance carries without inspecting it.
+     */
+    public val wireValue: Any
+
+    /**
+     * The humanized projection keyed by property path — the shape for every failure at a named path.
+     *
+     * List indices are PRESERVED, a non-failing element is `null`, and each leaf is a list of
+     * `"<message>, received: <pr-str value>"` strings. Built by
+     * [BookmarkValidationErrors.exceptionFor], which is the single funnel for this shape.
+     *
+     * @property entries the projected map, unmodifiable and a copy of what was handed in.
+     */
+    public class ByPath(entries: Map<String, Any?>) : BookmarkSpecificErrors {
+
+        /** See the class documentation. */
+        public val entries: Map<String, Any?> = Collections.unmodifiableMap(LinkedHashMap(entries))
+
+        override val wireValue: Any get() = entries
+    }
+
+    /**
+     * The humanized projection at the root — a top-level JSON ARRAY of message strings.
+     *
+     * Reached only when the decoded body is a value the retained pipeline leaves in place and the map
+     * schema then refuses as a whole; see [BookmarkValidationErrors.rootRefusalOf] for exactly which
+     * bodies those are and why JSON `null` and JSON `false` are not among them.
+     *
+     * @property messages the humanized messages, unmodifiable and a copy of what was handed in.
+     */
+    public class AtRoot(messages: List<String>) : BookmarkSpecificErrors {
+
+        /** See the class documentation. */
+        public val messages: List<String> = Collections.unmodifiableList(ArrayList(messages))
+
+        override val wireValue: Any get() = messages
+    }
+}
+
+/**
  * A refused `/api/bookmark` request whose parameters or body did not satisfy the frozen schema --
  * **400** with the two-key validation object.
  *
- * Declared here rather than in `service/`, because the two maps it carries ARE the wire body: they
+ * Declared here rather than in `service/`, because the two values it carries ARE the wire body: they
  * are the `:specific-errors` and `:errors` values of the retained ex-data
  * (`src/metabase/api/macros.clj:415-424`), already projected into the exact shape that goes out. The
  * service layer never raises it -- the retained validation happens before the handler body runs
@@ -272,26 +377,32 @@ internal const val EMPTY_BODY: String = ""
  * `web/BookmarkController` throws it for a `{model}` outside the five-member enum and for a
  * non-positive `{id}`; [BookmarkValidationErrors] constructs it for a rejected request body. Build
  * it through [BookmarkValidationErrors.exceptionFor] rather than directly, so the projection rules
- * are applied in one place.
+ * are applied in one place -- with the single exception of the ROOT refusal, which has no path to
+ * project and is built by [BookmarkValidationErrors.rootRefusalOf].
  *
- * Both maps are defensively copied and wrapped unmodifiable on construction: they are read on the
- * response path after the throw site has returned, so a caller that kept a mutable reference could
- * otherwise change a body already being serialized.
+ * [errors] is always a map, in both shapes of the body: `invalid-params-errors` walks the failing
+ * path and, at the root, `(get-in m ())` returns the map itself and the reduction leaves the
+ * accumulated `{}` in place (`src/metabase/api/macros.clj:379-398`) -- which is measured on the
+ * retained leg as `"errors":{}` for every root refusal. [specificErrors] is the value whose JSON type
+ * changes with the depth of the failure; see [BookmarkSpecificErrors].
  *
- * @property errors the nested map with list indices REMOVED and one describe string per path.
- * @property specificErrors the humanized projection, with list indices PRESERVED and a list of
- *   messages at each leaf.
+ * The map is defensively copied and wrapped unmodifiable on construction, and
+ * [BookmarkSpecificErrors] does the same for its own value: both are read on the response path after
+ * the throw site has returned.
+ *
+ * @property errors the nested map with list indices REMOVED and one describe string per path; empty
+ *   for a root refusal, which is what the retained projection produces there.
+ * @property specificErrors the humanized projection, in whichever of its two frozen JSON shapes
+ *   applies.
  */
 public class BookmarkRequestInvalidException(
     errors: Map<String, Any?>,
-    specificErrors: Map<String, Any?>,
+    /** See the class documentation. Already projected and already unmodifiable. */
+    public val specificErrors: BookmarkSpecificErrors,
 ) : RuntimeException(MESSAGE) {
 
     /** See the class documentation. Unmodifiable, and a copy of what was handed in. */
     public val errors: Map<String, Any?> = Collections.unmodifiableMap(LinkedHashMap(errors))
-
-    /** See the class documentation. Unmodifiable, and a copy of what was handed in. */
-    public val specificErrors: Map<String, Any?> = Collections.unmodifiableMap(LinkedHashMap(specificErrors))
 
     public companion object {
 
@@ -630,8 +741,101 @@ internal object BookmarkValidationErrors {
             .sortedWith(FAILURE_ORDER)
         return BookmarkRequestInvalidException(
             errors = describeProjectionOf(resolved),
-            specificErrors = humanizedProjectionOf(resolved),
+            specificErrors = BookmarkSpecificErrors.ByPath(humanizedProjectionOf(resolved)),
         )
+    }
+
+    /**
+     * The ROOT refusal for a request body the retained pipeline leaves in place and the map schema
+     * then refuses as a whole, or `null` when [submittedBody] is not such a body.
+     *
+     * ## The rule, and it is a property of the BODY alone
+     *
+     * `defendpoint`'s body arm is `(let [params (or params {})] …)` followed by validation against
+     * `[:map [:orderings BookmarkOrderings]]` (`src/metabase/api/macros.clj:399-425`,
+     * `src/metabase/bookmarks/api.clj:84-85`). Three outcomes follow, and which one applies is decided
+     * by the decoded body and by nothing else -- not by which exception the binder happened to raise,
+     * and not by what path it happened to attribute:
+     *
+     *  - **a map** -> the schema descends into it and every failure is reported at a named path. This
+     *    function returns `null` and the ordinary by-path projection answers, unchanged.
+     *  - **a value Clojure reads as FALSEY** -- JSON `null` and JSON `false`, and nothing else, since
+     *    `0` and `""` are both truthy in Clojure -- -> `(or params {})` substitutes `{}` and the
+     *    schema reports an absent `orderings` key. This function returns `null` so
+     *    [missingOrderingsFailure] answers, which is exactly what it already answered.
+     *    **JSON `false` is the trap in this rule**: it looks like every other scalar and behaves like
+     *    `null`. Both were measured on the retained leg answering
+     *    `{"orderings":["missing required key, received: nil"]}`, byte-identical to `{}`.
+     *  - **any other successfully decoded value** -- an array of any content, a string including the
+     *    empty string, any number including `0`, and `true` -> the value survives `or`, the map schema
+     *    refuses it at the root, and `me/humanize` returns a top-level VECTOR because the failing path
+     *    is empty. This function answers that refusal.
+     *
+     * ## Why the value renders through the ordinary renderer
+     *
+     * The clause is `mu/humanize-include-value`'s, exactly as at every other depth
+     * (`src/metabase/util/malli.cljc:23-27`), so [renderValue] -- and through it [renderNode] --
+     * produces it. No second renderer exists and none is needed: the rendering rules do not change
+     * with depth. Measured, root position, retained leg: `[]` renders `[]`,
+     * `[{"type":"card","item_id":1}]` renders `[{:type "card", :item_id 1}]`, `[1,2]` renders `[1 2]`,
+     * `[null]` renders `[nil]`, `"str"` renders `"str"`, `""` renders `""`, `42` renders `42`, `0`
+     * renders `0`, `-3` renders `-3`, `1.5` renders `1.5`, `99999999999999999999` renders bare digits
+     * and `true` renders `true`.
+     *
+     * Every one of those except the two STRING forms is additionally asserted as full-response
+     * equality against the retained leg through two composed host stacks. A top-level JSON string is
+     * the exception, and only because in production it never arrives as one: the compat seam forwards a
+     * host-decoded `String` as its raw characters, so this function is handed either unparseable bytes
+     * or -- for `""` -- none at all. PARITY.md §10.16 records that with its one-line fix, which is in
+     * `clojure-compat`; nothing in this function needs to change when it lands, which is why the
+     * rendering for a string is implemented and covered by `BookmarkControllerTest` rather than
+     * omitted.
+     *
+     * There is no [PATH_CONTRACTS] entry to consult, because the root is not a path: the message is
+     * [MESSAGE_INVALID_TYPE], which is what the retained humanizer emits for a value the schema at
+     * that position declares no message of its own for, and `errors` is `{}` for the reason
+     * [BookmarkRequestInvalidException] documents.
+     *
+     * ## The one body this cannot classify
+     *
+     * A `null` [submittedBody] means no entity was published -- an absent body, or a media type
+     * `servlet/HostServletRequest` decided the retained middleware would not have decoded. Neither is
+     * a decoded value this rule can be applied to, so both keep the pre-existing missing-key answer,
+     * which is the retained answer for an absent body and is the recorded behaviour PARITY.md §10.11
+     * depends on for a form-encoded body carrying an `orderings` field.
+     *
+     * @param submittedBody the request entity as parsed JSON, or `null` when none was published.
+     * @return the root refusal, or `null` when the ordinary by-path translation must answer.
+     */
+    internal fun rootRefusalOf(submittedBody: JsonNode?): BookmarkRequestInvalidException? {
+        if (submittedBody == null || !refusedWholeByRetainedSchema(submittedBody)) {
+            return null
+        }
+        val message: String = MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + renderValue(submittedBody)
+        return BookmarkRequestInvalidException(
+            errors = emptyMap(),
+            specificErrors = BookmarkSpecificErrors.AtRoot(listOf(message)),
+        )
+    }
+
+    /**
+     * Whether the retained map schema would refuse [node] AT THE ROOT rather than descend into it or
+     * see `{}` in its place.
+     *
+     * The three arms are the three bullets of [rootRefusalOf], in the same order, and the boolean arm
+     * is the whole of the Clojure truthiness rule that matters here: `false` is falsey and every other
+     * scalar -- `0`, `""`, `0.0` -- is truthy, which is why this reads the boolean's VALUE and reads
+     * nothing else's.
+     *
+     * A missing node is treated as no refusal for the same reason a `null` body is: it describes an
+     * absence rather than a decoded value. It cannot arise here -- [rootRefusalOf]'s caller passes the
+     * parsed document itself -- and is answered defensively because a response path must not throw.
+     */
+    private fun refusedWholeByRetainedSchema(node: JsonNode): Boolean = when {
+        node.isMissingNode || node.isNull -> false
+        node.isBoolean -> node.booleanValue()
+        node.isObject -> false
+        else -> true
     }
 
     /**
@@ -706,14 +910,34 @@ internal object BookmarkValidationErrors {
      * `orderings` key, which is exactly what the retained leg answers: an empty body decodes to an
      * empty parameter map, and the schema then reports `missing required key` at `orderings`.
      *
+     * ## The ROOT refusal is decided before Jackson's diagnostics are consulted at all
+     *
+     * A body that decoded successfully and is simply not a map -- `[]`, `[{…}]`, `"str"`, `42`, `true`
+     * -- is refused by the retained schema AT THE ROOT, and the shape of that answer is a property of
+     * the body rather than of the binding failure: `specific-errors` becomes a top-level ARRAY and
+     * `errors` becomes `{}` (see [rootRefusalOf], which states the rule and the measurements behind
+     * it). [rootRefusalOf] is therefore asked FIRST, before [jacksonCauseOf], for two reasons. It is
+     * more faithful -- the retained pipeline's own decision reads the decoded value and nothing else --
+     * and it does not depend on Jackson raising its `MismatchedInputException` at the root with an
+     * empty reference chain, which is what it does today and is not a contract this file should rest
+     * on. That empty chain is also the whole of the defect this arm previously had: an empty path made
+     * [jacksonCauseOf] answer `null`, and the fall-through reported an absent `orderings` key where the
+     * retained leg reported a root-level invalid type (QA Issue 1, PARITY.md §10.15).
+     *
+     * The corresponding arm of [translate] for [MethodArgumentNotValidException] deliberately does
+     * **not** ask: a non-map body cannot bind to `web/dto/ReorderRequest` at all, so it can only ever
+     * arrive here, and asking there would be a guard against a state that arm cannot be in.
+     *
      * @param exception the failure Spring raised while reading the body.
      * @param submittedBody the request entity as parsed JSON, or `null` when it is unavailable.
-     * @return the 400 carrying the single failure Jackson could attribute.
+     * @return the 400: the root refusal when the body is one, otherwise the single failure Jackson
+     *   could attribute.
      */
     internal fun translate(
         exception: HttpMessageNotReadableException,
         submittedBody: JsonNode? = null,
     ): BookmarkRequestInvalidException {
+        rootRefusalOf(submittedBody)?.let { refusal -> return refusal }
         val cause: JacksonException? = jacksonCauseOf(exception)
         val segments: List<PathSegment>? = cause?.path?.let(::segmentsOf)
         val failure: BookmarkValidationFailure = if (cause == null || segments == null) {
@@ -1727,12 +1951,17 @@ public class BookmarkExceptionHandler(
      * There is deliberately no third key. In particular no `message`: `api-exception-response`
      * returns only the remaining ex-data for a response carrying `:errors`
      * (`src/metabase/server/middleware/exceptions.clj:40-44`), so the retained body has none.
+     *
+     * The `specific-errors` VALUE has two frozen JSON shapes -- a map for a failure at a named path, a
+     * top-level array for one at the root -- and this method serializes whichever the exception
+     * carries without choosing between them. [BookmarkSpecificErrors] owns that choice and states the
+     * measurements behind it; `wireValue` is the already-projected, already-unmodifiable value.
      */
     private fun validationBody(
         exception: BookmarkRequestInvalidException,
     ): ResponseEntity<Map<String, Any?>> {
         val body: Map<String, Any?> = linkedMapOf(
-            BookmarkValidationErrors.KEY_SPECIFIC_ERRORS to exception.specificErrors,
+            BookmarkValidationErrors.KEY_SPECIFIC_ERRORS to exception.specificErrors.wireValue,
             BookmarkValidationErrors.KEY_ERRORS to exception.errors,
         )
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)

@@ -99,13 +99,18 @@ import org.junit.jupiter.api.TestFactory
 import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.IOException
 import java.net.URL
 import java.net.URLClassLoader
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
+import java.time.Duration
+import java.time.Instant
 import java.util.Properties
 import java.util.jar.JarEntry
 import java.util.jar.JarFile
@@ -328,6 +333,21 @@ class ModuleClassLoaderTest {
      */
     private var contextClassLoaderOnEntry: ClassLoader? = null
 
+    /**
+     * The directory this class spends the JVM's ONE stale-private-copy sweep on (region 10).
+     *
+     * It exists so the sweep cannot be spent on `java.io.tmpdir`, which is shared with processes this
+     * suite knows nothing about. See
+     * [consumeTheOnceGateSoNoTestCanSweepTheSharedTemporaryDirectory].
+     */
+    private lateinit var gateDirectory: Path
+
+    /** What the gate's single sweep did, or `null` if something else in this JVM had already spent it. */
+    private var gateOutcome: PrivateCopySweepReport? = null
+
+    /** The orphan planted in [gateDirectory] before the gate was called, so its outcome is observable. */
+    private var gateOrphan: Path? = null
+
     // =============================================================================================
     // Fixture lifecycle
     // =============================================================================================
@@ -374,6 +394,30 @@ class ModuleClassLoaderTest {
         )
         moduleLoaderA = ModuleClassLoader(moduleArtifactA.toUri().toURL(), hostLoader)
         moduleLoaderB = ModuleClassLoader(moduleArtifactB.toUri().toURL(), hostLoader)
+    }
+
+    /**
+     * Spends this JVM's single stale-private-copy sweep on a directory of this class's own, before any
+     * test can reach the production entry point (QA finding #3, region 10).
+     *
+     * This is a safety measure and not a fixture convenience. The production sweep looks in
+     * `java.io.tmpdir`, which on this build's CI agents and on a developer machine is shared with
+     * other processes -- including other JVMs of this same suite -- and a test must act only on files
+     * it planted itself. `ModuleClassLoader.locateModuleArtifact` is driven around thirty times in
+     * regions 8 and 9 and again by `RingEntryPointTest`; every one of those would otherwise be a
+     * chance for the gated sweep to walk that shared directory. Two mechanisms close it: the
+     * production entry declines while a `ModuleTrustAnchor` override is installed (the state every
+     * one of those tests creates), and this method claims the gate outright so that even the cases
+     * that install no override find it closed.
+     *
+     * A stale orphan is planted first so the sweep the gate performs is observable rather than
+     * merely consumed, which is what [theOnceGateLetsAtMostOneSweepThrough] asserts.
+     */
+    @BeforeAll
+    fun consumeTheOnceGateSoNoTestCanSweepTheSharedTemporaryDirectory(@TempDir gateWorkspace: Path) {
+        gateDirectory = Files.createDirectory(gateWorkspace.resolve("once-gate"))
+        gateOrphan = plantPrivateCopy(gateDirectory, "before-the-gate", STALE_COPY_BYTES, Duration.ofHours(8))
+        gateOutcome = ModuleClassLoader.sweepStalePrivateCopiesOnce(gateDirectory)
     }
 
     /**
@@ -1696,6 +1740,363 @@ class ModuleClassLoaderTest {
         }
     }
 
+    // =============================================================================================
+    // 10. Reclaiming the private copies an abnormal termination stranded (QA finding #3)
+    // =============================================================================================
+    //
+    // `createPrivateCopy` registers `deleteOnExit`, which runs on an orderly exit and cannot run on
+    // `kill -9` or a cgroup OOM kill -- so every killed JVM stranded a 26 MB copy that nothing would
+    // ever remove (QA measured three orphans, ~78 MB, and 130 MB across five copies). The sweep added
+    // for that finding reclaims them on the next start.
+    //
+    // EVERY case below drives `ModuleClassLoader.sweepStalePrivateCopies` against a directory the test
+    // created and planted itself, and NONE of them touches `java.io.tmpdir`. That is a hard
+    // requirement rather than tidiness: the host temporary directory is shared with other processes
+    // and other agents, and a test that swept it could delete a file it knows nothing about. The
+    // production entry point declines to sweep at all while a `ModuleTrustAnchor` override is
+    // installed, which is the state every locate-driving test in this suite creates, and
+    // [consumeTheOnceGateSoNoTestCanSweepTheSharedTemporaryDirectory] additionally spends this JVM's
+    // single sweep on a directory of this class's own, so nothing later in the run can reach it.
+    //
+    // The policy is never restated here: the staleness threshold comes from
+    // `ModuleClassLoader.stalePrivateCopyMinimumAge()` and the file-name prefix from
+    // `ModuleClassLoader.privateCopyPrefix()`, so a test cannot pass against a threshold or a name
+    // production does not use.
+
+    @Test
+    @DisplayName("Sweep: a private copy no process holds, older than the threshold, is reclaimed with its bytes counted")
+    fun aStalePrivateCopyIsReclaimedWithItsBytesCounted(@TempDir directory: Path) {
+        val olderCopy = plantPrivateCopy(directory, "boot-one", STALE_COPY_BYTES, Duration.ofHours(6))
+        val newerCopy = plantPrivateCopy(directory, "boot-two", STALE_COPY_BYTES * 2, Duration.ofHours(2))
+
+        val report = sweep(directory)
+
+        assertFalse(Files.exists(olderCopy), "an orphan nobody holds must be reclaimed: $olderCopy")
+        assertFalse(Files.exists(newerCopy), "an orphan nobody holds must be reclaimed: $newerCopy")
+        assertEquals(2, report.examined, "both planted copies must have been examined: ${report.summary}")
+        assertEquals(2, report.reclaimed, "both planted copies must have been reclaimed: ${report.summary}")
+        assertEquals(
+            (STALE_COPY_BYTES * 3).toLong(),
+            report.bytesReclaimed,
+            "the reclaimed bytes must be the sum of the two files' sizes: ${report.summary}"
+        )
+        assertEquals(0, report.failed, "nothing here can fail: ${report.summary}")
+        assertTrue(
+            report.summary.contains("${report.bytesReclaimed}") && report.summary.contains("$directory"),
+            "the one line an operator reads must name the bytes and the directory, or a silent " +
+                "reclamation of 78 MB is indistinguishable from a broken sweep: ${report.summary}"
+        )
+    }
+
+    @Test
+    @DisplayName("Sweep: a copy younger than the threshold is left alone -- that window is a sibling JVM's boot")
+    fun aPrivateCopyYoungerThanTheThresholdIsLeftAlone(@TempDir directory: Path) {
+        val threshold = ModuleClassLoader.stalePrivateCopyMinimumAge()
+        // A copy a sibling JVM created seconds ago and has not opened yet, and one just short of the
+        // threshold. Unlinking either is not an inconvenience to that JVM: it is a
+        // ModuleArtifactNotFoundException naming a path its operator cannot explain.
+        val justCreated = plantPrivateCopy(directory, "sibling-creating", STALE_COPY_BYTES, Duration.ZERO)
+        val almostStale = plantPrivateCopy(
+            directory,
+            "sibling-running",
+            STALE_COPY_BYTES,
+            threshold.minus(Duration.ofMinutes(5)),
+        )
+
+        val report = sweep(directory)
+
+        assertTrue(Files.exists(justCreated), "a copy created seconds ago must survive: $justCreated")
+        assertTrue(Files.exists(almostStale), "a copy inside the threshold must survive: $almostStale")
+        assertEquals(0, report.reclaimed, "nothing may be reclaimed here: ${report.summary}")
+        assertEquals(2, report.retainedRecent, "both must be retained as too recent: ${report.summary}")
+    }
+
+    @Test
+    @DisplayName("Sweep: the threshold is exclusive -- a copy exactly at the cutoff is retained")
+    fun theStalenessCutoffIsExclusive(@TempDir directory: Path) {
+        val cutoff = Instant.now().minus(Duration.ofHours(3))
+        val exactlyAtCutoff = plantPrivateCopyAt(directory, "exactly-at-cutoff", cutoff)
+        val oneSecondOlder = plantPrivateCopyAt(directory, "one-second-older", cutoff.minusSeconds(1))
+
+        val report = ModuleClassLoader.sweepStalePrivateCopies(
+            directory = directory,
+            staleBefore = cutoff,
+            ownedSince = Instant.now(),
+            retain = emptySet(),
+            holders = { emptySet() },
+        )
+
+        assertTrue(
+            Files.exists(exactlyAtCutoff),
+            "the cutoff must be exclusive, so a copy modified exactly at it survives: $exactlyAtCutoff"
+        )
+        assertFalse(Files.exists(oneSecondOlder), "a copy older than the cutoff is reclaimed: $oneSecondOlder")
+        assertEquals(1, report.reclaimed, "exactly one file is older than the cutoff: ${report.summary}")
+        assertEquals(1, report.retainedRecent, "the boundary file is retained: ${report.summary}")
+    }
+
+    @TestFactory
+    @DisplayName("Sweep: a name the locator does not write is never removed, however old it is")
+    fun aFileWithoutThePrivateCopyPrefixIsNeverRemoved(@TempDir directory: Path): List<DynamicNode> {
+        val prefix = ModuleClassLoader.privateCopyPrefix()
+        val foreignNames = listOf(
+            "another-agent-workspace.jar" to "a file belonging to something else entirely",
+            "${prefix.dropLast(1)}.jar" to "a near miss: the prefix without its trailing separator",
+            "not-a-$prefix-copy.jar" to "the prefix present but not at the start of the name",
+            "junit-upload-8613709.tmp" to "the kind of temporary file a test harness leaves",
+        )
+        val planted = foreignNames.associate { (name, _) ->
+            name to plantForeignFile(directory, name, Duration.ofDays(2))
+        }
+
+        val report = sweep(directory)
+
+        return foreignNames.map { (name, why) ->
+            DynamicTest.dynamicTest("$name -- $why") {
+                assertTrue(
+                    Files.exists(planted.getValue(name)),
+                    "the sweep must act only on names the locator itself writes; $name survived? no: " +
+                        report.summary
+                )
+            }
+        } + DynamicTest.dynamicTest("none of them is even examined") {
+            assertEquals(
+                0,
+                report.examined,
+                "a name outside the prefix must not be examined at all: ${report.summary}"
+            )
+            assertEquals(0, report.reclaimed, "nothing may be reclaimed: ${report.summary}")
+        }
+    }
+
+    @Test
+    @DisplayName("Sweep: a directory or a symbolic link carrying the prefix is neither followed nor removed")
+    fun aDirectoryOrSymbolicLinkCarryingThePrefixIsNeverRemoved(@TempDir workspace: Path) {
+        val directory = Files.createDirectory(workspace.resolve("sweep-me"))
+        val prefix = ModuleClassLoader.privateCopyPrefix()
+        // A directory whose NAME matches, holding a file that also matches: proof that there is no
+        // recursion and that `deleteIfExists` is never asked to remove a directory.
+        val matchingDirectory = Files.createDirectory(directory.resolve("${prefix}stale-directory"))
+        val nestedCopy = plantPrivateCopy(matchingDirectory, "nested", STALE_COPY_BYTES, Duration.ofDays(1))
+        // A symbolic link whose name matches, pointing OUTSIDE the swept directory. Following it would
+        // reclaim a file the sweep was never given.
+        val linkTarget = plantForeignFile(workspace, "link-target.jar", Duration.ofDays(1))
+        val matchingLink = Files.createSymbolicLink(directory.resolve("${prefix}link.jar"), linkTarget)
+        Files.setLastModifiedTime(
+            matchingDirectory,
+            FileTime.from(Instant.now().minus(Duration.ofDays(1))),
+        )
+
+        val report = sweep(directory)
+
+        assertTrue(Files.isDirectory(matchingDirectory), "a directory is never removed: $matchingDirectory")
+        assertTrue(Files.exists(nestedCopy), "there is no recursion, so a nested copy survives: $nestedCopy")
+        assertTrue(
+            Files.exists(matchingLink, LinkOption.NOFOLLOW_LINKS),
+            "a symbolic link is not a regular file and must survive: $matchingLink"
+        )
+        assertTrue(Files.exists(linkTarget), "a link must never be followed to its target: $linkTarget")
+        assertEquals(0, report.reclaimed, "nothing here is a private copy: ${report.summary}")
+        assertEquals(
+            2,
+            report.retainedNotRegular,
+            "the directory and the link must both be retained as non-regular: ${report.summary}"
+        )
+    }
+
+    @Test
+    @DisplayName("Sweep: a copy this JVM validated is retained however old it is")
+    fun aCopyThisJvmOwnsIsRetainedHoweverOldItIs(@TempDir directory: Path) {
+        val ownCopy = plantPrivateCopy(directory, "this-jvm", STALE_COPY_BYTES, Duration.ofHours(9))
+        val orphan = plantPrivateCopy(directory, "dead-jvm", STALE_COPY_BYTES, Duration.ofHours(9))
+
+        val report = sweep(directory, retain = setOf(ownCopy))
+
+        assertTrue(
+            Files.exists(ownCopy),
+            "the artifact this JVM's classes are loading from must never be a candidate: $ownCopy"
+        )
+        assertFalse(Files.exists(orphan), "the orphan beside it must still be reclaimed: $orphan")
+        assertEquals(1, report.reclaimed, "exactly the orphan: ${report.summary}")
+    }
+
+    @Test
+    @DisplayName("Sweep: a copy created during this JVM's lifetime is retained even past the threshold")
+    fun aCopyCreatedDuringThisJvmsLifetimeIsRetained(@TempDir directory: Path) {
+        val madeByThisJvm = plantPrivateCopy(directory, "made-after-start", STALE_COPY_BYTES, Duration.ofHours(4))
+        val madeBeforeThisJvm = plantPrivateCopy(directory, "made-before-start", STALE_COPY_BYTES, Duration.ofHours(9))
+
+        // "This JVM started six hours ago": a copy modified four hours ago is past the staleness
+        // threshold and is still this JVM's own, which is the case a long-running instance produces.
+        val report = ModuleClassLoader.sweepStalePrivateCopies(
+            directory = directory,
+            staleBefore = Instant.now().minus(ModuleClassLoader.stalePrivateCopyMinimumAge()),
+            ownedSince = Instant.now().minus(Duration.ofHours(6)),
+            retain = emptySet(),
+            holders = { emptySet() },
+        )
+
+        assertTrue(Files.exists(madeByThisJvm), "a copy this JVM could have made must survive: $madeByThisJvm")
+        assertFalse(Files.exists(madeBeforeThisJvm), "a copy predating this JVM is an orphan: $madeBeforeThisJvm")
+        assertEquals(1, report.reclaimed, "exactly the older one: ${report.summary}")
+        assertEquals(1, report.retainedRecent, "the younger one is retained as this JVM's: ${report.summary}")
+    }
+
+    @Test
+    @DisplayName("Sweep: a copy a live process holds open is retained, however far past the threshold")
+    fun aCopyALiveProcessHoldsOpenIsRetained(@TempDir directory: Path) {
+        // QA's own inventory is this case: of six copies in /tmp, the one 69 minutes old -- already
+        // past the threshold -- belonged to a running instance and was held open by it, while five
+        // older ones were held by nobody.
+        val heldOpen = plantPrivateCopy(directory, "running-instance", STALE_COPY_BYTES, Duration.ofHours(5))
+        val orphan = plantPrivateCopy(directory, "killed-instance", STALE_COPY_BYTES, Duration.ofHours(5))
+
+        val report = sweep(directory, holders = { setOf(heldOpen.toAbsolutePath().normalize()) })
+
+        assertTrue(Files.exists(heldOpen), "a copy a live process holds open must survive: $heldOpen")
+        assertFalse(Files.exists(orphan), "the copy nobody holds is reclaimed: $orphan")
+        assertTrue(report.holderProbeAvailable, "the probe answered here: ${report.summary}")
+        assertEquals(1, report.retainedInUse, "the held copy is retained as in use: ${report.summary}")
+        assertEquals(1, report.reclaimed, "exactly the orphan: ${report.summary}")
+    }
+
+    @Test
+    @DisplayName("Sweep: an unavailable holder probe means 'cannot tell', so age alone decides")
+    fun anUnavailableHolderProbeFallsBackToAgeAlone(@TempDir directory: Path) {
+        val orphan = plantPrivateCopy(directory, "orphan", STALE_COPY_BYTES, Duration.ofHours(8))
+        val recent = plantPrivateCopy(directory, "recent", STALE_COPY_BYTES, Duration.ZERO)
+
+        // No /proc, or a non-root user that sees only its own processes: `null`, never an empty set.
+        val report = sweep(directory, holders = { null })
+
+        assertFalse(Files.exists(orphan), "with no probe, the age rule still reclaims an orphan: $orphan")
+        assertTrue(Files.exists(recent), "and still protects a recent copy: $recent")
+        assertFalse(
+            report.holderProbeAvailable,
+            "the report must say the probe could not answer rather than implying nobody held anything: " +
+                report.summary
+        )
+    }
+
+    @TestFactory
+    @DisplayName("Sweep: a failing holder probe is 'cannot tell' too, and never propagates")
+    fun aFailingHolderProbeDoesNotPropagate(@TempDir workspace: Path): List<DynamicNode> {
+        val failures: List<Pair<String, () -> Set<Path>?>> = listOf(
+            "IOException -- /proc unreadable" to { throw IOException("simulated /proc failure") },
+            "RuntimeException -- a broken probe" to { throw IllegalStateException("simulated probe defect") },
+        )
+        return failures.mapIndexed { index, (name, probe) ->
+            DynamicTest.dynamicTest(name) {
+                val directory = Files.createDirectory(workspace.resolve("probe-failure-$index"))
+                val orphan = plantPrivateCopy(directory, "orphan", STALE_COPY_BYTES, Duration.ofHours(8))
+
+                val report = sweep(directory, holders = probe)
+
+                assertFalse(Files.exists(orphan), "the age rule must still reclaim the orphan: $orphan")
+                assertFalse(report.holderProbeAvailable, "a failed probe is 'cannot tell': ${report.summary}")
+                assertEquals(0, report.failed, "the probe's failure is not the file's: ${report.summary}")
+            }
+        }
+    }
+
+    @TestFactory
+    @DisplayName("Sweep: a directory it cannot walk is reported, never thrown -- a boot must not fail on hygiene")
+    fun aDirectoryThatCannotBeWalkedIsReportedRatherThanThrown(@TempDir workspace: Path): List<DynamicNode> = listOf(
+        DynamicTest.dynamicTest("a directory that does not exist") {
+            val absent = workspace.resolve("no-such-directory")
+
+            val report = sweep(absent)
+
+            assertEquals(absent, report.directory, "the report must name the directory it was given")
+            assertEquals(0, report.examined, "there is nothing to examine: ${report.summary}")
+            assertEquals(0, report.failed, "an unwalkable directory is not a per-file failure: ${report.summary}")
+        },
+        DynamicTest.dynamicTest("a path that is a regular file rather than a directory") {
+            val notADirectory = plantForeignFile(workspace, "a-regular-file.txt", Duration.ZERO)
+
+            val report = sweep(notADirectory)
+
+            assertEquals(0, report.examined, "there is nothing to examine: ${report.summary}")
+            assertEquals(0, report.failed, "the NotDirectoryException is caught, not counted: ${report.summary}")
+            assertTrue(Files.exists(notADirectory), "and the file itself is untouched: $notADirectory")
+        },
+        DynamicTest.dynamicTest("a directory this process may not list") {
+            val unreadable = Files.createDirectory(workspace.resolve("unreadable"))
+            val hidden = plantPrivateCopy(unreadable, "invisible", STALE_COPY_BYTES, Duration.ofHours(8))
+            unreadable.toFile().setReadable(false, false)
+            // Running as root -- which every container in this build's CI does -- no directory is
+            // unlistable, so both outcomes are asserted rather than one being assumed. Either way the
+            // property the boot depends on is the same: the sweep returns a report instead of raising.
+            val listable = Files.isReadable(unreadable)
+            try {
+                val report = sweep(unreadable)
+
+                assertEquals(0, report.failed, "an unlistable directory is not a per-file failure: ${report.summary}")
+                if (listable) {
+                    assertEquals(1, report.reclaimed, "a listable directory sweeps normally: ${report.summary}")
+                } else {
+                    assertEquals(0, report.examined, "an unlistable directory yields an empty report: ${report.summary}")
+                    assertEquals(0, report.reclaimed, "and reclaims nothing: ${report.summary}")
+                }
+            } finally {
+                // Restored so `@TempDir` can remove the tree whichever branch ran.
+                unreadable.toFile().setReadable(true, false)
+                Files.deleteIfExists(hidden)
+            }
+        },
+    )
+
+    @Test
+    @DisplayName("Sweep: only the directory it was given -- a sibling directory is never walked")
+    fun theSweepNeverLooksOutsideTheDirectoryItWasGiven(@TempDir workspace: Path) {
+        val swept = Files.createDirectory(workspace.resolve("swept"))
+        val untouched = Files.createDirectory(workspace.resolve("untouched"))
+        val inside = plantPrivateCopy(swept, "inside", STALE_COPY_BYTES, Duration.ofHours(8))
+        val outside = plantPrivateCopy(untouched, "outside", STALE_COPY_BYTES, Duration.ofHours(8))
+
+        val report = sweep(swept)
+
+        assertFalse(Files.exists(inside), "the copy in the swept directory is reclaimed: $inside")
+        assertTrue(Files.exists(outside), "a copy in any other directory is not even seen: $outside")
+        assertEquals(1, report.examined, "exactly one entry was examined: ${report.summary}")
+    }
+
+    @Test
+    @DisplayName("Sweep: the once-per-JVM gate lets at most one sweep through, whoever asks")
+    fun theOnceGateLetsAtMostOneSweepThrough() {
+        // Two independent claims, and the branch is the point rather than a weakness: the gate is
+        // JVM-wide, so whether THIS class was the one that spent it depends on what else ran in this
+        // Gradle test JVM first. Both outcomes are fully asserted, and in either case the invariant
+        // -- at most one walk, ever -- holds.
+        if (gateOutcome != null) {
+            val report = assertNotNull(gateOutcome)
+            assertEquals(gateDirectory, report.directory, "the gate must have swept the directory it was given")
+            assertEquals(1, report.reclaimed, "the orphan planted before the gate call must be gone: ${report.summary}")
+            assertFalse(
+                Files.exists(assertNotNull(gateOrphan)),
+                "the gate's own sweep must have reclaimed the planted orphan"
+            )
+        } else {
+            assertTrue(
+                Files.exists(assertNotNull(gateOrphan)),
+                "the gate had already been spent by something else in this JVM, so nothing may have " +
+                    "been swept on this class's behalf"
+            )
+        }
+
+        // Whatever happened above, the gate is now closed and a further call walks nothing.
+        val planted = plantPrivateCopy(gateDirectory, "after-the-gate", STALE_COPY_BYTES, Duration.ofHours(8))
+        val second = ModuleClassLoader.sweepStalePrivateCopiesOnce(gateDirectory)
+        val third = ModuleClassLoader.sweepStalePrivateCopiesOnce(gateDirectory)
+
+        assertNull(second, "the second call through the gate must report nothing, because it must not sweep")
+        assertNull(third, "and so must every call after it")
+        assertTrue(
+            Files.exists(planted),
+            "a closed gate must not walk the directory: an orphan planted after it survives -- $planted"
+        )
+    }
+
     // ---- Region 8 helpers -----------------------------------------------------------------------
 
     /** `group:artifact:version` for the one module this tree publishes, as the manifest states it. */
@@ -1881,6 +2282,68 @@ class ModuleClassLoaderTest {
         return digest.joinToString("") { byte -> "%02x".format(byte) }
     }
 
+    // ---- Region 10 helpers ----------------------------------------------------------------------
+
+    /**
+     * Runs the production sweep worker over [directory] under the PRODUCTION staleness threshold.
+     *
+     * The threshold and the file-name prefix are read from `ModuleClassLoader` rather than restated,
+     * so no case here can pass against a policy production does not apply. What the caller states is
+     * only what a test must control: the clock (as the `staleBefore` cutoff the threshold produces),
+     * this JVM's boundary, the retained set and the live-holder probe.
+     *
+     * `ownedSince` is "now", which is the strictest possible reading of "created during this JVM's
+     * lifetime": every planted file is back-dated, so this parameter cannot mask an age-rule defect.
+     */
+    private fun sweep(
+        directory: Path,
+        retain: Set<Path> = emptySet(),
+        holders: () -> Set<Path>? = { emptySet() },
+    ): PrivateCopySweepReport =
+        ModuleClassLoader.sweepStalePrivateCopies(
+            directory = directory,
+            staleBefore = Instant.now().minus(ModuleClassLoader.stalePrivateCopyMinimumAge()),
+            ownedSince = Instant.now(),
+            retain = retain,
+            holders = holders,
+        )
+
+    /**
+     * Plants a file named the way `createPrivateCopy` names a private copy, back-dated by [age].
+     *
+     * The name is `<prefix><artifact>-<version>-<marker>.jar`, which is the shape production writes
+     * (`Files.createTempFile("metabase-module-bookmarks-<version>-", ".jar")`), so a case cannot pass
+     * against a name the locator would never produce. The body is [bytes] zero bytes: the sweep reads
+     * the SIZE from the file's attributes and never opens it, which is deliberate -- a copy stranded
+     * by a kill is frequently truncated, and refusing to reclaim one because it is not a valid jar
+     * would defeat the purpose.
+     */
+    private fun plantPrivateCopy(directory: Path, marker: String, bytes: Int, age: Duration): Path =
+        plantPrivateCopyAt(directory, marker, Instant.now().minus(age), bytes)
+
+    /** As [plantPrivateCopy], with the modification time stated outright rather than as an age. */
+    private fun plantPrivateCopyAt(
+        directory: Path,
+        marker: String,
+        modified: Instant,
+        bytes: Int = STALE_COPY_BYTES,
+    ): Path {
+        val name = "${ModuleClassLoader.privateCopyPrefix()}$PLANTED_COORDINATE-$marker.jar"
+        val file = Files.write(directory.resolve(name), ByteArray(bytes))
+        Files.setLastModifiedTime(file, FileTime.from(modified))
+        return file
+    }
+
+    /** Plants a file the sweep must never recognise, whatever its age. */
+    private fun plantForeignFile(directory: Path, name: String, age: Duration): Path {
+        val file = Files.write(
+            directory.resolve(name),
+            FOREIGN_FILE_BODY.toByteArray(StandardCharsets.UTF_8),
+        )
+        Files.setLastModifiedTime(file, FileTime.from(Instant.now().minus(age)))
+        return file
+    }
+
     /** Loads a generated `.properties` resource from this test's own classpath. */
     private fun loadTestClasspathProperties(resourceName: String): Properties {
         val resource = assertNotNull(
@@ -2004,5 +2467,25 @@ class ModuleClassLoaderTest {
 
         /** Characters in a hex SHA-256, which is the shape a recorded digest must have. */
         const val SHA256_HEX_CHARACTERS = 64
+
+        // ---- Region 10: stale private-copy reclamation -------------------------------------------
+
+        /**
+         * Bytes in a planted private copy. Small on purpose: the sweep reads the size from the file's
+         * attributes and never opens the file, so a realistic 26 MB would cost the suite 26 MB per
+         * case and prove nothing extra. The byte accounting is asserted against this figure, so it
+         * must not be zero.
+         */
+        const val STALE_COPY_BYTES = 4096
+
+        /**
+         * The artifact-and-version segment production puts between the prefix and the random suffix
+         * (`metabase-module-bookmarks-<version>-<random>.jar`), so a planted name has the shape the
+         * locator writes rather than merely the right prefix.
+         */
+        const val PLANTED_COORDINATE = "bookmarks-0.0.0-planted"
+
+        /** A body for a file the sweep must never recognise: its content is irrelevant, its name is not. */
+        const val FOREIGN_FILE_BODY = "not a metabase module private copy"
     }
 }

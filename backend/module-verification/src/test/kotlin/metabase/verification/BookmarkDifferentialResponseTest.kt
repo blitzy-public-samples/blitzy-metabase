@@ -473,6 +473,17 @@ class BookmarkDifferentialResponseTest {
          */
         const val MISSING_ORDERINGS_MESSAGE = "missing required key, received: nil"
 
+        // Four constants stood here until 2026-08-28: the two top-level keys of a validation body,
+        // the member key inside them, and the `describe` string that key carries. They existed for
+        // `putOrderingTopLevelStringBodyIsPinnedOnBothSides`, which read each leg's whole
+        // `specific-errors` and `errors` value by name because the two legs disagreed about the SHAPE
+        // of both -- the seam divergence of PARITY.md 10.16, closed in
+        // `metabase.compat.RingTypes.requestBody`. That factory's four bodies are now equality rows of
+        // `putOrderingAgreesOnEveryMeasuredIdenticalCase`, where `exact` and `compare` hold the whole
+        // envelope on both legs, so no key and no describe string is pinned to a literal anywhere here.
+        // `specificError`'s own walk uses the literals it always did, so nothing that passed before
+        // depended on the four.
+
         /**
          * A syntactically valid ordering body, used where the body must be well formed and must NOT
          * be decoded. The item id is irrelevant by construction: every request carrying this body is
@@ -3119,6 +3130,79 @@ class BookmarkDifferentialResponseTest {
             Triple("an empty object where an array belongs", """{"orderings":{}}""", BAD_REQUEST),
             Triple("a populated object where an array belongs", """{"orderings":{"a":1}}""", BAD_REQUEST),
             Triple("an array where an element map belongs", """{"orderings":[[1,2]]}""", BAD_REQUEST),
+            // ------------------------------------------------------------------------------------
+            // QA Issue 1: a top-level NON-OBJECT body. The retained arm is
+            // `(let [params (or params {})] …)` (`src/metabase/api/macros.clj:399-425`), so a body
+            // that decoded successfully and is not a map survives the `or` and the map schema refuses
+            // the WHOLE value -- at an empty path, where `me/humanize` returns a top-level VECTOR of
+            // messages and `invalid-params-errors` leaves `errors` as `{}`. Both top-level values
+            // therefore change JSON TYPE relative to every row above, which is exactly why these are
+            // equality rows and not message rows: `exact`/`compare` hold the key set, the JSON type of
+            // every value and both values themselves.
+            //
+            // The ported leg answered a `missing required key` at `orderings` for every one of these
+            // until `BookmarkValidationErrors.rootRefusalOf` was added: Jackson raises its
+            // `MismatchedInputException` at the root, so its reference chain is empty and the
+            // translation fell through to the absent-key failure (PARITY.md 10.15).
+            //
+            // The last two rows are the CONTROLS, and they are the trap in this finding. JSON `null`
+            // and JSON `false` must keep the absent-key envelope, because `false` is FALSEY in Clojure
+            // -- so `(or false {})` is `{}` -- while `0` and `""` are truthy and are root refusals.
+            // A fix that treated every non-object body alike would pass the rows above and break these.
+            // ------------------------------------------------------------------------------------
+            Triple("a top-level array of ordering objects", """[{"type":"card","item_id":1}]""", BAD_REQUEST),
+            Triple("a top-level nested array", """[[{"type":"card","item_id":1}]]""", BAD_REQUEST),
+            Triple(
+                "a top-level array of two ordering objects",
+                """[{"type":"card","item_id":1},{"type":"dashboard","item_id":2}]""",
+                BAD_REQUEST,
+            ),
+            Triple("a top-level empty array", "[]", BAD_REQUEST),
+            Triple("a top-level array of scalars", "[1,2]", BAD_REQUEST),
+            Triple("a top-level array carrying a JSON null", "[null]", BAD_REQUEST),
+            Triple(
+                "a top-level array of an object with an unreadable key",
+                """[{"a b":1,"z":[true,null,2.5]}]""",
+                BAD_REQUEST,
+            ),
+            Triple("a top-level number", "42", BAD_REQUEST),
+            Triple("a top-level zero, which Clojure reads as truthy", "0", BAD_REQUEST),
+            Triple("a top-level negative number", "-3", BAD_REQUEST),
+            Triple("a top-level float", "1.5", BAD_REQUEST),
+            Triple("a top-level integer beyond Long", "99999999999999999999", BAD_REQUEST),
+            Triple("a top-level boolean true", "true", BAD_REQUEST),
+            Triple("a top-level boolean false, which Clojure reads as falsey", "false", BAD_REQUEST),
+            Triple("a top-level JSON null", "null", BAD_REQUEST),
+            // ------------------------------------------------------------------------------------
+            // The four top-level JSON STRINGS. These were the residual of QA Issue 1 and were PINNED
+            // as a divergence here until 2026-08-28, because the defect was in the SEAM rather than in
+            // the module: `wrap-json-body` decodes such a body to a `java.lang.String`
+            // (`src/metabase/server/middleware/json.clj:93-103`) and
+            // `metabase.compat.RingTypes.requestBody` forwarded a `String` :body as its RAW characters
+            // -- handing the module `str` without the quotes, and ZERO bytes for `""`, which is
+            // indistinguishable from a request with no body at all. `requestBody` now applies the
+            // middleware's OWN media-type test and re-encodes a `String` under
+            // `^application/(.+?\+)?json`, so these are ordinary equality rows like the rest of the
+            // family (PARITY.md 10.16, now CLOSED).
+            //
+            // The last two are the values most likely to be re-encoded WRONGLY rather than not at all:
+            // one carries every character the retained `pr-str` escapes -- and JSON and Clojure spell
+            // `"`, `\` and a tab identically, so the source text and the retained rendering coincide --
+            // and one carries a BMP character and an astral surrogate pair, which the host's encoder
+            // emits as itself rather than escaping.
+            // ------------------------------------------------------------------------------------
+            Triple("a top-level string", "\"str\"", BAD_REQUEST),
+            Triple("a top-level empty string, which Clojure reads as truthy", "\"\"", BAD_REQUEST),
+            Triple(
+                "a top-level string carrying quotes, a backslash and a tab",
+                "\"with \\\"quotes\\\" and \\\\ backslash and \\ttab\"",
+                BAD_REQUEST,
+            ),
+            Triple(
+                "a top-level string carrying non-ASCII and an astral character",
+                "\"unicode: h\\u00e9llo \\ud83d\\ude00\"",
+                BAD_REQUEST,
+            ),
         ).map { (label, body, expected) ->
             DynamicTest.dynamicTest(label) {
                 val normalized = Leg.entries.map { leg ->
@@ -3291,6 +3375,26 @@ class BookmarkDifferentialResponseTest {
             // pass a single-row assertion.
             retainedMessage = "value must be an integer greater than zero., received: ##-Inf",
             portedMessage = "value must be an integer greater than zero., received: \"-Infinity\"",
+        ),
+        DeviationCase(
+            label = "a non-finite body at the ROOT, the same seam one level out (QA Issue 1 / PARITY 10.14)",
+            body = "1e400",
+            // The EMPTY path, which is the assertion as much as the message is: at the root
+            // `specific-errors` is itself the one-element array of messages, so `specificError` reaches
+            // its leaf without descending. A leg that answered the by-path map instead would fail here
+            // on the shape before the message was ever compared.
+            path = emptyList(),
+            // The SAME seam as the two `item_id` rows above, one nesting level out, and it survives the
+            // root fix for the same reason: the retained handler is given the parsed `Double` infinity
+            // and `pr-str` spells it `##Inf`, while compat re-encodes that value with the host's own
+            // Cheshire, which writes a non-finite `Double` as the JSON STRING `"Infinity"`. So the
+            // module is handed `"Infinity"` -- a body byte-identical to one from a client that sent that
+            // string -- and renders it as the string it is. Nothing in the module can tell the two
+            // apart, which is why this is pinned rather than closed. Both values were measured: the
+            // retained one on a running instance with `-Dmb.bookmarks.impl=clojure`, the ported one by
+            // this case.
+            retainedMessage = "invalid type, received: ##Inf",
+            portedMessage = "invalid type, received: \"Infinity\"",
         ),
         DeviationCase(
             label = "a form-encoded body with NO `orderings` field -- the control, identical on both legs",

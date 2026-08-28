@@ -246,14 +246,25 @@ public object RingTypes {
      *   is of a type a Ring request cannot legally carry. Both are faults in the caller rather than
      *   in a client request, and both surface through `raise` when they happen during [dispatch].
      */
-    public fun toHostRequest(ringRequest: Any?): HostRequest =
-        HostRequest(
-            method = requestMethod(ringRequest),
-            pathInfo = requestPathInfo(ringRequest),
-            queryString = requestQueryString(ringRequest),
-            headers = requestHeaders(ringRequest),
-            body = requestBody(ringRequest),
+    public fun toHostRequest(ringRequest: Any?): HostRequest {
+        // The four reads happen in the order they always did -- method, path, query string, headers --
+        // so a request map with more than one fault still reports the same one first. The headers are
+        // then HANDED to [requestBody] rather than read again: the entity's treatment depends on the
+        // request's media type (see [requestBody]), and [requestHeaders] is this file's only header
+        // accessor, so reading the map a second time there would be a second normalisation to keep in
+        // step with the first.
+        val method = requestMethod(ringRequest)
+        val pathInfo = requestPathInfo(ringRequest)
+        val queryString = requestQueryString(ringRequest)
+        val headers = requestHeaders(ringRequest)
+        return HostRequest(
+            method = method,
+            pathInfo = pathInfo,
+            queryString = queryString,
+            headers = headers,
+            body = requestBody(ringRequest, headers),
         )
+    }
 
     /**
      * The request's HTTP method, upper-cased -- `GET`, `POST`, `PUT`, `DELETE`.
@@ -400,12 +411,12 @@ public object RingTypes {
      * unconditionally instead of null-checking on every route. The host's own stream is handed over
      * as it stands: not buffered, not copied, readable once, and closed by the host.
      *
-     * A `String` or `byte[]` body is accepted as well as an [InputStream], because a request map
-     * built by hand carries one: `ring.mock.request` and the differential parity harness both
-     * compose requests without a servlet container (AAP 0.10.2). Both are treated as the raw entity,
-     * byte for byte -- a `String` is the request's text, not a JSON value to be re-encoded -- and a
-     * string is decoded as UTF-8 explicitly rather than through the platform default, so the bytes a
-     * module parses do not depend on the host JVM's `file.encoding`.
+     * A `byte[]` body is accepted as well as an [InputStream], because a request map built by hand
+     * carries one: `ring.mock.request` and the differential parity harness both compose requests
+     * without a servlet container (AAP 0.10.2). It is the raw entity, byte for byte.
+     *
+     * A `String` body is accepted too, and it is the one shape whose treatment is NOT decided by its
+     * Kotlin type alone -- see the two sections below.
      *
      * ### The production shape is none of those: it is already-decoded Clojure data
      *
@@ -431,15 +442,56 @@ public object RingTypes {
      * validation contract; the module's Jackson configuration disables float-to-int coercion for
      * exactly this reason).
      *
+     * ### A `String` is ambiguous, so the media type decides -- exactly as the host decides it
+     *
+     * A `String` `:body` is the one value that can be either of two things, and its Kotlin type
+     * cannot tell them apart: the raw text of a hand-composed entity, or a document the host's
+     * middleware has already DECODED whose top level happens to be a JSON string. `parse-json-or-exc`
+     * is what draws that line, and it draws it on the media type: it replaces `:body` with the
+     * decoded value only when a body is present AND `(get headers "content-type")` matches
+     * `^application/(.+?\+)?json`, and otherwise leaves `:body` exactly as the container supplied it
+     * (`src/metabase/server/middleware/json.clj:93-103`, the condition at `:94-96`). So this seam
+     * applies the SAME test to the SAME value ([carriesJsonMediaType]):
+     *
+     *  - **JSON media type.** The `String` can only be a decoded document -- for every media type the
+     *    middleware decodes, the container's stream is gone -- so it is re-encoded like every other
+     *    decoded value and the module receives `"str"`, quotes included, as the JSON string it is.
+     *  - **Any other media type, or none.** The middleware decoded nothing, so on a real request
+     *    `:body` is still the container's [InputStream] and this arm is unreachable; on a hand-built
+     *    map it is the raw entity, and the raw bytes are forwarded. That is the affordance
+     *    `ring.mock.request`-style callers rely on, and it is what keeps the refused-media-type rows
+     *    of `backend/bookmarks/PARITY.md` 10.6 and the form-encoded body of 10.11 behaving as
+     *    measured.
+     *
+     * Mirroring the middleware's own discriminator -- the same pattern, applied with the same
+     * case sensitivity, to the same lower-cased header Ring hands over -- is what keeps ONE rule in
+     * two places rather than two rules. `re-find` is case-sensitive, so a `content-type` the
+     * middleware did not decode is one this seam does not re-encode, whatever its spelling: a client
+     * writing `Application/JSON` is decoded only because the container canonicalises that
+     * well-known field value before Ring builds the header map, and in that case the value this seam
+     * reads is already `application/json` too.
+     *
+     * ### What forwarding a decoded string raw would cost, measured
+     *
+     * This arm forwarded every `String` raw until 2026-08-28, and QA Issue 1 is what that produced.
+     * `PUT /api/bookmark/ordering` with the body `"str"` handed the module `str` -- three bytes, no
+     * quotes -- which is not parseable JSON, so the module could not read the submitted value and
+     * answered a `missing required key` for `orderings` where the retained implementation answers
+     * `{"specific-errors":["invalid type, received: \"str\""],"errors":{}}`. The empty JSON string
+     * `""` was worse than ambiguous: it arrived as ZERO bytes, indistinguishable from a request with
+     * no entity at all -- which must keep that absent-key answer (PARITY.md 10.11) -- so no module
+     * could have recovered the client's value from it. The information was destroyed here, before the
+     * module could see it, which is why the fix is here and not there (PARITY.md 10.16).
+     *
      * ### Why re-encoding is the last branch and not the first
      *
-     * The three JDK shapes above are recognised first because they are unambiguous entities. The
-     * re-encode is the catch-all instead of a test for `IPersistentMap` or `IPersistentVector`,
-     * because it must cover every value the host's decoder can produce -- a map, a vector, a
-     * `Long`, a `Double`, a `Boolean`, a `String` inside a collection -- and enumerating those here
-     * would mean re-deriving Cheshire's output types in a second place and being wrong when they
-     * change. A value the encoder genuinely cannot write raises with the diagnosis, so the
-     * unencodable case is reported rather than silently forwarded as an empty body.
+     * The two unambiguous JDK shapes above are recognised first because they are entities whatever
+     * the media type. The re-encode is the catch-all instead of a test for `IPersistentMap` or
+     * `IPersistentVector`, because it must cover every value the host's decoder can produce -- a map,
+     * a vector, a `Long`, a `Double`, a `Boolean` -- and enumerating those here would mean
+     * re-deriving Cheshire's output types in a second place and being wrong when they change. A value
+     * the encoder genuinely cannot write raises with the diagnosis, so the unencodable case is
+     * reported rather than silently forwarded as an empty body.
      *
      * `content-length` needs no attention on this path even though the byte count has changed: the
      * module's servlet adapter buffers the entity it is given and answers `Content-Length` from the
@@ -447,15 +499,62 @@ public object RingTypes {
      * (`backend/bookmarks/src/main/kotlin/metabase/bookmarks/servlet/HostServletRequest.kt`, the
      * `CONTENT_LENGTH_KEY` handling), so the length a framework reads is the length of the bytes it
      * can actually read.
+     *
+     * @param ringRequest the host's request map.
+     * @param headers the request's headers as [requestHeaders] normalised them -- handed in rather
+     *   than re-read, so the media-type test below sees exactly the values the module will see.
      */
-    private fun requestBody(ringRequest: Any?): InputStream =
+    private fun requestBody(ringRequest: Any?, headers: Map<String, List<String>>): InputStream =
         when (val raw = ringValue(ringRequest, bodyKeyword.value)) {
             null -> ByteArrayInputStream(EMPTY_BODY)
             is InputStream -> raw
             is ByteArray -> ByteArrayInputStream(raw)
-            is String -> ByteArrayInputStream(raw.toByteArray(Charsets.UTF_8))
+            // A decoded document whose top level is a JSON string, or a hand-composed raw entity. The
+            // media type is the only thing that tells them apart, and it is the host's own test.
+            is String ->
+                if (carriesJsonMediaType(headers)) {
+                    ByteArrayInputStream(reEncodedBody(raw))
+                } else {
+                    // Decoded as UTF-8 explicitly rather than through the platform default, so the
+                    // bytes a module parses do not depend on the host JVM's `file.encoding`.
+                    ByteArrayInputStream(raw.toByteArray(Charsets.UTF_8))
+                }
             else -> ByteArrayInputStream(reEncodedBody(raw))
         }
+
+    /**
+     * Whether the host's JSON middleware would have DECODED this request's body.
+     *
+     * The host's rule, reproduced rather than approximated: `parse-json-or-exc` reads
+     * `(get headers "content-type")` and keeps the body only if `re-find` finds
+     * `^application/(.+?\+)?json` in it (`src/metabase/server/middleware/json.clj:93-103`). Three
+     * details are deliberate, and each is a way the two could have drifted apart:
+     *
+     *  - **The header name is lower case.** Ring keys its header map by lower-cased names and
+     *    [requestHeaders] normalises again unconditionally, so the literal here is the only spelling
+     *    that can match -- the same one the middleware writes.
+     *  - **The match is `containsMatchIn`, not `matches`.** `re-find` succeeds on a partial match, and
+     *    the pattern is anchored at the start of the input by its own `^` rather than by the call, so
+     *    `application/json; charset=utf-8` matches and `text/application/json` does not. Java's `^`
+     *    without `MULTILINE` matches at input start only, which is what makes those two the same
+     *    statement.
+     *  - **Case sensitivity is inherited, not chosen.** `re-find` is case-sensitive and this pattern
+     *    carries no `CASE_INSENSITIVE` flag, so a media type the middleware declines is one this test
+     *    declines. Widening it here would re-encode a body the middleware left as a stream -- which
+     *    cannot happen, since a stream never reaches the `String` arm -- or, on a hand-composed map,
+     *    re-encode an entity whose caller meant it raw.
+     *
+     * The FIRST value is the one tested, because that is the one the middleware sees: Ring's adapters
+     * carry one string per header name, joining a repeated name into that single comma-separated
+     * value, and [requestHeaders] preserves it as the first element.
+     *
+     * @param headers the request's headers, already lower-cased and normalised.
+     * @return `true` when the host would have replaced `:body` with decoded data for this request.
+     */
+    private fun carriesJsonMediaType(headers: Map<String, List<String>>): Boolean {
+        val contentType = headers[HEADER_CONTENT_TYPE]?.firstOrNull() ?: return false
+        return JSON_MEDIA_TYPE_PATTERN.containsMatchIn(contentType)
+    }
 
     /**
      * Re-encodes an already-decoded request body to the JSON bytes a module can parse.
@@ -470,7 +569,9 @@ public object RingTypes {
      * Both failure modes name the value and the encoder, because a request that cannot be re-encoded
      * is a fault at the seam and the reader needs to know which half to look at.
      *
-     * @param decoded the non-null, non-JDK-shaped `:body` value the host's middleware installed.
+     * @param decoded the non-null `:body` value the host's middleware installed: any value its
+     *   decoder produced that is not an entity in its own right, plus the `String` whose media type
+     *   proves it was decoded ([carriesJsonMediaType]).
      * @return the entity as UTF-8 JSON bytes.
      * @throws IllegalArgumentException if the host's encoder cannot write the value, or returns
      *   something other than a string. Raised rather than logged, and it reaches the client through
@@ -1509,6 +1610,28 @@ public object RingTypes {
 
     /** Shared empty body for a request that carries no entity. Zero-length, so sharing is safe. */
     private val EMPTY_BODY = ByteArray(0)
+
+    /**
+     * The request header whose value decides how a `String` `:body` is treated.
+     *
+     * Lower case because that is how Ring keys its header map and how the host's own middleware spells
+     * the lookup -- `(get headers "content-type")`,
+     * `src/metabase/server/middleware/json.clj:94-96`.
+     */
+    private const val HEADER_CONTENT_TYPE = "content-type"
+
+    /**
+     * The host's JSON media-type test, character for character.
+     *
+     * Copied from `parse-json-or-exc`'s `#"^application/(.+?\+)?json"`
+     * (`src/metabase/server/middleware/json.clj:94-96`) rather than restated, because [requestBody]
+     * and that function have to agree about which bodies the host decoded: one rule, applied in two
+     * places, is the only arrangement in which they cannot drift. Kotlin's [Regex] compiles the same
+     * `java.util.regex` syntax Clojure's `re-find` uses, so `containsMatchIn` and `re-find` are the
+     * same statement about the same pattern -- including its case sensitivity, which is load-bearing
+     * (see [carriesJsonMediaType]).
+     */
+    private val JSON_MEDIA_TYPE_PATTERN = Regex("^application/(.+?\\+)?json")
 
     /** The host namespace holding the JSON encoder this file borrows. Not a type name. */
     private const val JSON_NAMESPACE = "metabase.util.json"

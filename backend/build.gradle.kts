@@ -2289,6 +2289,25 @@ subprojects {
             }
         }
 
+        // A per-project temporary directory, so nothing a test JVM writes — or reclaims — reaches
+        // the host's shared one. Two independent reasons, both of them concrete:
+        //
+        //  - `ModuleClassLoader` takes a 26 MB private copy of the module artifact before it loads
+        //    from it (the TOCTOU fix for QA finding S7-1), and `locateModuleArtifact` is driven for
+        //    real by `ModulePackagingTest`, `BookmarkConcurrentCreateTest` and `BookmarksUnionQueryTest`.
+        //    With the platform default those copies land in the host's temporary directory, which on a
+        //    shared build host belongs to everyone.
+        //  - the same class now sweeps stale copies of its own on first use (QA finding Issue 3), and a
+        //    test run must not be able to reclaim a file it did not create. The sweep is careful — an
+        //    age threshold plus a live-holder probe — but "careful about someone else's directory" is a
+        //    weaker property than "confined to its own", and this is what makes it the latter.
+        //
+        // The directory is created eagerly because the JVM does not create `java.io.tmpdir` and every
+        // `Files.createTempFile` in the run would otherwise fail.
+        val testTemporaryDirectory = layout.buildDirectory.dir("tmp/test-jvm").get().asFile
+        doFirst { testTemporaryDirectory.mkdirs() }
+        systemProperty("java.io.tmpdir", testTemporaryDirectory.absolutePath)
+
         testLogging {
             events("failed", "skipped")
             exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL

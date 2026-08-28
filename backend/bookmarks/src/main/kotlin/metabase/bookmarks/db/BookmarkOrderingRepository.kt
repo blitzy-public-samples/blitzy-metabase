@@ -474,6 +474,16 @@ private val orderingInsertColumns: List<OrderingInsertColumn> = listOf(
  * an empty ordering produces none. A second statement appears only above 15,000 elements — far beyond any ordering a
  * client can produce from a bookmark list — and even then the work stays bounded at
  * `ceil(n / 15000)` statements rather than growing per row.
+ *
+ * **Above 16,383 elements the chunking becomes observable, as a deviation recorded rather than
+ * removed.** The retained single `INSERT` crosses the 65,535-parameter ceiling at 16,384 rows and the
+ * driver refuses it — measured on PostgreSQL as a sanitized 500 with no rows committed, against this
+ * implementation's 204 with all 16,384 rows committed, while 16,383 is 204 on both legs. That is QA
+ * Issue 2, accepted deliberately: capping the list would break a working path to reproduce a driver
+ * failure at a size the AAP never specifies. `backend/bookmarks/PARITY.md` §10.17 carries the measured
+ * bracket and the reasoning, including why AAP §0.7.2's two-separately-committed-transactions contract
+ * is untouched by chunking — every chunk runs inside the second transaction, so the number of commits
+ * does not change.
  */
 internal const val ORDERING_INSERT_MAX_ROWS_PER_STATEMENT: Int = 15_000
 

@@ -98,15 +98,50 @@ import jakarta.validation.constraints.NotNull
  * | `{"orderings":[],"bogus":1}` | **204** — an unknown top-level key is tolerated |
  * | `{"orderings":[{"type":"card","item_id":7,"extra":"x"}]}` | **204** — an unknown element key too |
  * | `{"orderings":[{"type":"card","item_id":"7"}]}` | **204** — a stringified `item_id` is coerced |
- * | `[]` | 400, `{"specific-errors": ["invalid type, received: []"], "errors": {}}` |
+ * | `[]` | 400, ROOT envelope: `{"specific-errors": ["invalid type, received: []"], "errors": {}}` |
+ * | `[{"type":"card","item_id":1}]` | 400, root envelope, `received: [{:type "card", :item_id 1}]` |
+ * | `42` · `0` · `true` | 400, root envelope, `received:` carrying each verbatim |
+ * | `"str"` · `""` | 400, root envelope retained-side; **not reproduced** — PARITY.md §10.16 |
+ * | `null` · `false` | 400, the SAME envelope as `{}` — an absent `orderings` key |
  *
  * Two consequences for this class, both verified rather than assumed. First, the three tolerances
  * are already the behaviour of a Kotlin-module `ObjectMapper` binding this class — an unknown key
  * at either level is ignored and `"7"` and `7.0` both arrive as `7` — so **no**
  * `@JsonIgnoreProperties` and no coercion configuration is added here; adding either would imply
- * the default was wrong. Second, the top-level-array and wrong-JSON-type rows are binding failures
- * rather than validation failures, so they reach the `HttpMessageNotReadableException` arm of the
- * exception handler, which is why that arm exists.
+ * the default was wrong. Second, the top-level-non-object and wrong-JSON-type rows are binding
+ * failures rather than validation failures, so they reach the `HttpMessageNotReadableException` arm of
+ * the exception handler, which is why that arm exists.
+ *
+ * ## A top-level non-object body is refused at the ROOT, and `false` is not one of them
+ *
+ * The last four rows above are the whole of a rule that is easy to get half right, and it was half
+ * right until QA Issue 1: a body that decodes successfully and is **not a JSON object** cannot bind to
+ * this class at all, and the retained schema refuses it *as a whole* rather than reporting anything
+ * about `orderings`. So `specific-errors` is a top-level JSON **array** of message strings and `errors`
+ * is `{}` — a different JSON type at both keys from every other row in the table, which AAP §0.10.2
+ * compares by direct equality. `web/BookmarkExceptionHandler.BookmarkValidationErrors.rootRefusalOf`
+ * owns that answer and `BookmarkSpecificErrors` owns the two shapes; this class contributes nothing to
+ * it beyond being the type the body failed to bind to, and needs no constraint and no annotation for
+ * it.
+ *
+ * **JSON `null` and JSON `false` are deliberately NOT in that rule**, and the reason is a Clojure
+ * truthiness detail nobody rediscovers by reading Kotlin. The retained body arm is
+ * `(let [params (or params {})] …)` (`src/metabase/api/macros.clj:399-425`), and `false` is falsey in
+ * Clojure — so a `false` body becomes `{}` and answers `missing required key, received: nil`, exactly
+ * as `{}` does. `0` and `""` are **truthy** in Clojure and answer the root envelope. Measured on the
+ * retained leg for all four; measured on BOTH legs and equal for `null`, `false` and `0`. A fix that
+ * treated every non-object body as a root refusal would have broken the two that must not change,
+ * which is why they are asserted as controls in `BookmarkControllerTest` and as differential rows.
+ *
+ * **The empty string is the one row of that table whose two legs are not equal, and the reason is
+ * outside this module.** A top-level JSON string is decoded by `wrap-json-body` before the route map,
+ * and `metabase.compat.RingTypes.requestBody` forwards a decoded `String` as its RAW characters rather
+ * than re-encoding it — so `"str"` arrives as unparseable `str` and `""` arrives as zero bytes,
+ * indistinguishable from a request with no body. The retained root envelope is therefore unreachable
+ * for both, and `backend/bookmarks/PARITY.md` §10.16 records the measurement, the one-line fix in
+ * `clojure-compat` and the two differential cases that pin both legs until it lands. A top-level
+ * `1e400` diverges by the same seam's re-encode, which spells a non-finite double as the JSON string
+ * `"Infinity"`; that one is PARITY.md §10.14's third row.
  *
  * **Absent and explicitly null are two different answers, and both are now reproduced.** The retained
  * implementation renders `missing required key` for an absent key and `invalid type` for one sent as

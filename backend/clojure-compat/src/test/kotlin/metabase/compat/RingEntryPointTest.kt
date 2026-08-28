@@ -1078,6 +1078,257 @@ class RingEntryPointTest {
         )
     }
 
+    /**
+     * The decoded body whose top level is a JSON STRING -- the shape that made QA Issue 1 residual.
+     *
+     * `wrap-json-body` installs a `java.lang.String` as `:body` for such a request, and a `String`
+     * is the one `:body` value whose Kotlin type does not say what it is: it is either a decoded
+     * document or the raw text of a hand-composed entity. Until 2026-08-28 the seam forwarded every
+     * `String` raw, so `PUT /api/bookmark/ordering` with the body `"str"` handed the module `str` --
+     * three bytes, unparseable as JSON -- and `""` handed it ZERO bytes, indistinguishable from a
+     * request with no entity at all. The module then answered `missing required key` for `orderings`
+     * where the retained implementation answers
+     * `{"specific-errors":["invalid type, received: \"str\""],"errors":{}}`
+     * (`backend/bookmarks/PARITY.md` 10.16).
+     *
+     * Each value below is built with the host's OWN decoder from the JSON text a client would send,
+     * so what crosses the seam is what the middleware produces rather than what this test believes it
+     * produces, and the expected entity was measured against the host's own encoder
+     * (`cheshire/generate-string` through `src/metabase/util/json.clj:64-69`): `"` and `\` and a tab
+     * are escaped, and non-ASCII -- including an astral pair -- is emitted as itself.
+     */
+    @TestFactory
+    @DisplayName("Conversion: a decoded top-level JSON string is re-encoded, quotes and escapes included")
+    fun aDecodedTopLevelStringBodyIsReEncodedUnderAJsonMediaType(): List<DynamicNode> =
+        listOf(
+            Triple("a plain string", "\"str\"", "\"str\""),
+            // Two bytes, not zero: the empty JSON string must stay distinguishable from a bodiless
+            // request, which is what the absent-key answer of PARITY.md 10.11 depends on.
+            Triple("the empty string", "\"\"", "\"\""),
+            Triple(
+                "a string carrying quotes, a backslash and a tab",
+                "\"with \\\"quotes\\\" and \\\\ backslash and \\ttab\"",
+                "\"with \\\"quotes\\\" and \\\\ backslash and \\ttab\"",
+            ),
+            Triple(
+                "a string carrying non-ASCII and an astral character",
+                "\"unicode: h\\u00e9llo \\ud83d\\ude00\"",
+                "\"unicode: h\u00E9llo \uD83D\uDE00\"",
+            ),
+        ).map { (label, clientJson, expectedEntity) ->
+            DynamicTest.dynamicTest(label) {
+                val decoded = ClojureRuntime.fn(JSON_NS, JSON_DECODE_KW).invoke(clientJson)
+                assertTrue(
+                    decoded is String,
+                    "The host's decoder must produce a java.lang.String for $label; it produced " +
+                        "${decoded?.javaClass?.name ?: "nil"}, so the rest of this case would not be " +
+                        "testing the production shape"
+                )
+
+                installModuleArtifact(BookmarkModuleProvider::class.java)
+                val recorder = recorderFor(BookmarkModuleProvider::class.java)
+
+                dispatch(
+                    mountedBehindTheRouteMap(),
+                    ringRequest(
+                        method = "put",
+                        pathBelowApi = "$BOOKMARK_PREFIX/ordering",
+                        extras = mapOf(
+                            RING_HEADERS to clojureHeaders(mapOf(CONTENT_TYPE_HEADER to JSON_CONTENT_TYPE)),
+                            RING_BODY to decoded,
+                        )
+                    )
+                ).assertRespondedOnce()
+
+                val received = assertNotNull(recorder.lastRequest, "The module was never called for $label")
+                assertEquals(
+                    expectedEntity,
+                    received.body,
+                    "$label reached the module as \"${received.body}\". A `String` :body under a JSON " +
+                        "media type has already been DECODED by the host " +
+                        "(src/metabase/server/middleware/json.clj:93-103), so it must be re-encoded as the " +
+                        "JSON value it is; forwarding its raw characters strips the quotes and destroys the " +
+                        "client's value before the module can see it (QA Issue 1, PARITY.md 10.16)."
+                )
+                // And the entity round-trips: whatever text the encoder chose must decode back to the
+                // value the middleware installed, which is the property the module actually depends on.
+                assertEquals(
+                    decoded,
+                    ClojureRuntime.fn(JSON_NS, JSON_DECODE_KW).invoke(received.body),
+                    "$label did not decode back to the value the host's middleware installed"
+                )
+            }
+        }
+
+    /**
+     * The other half of the same rule: a `String` `:body` under a media type the host would NOT have
+     * decoded is still forwarded as the raw entity.
+     *
+     * This is the affordance the arm exists for -- a request map composed by hand, where a `String`
+     * is the request's text and nothing has decoded anything. It is reachable only there: on a real
+     * request `parse-json-or-exc` replaces `:body` only when the `content-type` matches
+     * `^application/(.+?\+)?json`, so for every other media type `:body` is still the container's
+     * `InputStream` and this arm is never entered
+     * (`src/metabase/server/middleware/json.clj:93-103`). Keeping it is what leaves the refused-media-type
+     * rows of `backend/bookmarks/PARITY.md` 10.6 and the form-encoded body of 10.11 behaving as they
+     * were measured.
+     *
+     * The last two rows are the case-sensitivity control, and they are the reason the seam copies the
+     * host's pattern instead of writing a friendlier one: `re-find` is case-sensitive, so
+     * `Application/Vnd.Api+Json` is a media type the host does NOT decode -- and a seam that
+     * case-folded would re-encode an entity whose caller meant it raw. The same type spelled in lower
+     * case IS decoded, which is what the pattern's `(.+?\+)?` group is for, and it is a row of
+     * [everyMediaTypeTheHostDecodesReEncodesAStringBody].
+     */
+    @TestFactory
+    @DisplayName("Conversion: a String body under a non-JSON media type is still the raw entity")
+    fun aStringBodyOutsideTheJsonMediaTypeIsForwardedRaw(): List<DynamicNode> =
+        listOf(
+            "text/plain" to "text/plain",
+            "the form-encoded type of PARITY.md 10.11" to "application/x-www-form-urlencoded",
+            "a JSON type spelled in mixed case, which the host does not decode" to "Application/Vnd.Api+Json",
+            "a JSON type spelled in upper case, which the host does not decode" to "APPLICATION/VND.API+JSON",
+        ).map { (label, contentType) ->
+            DynamicTest.dynamicTest(label) {
+                installModuleArtifact(BookmarkModuleProvider::class.java)
+                val recorder = recorderFor(BookmarkModuleProvider::class.java)
+
+                dispatch(
+                    mountedBehindTheRouteMap(),
+                    ringRequest(
+                        method = "put",
+                        pathBelowApi = "$BOOKMARK_PREFIX/ordering",
+                        extras = mapOf(
+                            RING_HEADERS to clojureHeaders(mapOf(CONTENT_TYPE_HEADER to contentType)),
+                            RING_BODY to RAW_STRING_ENTITY,
+                        )
+                    )
+                ).assertRespondedOnce()
+
+                val received = assertNotNull(recorder.lastRequest, "The module was never called for $label")
+                assertEquals(
+                    RAW_STRING_ENTITY,
+                    received.body,
+                    "$label reached the module as \"${received.body}\" rather than as its raw text. The " +
+                        "host decodes a body only for a `content-type` matching " +
+                        "^application/(.+?\\+)?json, so under any other media type a `String` :body is a " +
+                        "RAW entity and re-encoding it would add quotes the caller never wrote."
+                )
+            }
+        }
+
+    /**
+     * Every media type the host's pattern admits, asserted to re-encode -- not just `application/json`.
+     *
+     * `^application/(.+?\+)?json` is matched with `re-find`, so it admits a parameterised type and any
+     * structured `+json` suffix, and it is anchored by its own `^` rather than by the call
+     * (`src/metabase/server/middleware/json.clj:94-96`). Each row here is a media type for which the
+     * host WOULD have decoded the body, so for each one a `String` `:body` can only be a decoded
+     * document and must be re-encoded. The lower-case `application/vnd.api+json` row is the pair of
+     * the mixed-case row in [aStringBodyOutsideTheJsonMediaTypeIsForwardedRaw]: one type, two
+     * spellings, two answers, because the host's own test is case-sensitive.
+     */
+    @TestFactory
+    @DisplayName("Conversion: every media type the host decodes re-encodes a String body")
+    fun everyMediaTypeTheHostDecodesReEncodesAStringBody(): List<DynamicNode> =
+        listOf(
+            JSON_CONTENT_TYPE_PLAIN,
+            JSON_CONTENT_TYPE,
+            "application/vnd.api+json",
+            "application/ld+json",
+        ).map { contentType ->
+            DynamicTest.dynamicTest(contentType) {
+                installModuleArtifact(BookmarkModuleProvider::class.java)
+                val recorder = recorderFor(BookmarkModuleProvider::class.java)
+
+                dispatch(
+                    mountedBehindTheRouteMap(),
+                    ringRequest(
+                        method = "put",
+                        pathBelowApi = "$BOOKMARK_PREFIX/ordering",
+                        extras = mapOf(
+                            RING_HEADERS to clojureHeaders(mapOf(CONTENT_TYPE_HEADER to contentType)),
+                            RING_BODY to RAW_STRING_ENTITY,
+                        )
+                    )
+                ).assertRespondedOnce()
+
+                assertEquals(
+                    "\"$RAW_STRING_ENTITY\"",
+                    assertNotNull(recorder.lastRequest, "The module was never called for $contentType").body,
+                    "Under $contentType the host decodes the body, so a `String` :body is a decoded JSON " +
+                        "string and must reach the module quoted. The seam's media-type test must admit " +
+                        "exactly what ^application/(.+?\\+)?json admits -- a parameterised type and any " +
+                        "structured +json suffix included."
+                )
+            }
+        }
+
+    @Test
+    @DisplayName("Conversion: a String body with no content-type header at all is the raw entity")
+    fun aStringBodyWithNoContentTypeIsForwardedRaw() {
+        // The absent-header case, held apart from the factory above because it exercises a different
+        // branch: the header map has no `content-type` key at all, rather than one the pattern
+        // refuses. `parse-json-or-exc`'s `some->>` short-circuits on the nil, so the host decodes
+        // nothing (src/metabase/server/middleware/json.clj:94-96) and neither does the seam.
+        installModuleArtifact(BookmarkModuleProvider::class.java)
+        val recorder = recorderFor(BookmarkModuleProvider::class.java)
+
+        dispatch(
+            mountedBehindTheRouteMap(),
+            ringRequest(
+                method = "put",
+                pathBelowApi = "$BOOKMARK_PREFIX/ordering",
+                extras = mapOf(RING_BODY to RAW_STRING_ENTITY)
+            )
+        ).assertRespondedOnce()
+
+        assertEquals(
+            RAW_STRING_ENTITY,
+            assertNotNull(recorder.lastRequest, "The module was never called").body,
+            "With no content-type the host decoded nothing, so the `String` :body is the raw entity"
+        )
+    }
+
+    @TestFactory
+    @DisplayName("Conversion: a stream or a byte[] body is the raw entity whatever the media type")
+    fun anEntityBodyIsUnaffectedByTheMediaType(): List<DynamicNode> =
+        listOf(
+            // A stream under a JSON media type is the shape a container hands over when nothing
+            // decoded the body -- and the media-type test must not touch it. A byte[] is the
+            // hand-composed equivalent. Both are entities in their own right at every media type,
+            // which is why the media type is consulted for the `String` arm only.
+            Triple("a stream under a JSON media type", true, JSON_CONTENT_TYPE),
+            Triple("a stream under a non-JSON media type", true, "text/plain"),
+            Triple("a byte[] under a JSON media type", false, JSON_CONTENT_TYPE),
+            Triple("a byte[] under a non-JSON media type", false, "text/plain"),
+        ).map { (label, asStream, contentType) ->
+            DynamicTest.dynamicTest(label) {
+                installModuleArtifact(BookmarkModuleProvider::class.java)
+                val recorder = recorderFor(BookmarkModuleProvider::class.java)
+                val bytes = ORDERING_REQUEST_BODY.toByteArray(StandardCharsets.UTF_8)
+
+                dispatch(
+                    mountedBehindTheRouteMap(),
+                    ringRequest(
+                        method = "put",
+                        pathBelowApi = "$BOOKMARK_PREFIX/ordering",
+                        extras = mapOf(
+                            RING_HEADERS to clojureHeaders(mapOf(CONTENT_TYPE_HEADER to contentType)),
+                            RING_BODY to if (asStream) ByteArrayInputStream(bytes) else bytes,
+                        )
+                    )
+                ).assertRespondedOnce()
+
+                assertEquals(
+                    ORDERING_REQUEST_BODY,
+                    assertNotNull(recorder.lastRequest, "The module was never called for $label").body,
+                    "$label must reach the module byte for byte: an InputStream and a byte[] are entities " +
+                        "whatever the media type, and only the ambiguous `String` arm consults it."
+                )
+            }
+        }
+
     @Test
     @DisplayName("Conversion: a response becomes a Ring :status/:headers/:body map, and the module owns all three")
     fun aResponseBecomesARingMap() {
@@ -4099,6 +4350,16 @@ class RingEntryPointTest {
         /** Request detail that must cross the seam unchanged. */
         const val QUERY_STRING = "unused=1&other=two%20words"
         const val ORDERING_REQUEST_BODY = """{"orderings":[{"type":"card","item_id":42}]}"""
+
+        /**
+         * A `String` `:body` whose two readings are told apart by the media type alone.
+         *
+         * Under a media type the host decodes it can only be a decoded JSON string, so the module must
+         * receive it QUOTED; under any other it is a hand-composed raw entity and must reach the module
+         * exactly as it stands. Deliberately not valid JSON on its own, so a case that asserts the raw
+         * form cannot pass by coincidence with one that asserts the re-encoded form.
+         */
+        const val RAW_STRING_ENTITY = "str"
 
         /** A response entity, so the byte-exactness of the body can be asserted. */
         val LIST_BODY: ByteArray =

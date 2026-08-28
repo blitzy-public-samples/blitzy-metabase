@@ -558,7 +558,7 @@ asserted while the key set is.
 because a method nothing runs is a paragraph.
 
 `backend/module-verification/src/test/kotlin/metabase/verification/BookmarkDifferentialResponseTest.kt`
-— **163 JUnit cases**, in `:module-verification:test`. It is hosted there and not in `:bookmarks:test`
+— **183 JUnit cases**, in `:module-verification:test`. It is hosted there and not in `:bookmarks:test`
 for the reason that module exists: its test runtime classpath is the retained-Clojure classpath plus
 `clojure-compat` plus the **shaded** module jar, and deliberately not the bookmarks main output. That
 is the only classpath on which the retained implementation and the artifact the pilot actually ships
@@ -605,7 +605,7 @@ and recording only `respond` would have made the retained leg look unreached on 
 | `GET /api/bookmark` | 10 | empty; all five targets fully ordered; ordered and unordered rows interleaved (asserted as an engine-neutral subsequence, ascending `ordering` then descending `created_at`); optional projections present and absent; archived items of every type excluded; no session; and the four `Accept` values of §10.6's negotiation row |
 | `POST /{model}/{id}` | 35 | success and duplicate for all five targets; absent target (404) and denied target (403) for all five; the eight route-parameter paths of §10.8, which **both** legs must decline; the two ids the route pattern admits and no row holds (§10.8, 400 and 404); no session; and the same four `Accept` values, the `POST` case additionally asserting per leg which rows the caller ends up owning, because a 406 raised *after* the handler returns leaves the row committed |
 | `DELETE /{model}/{id}` | 27 | an existing bookmark for all five targets, each with a follow-up `GET`; a non-existent one for all five (204 either way, no permission check on this path — AAP §0.9.3 C-7); the same eight route-parameter declines and the same two admitted ids (400 and 204); no session; the four `Accept` values; and two of the four 204 `Content-Type` rows of §10.6 |
-| `PUT /ordering` | 43 | a valid ordering and a replacement, each followed by a `GET` that asserts the order just written; **eighteen** validation and coercion bodies, every one now asserted as full-response **equality** — the seven `PUT`-body rows §10.6 tabulates as measured-identical (its six-row table plus the closed `item_id: 1.5` row), the ten §10.3 to §10.5 closed on 2026-08-26, and an empty `orderings` array; the one remaining divergence of §10.11, pinned to the two bodies each side is measured as producing; the sixteen request-media-type rows of §10.6 (six refused bodiless, six refused carrying a body, four admitted); the four `Accept` values; two of the four 204 `Content-Type` rows; and no session |
+| `PUT /ordering` | 63 | a valid ordering and a replacement, each followed by a `GET` that asserts the order just written; **eighteen** validation and coercion bodies, every one now asserted as full-response **equality** — the seven `PUT`-body rows §10.6 tabulates as measured-identical (its six-row table plus the closed `item_id: 1.5` row), the ten §10.3 to §10.5 closed on 2026-08-26, and an empty `orderings` array; the **nineteen** top-level non-object bodies of §10.15 and §10.16, added 2026-08-28 for QA Issue 1 and also asserted as equality — seventeen that diverged before it and the two, JSON `null` and JSON `false`, that must **not** change and are the controls for it, the four top-level JSON **strings** among them having moved here from a pinned factory once the seam fix of §10.16 closed them; the divergences of §10.11 and §10.14, pinned to the bodies each side is measured as producing, §10.14 having gained its root row from the same finding; the sixteen request-media-type rows of §10.6 (six refused bodiless, six refused carrying a body, four admitted); the four `Accept` values; two of the four 204 `Content-Type` rows; and no session |
 | Fall-through | 8 | an unknown sub-path, an over-long path, `GET` on `/ordering`, `PUT` on a target, `PATCH`, `HEAD`, `TRACE` and the host-intercepted `OPTIONS`. Both legs must **decline** so the host's `not-found-handler` answers: no Kotlin-invented 404, no 405, and no `TRACE` echo |
 | Scope enforcement | 5 | a restricted-scope token on a route parameter the regex refuses, on `POST` and on `DELETE` — the two rows §10.9 records, now **identical on both legs** because the guard reads the patterns the module publishes; plus the three rows that bounded them, also identical: a matched operation refused for scope on both, a path outside the guard's grammar declined on both, and the `::unrestricted` sentinel every session and unscoped JWT carries passing both through |
 | `PUT /ordering` — JSON nesting depth | 5 | added 2026-08-27 for QA P5-2: an ignored field nested 499, 500 and 999 deep, 999 deep beside an invalid entry, and one body past the host's own ceiling, which must escape **both** legs as the same `StreamConstraintsException` with neither leaf entered. 500 and 999 are the two the module answered 400 and a sanitized 500 on before the fix |
@@ -671,32 +671,65 @@ in §11.
 ## 10. Accepted deviations from retained behaviour
 
 **These are not rows in the 36 either, and they are not obligations like §9's — they are the places
-where the Kotlin implementation is knowingly *not* identical to the retained one.** **Five** remain
-after this checkpoint, and **none is open**: four accepted and on the wire — §10.2, four English
-strings where the retained stack localizes; §10.11, a form-encoded `PUT /ordering` body; §10.12, the
-lost duplicate-create race, which is a deliberate correction *towards* the AAP's stated contract and
-away from what the retained leg does; and §10.14, a non-finite numeric `item_id`, which was *found* at
-the 2026-08-27 checkpoint while QA P5-1 was being closed rather than closed with it — and one accepted
-and not on the wire, §10.7.
-**There is no open entry in this section.**
+where the Kotlin implementation is knowingly *not* identical to the retained one.** **Six** remain
+after this checkpoint: five on the wire — §10.2, four English strings where the retained stack
+localizes; §10.11, a form-encoded `PUT /ordering` body; §10.12, the lost duplicate-create race, which
+is a deliberate correction *towards* the AAP's stated contract and away from what the retained leg
+does; §10.14, a non-finite numeric `item_id`, which was *found* at the 2026-08-27 checkpoint while QA
+P5-1 was being closed rather than closed with it; and §10.17, an ordering list of 16,384 or more
+distinct orderings, which is a second deliberate correction away from a retained failure — and one
+not on the wire, §10.7.
+**No entry in this section is open.** Every one of the six is a divergence that was measured, weighed
+and ACCEPTED, and each says on its own face why closing it would cost more than it buys; none is
+waiting on work.
 
-Five entries are kept as closed records rather than deleted, which is this section's convention:
-§10.3, §10.4 and §10.5, closed on 2026-08-26 by QA finding F4-3 and now asserted as full-response
+**This section has made that claim before and been wrong, so it says what changed rather than merely
+repeating it.** The 2026-08-27 text read
+*"Five remain … and none is open"* while a top-level non-object `PUT /ordering` body was answering a
+materially different 400 envelope on the two legs — the divergence QA raised as Issue 1 (MEDIUM,
+blocking) on 2026-08-28. It was not recorded because nothing had measured it: the differential suite's
+`PUT /ordering` body table carried wrong-type bodies *inside* the envelope and none whose top level was
+not an object, and `web/dto/ReorderRequest`'s own documented table asserted the right answer for `[]`
+that the implementation never produced. §10.15 closed the fourteen shapes the module owned and, in
+doing so, found four it did not — the top-level JSON **strings**, whose cause was in
+`backend/clojure-compat`'s Ring conversion rather than in this module — and recorded them here as the
+one genuinely OPEN entry this section has ever carried, §10.16. Both halves are now closed and both
+are kept as closed records. The miss is stated because a record that quietly acquires the entry it
+should have had is worth less than one that says where its coverage ended.
+
+**Eight** entries are kept as closed records rather than deleted, which is this section's convention —
+§10.3, §10.4, §10.5, §10.8, §10.9, §10.13, §10.15 and §10.16, every heading in this section that reads
+CLOSED. Each is kept for its own reason: §10.3, §10.4 and §10.5, closed on 2026-08-26 by QA finding
+F4-3 and now asserted as full-response
 equality (the reader who finds the old messages in `git log`, in a source comment, or in a stale
 review note needs to see that they were measured, fixed and re-measured rather than quietly
 reinterpreted); §10.8, because the retained behaviour it documents is counter-intuitive and because
-§9 and §10.6 previously described it wrongly; and §10.9, because the fix that closed it changed a
+§9 and §10.6 previously described it wrongly; §10.9, because the fix that closed it changed a
 published, compat-owned grammar, and a later module author publishing an operation needs the reason it
-has the shape it has.
+has the shape it has; §10.13, because it closed two findings at once — QA Issues 6 and 7 — and because
+the cascade it de-duplicated is declared in a place a later reader will not think to check; §10.15,
+because the shape it closed is the one shape of the validation body
+whose `specific-errors` value is not a map, and because two of its inputs — JSON `null` and JSON
+`false` — must **not** take that shape for a reason no Kotlin reader will rediscover; and §10.16,
+because it is the only entry whose fix is in `backend/clojure-compat` rather than in this module, and
+because the arm it changed is the seam's one media-type-dependent decision — a reader who deletes that
+discrimination reintroduces QA Issue 1 for four bodies and changes the raw-entity affordance for
+everything else.
+
+The count read *"Six"* here until 2026-08-28 and named six of the seven CLOSED headings that then
+existed, omitting §10.13. It is stated as the number of CLOSED headings rather than as a prose list so
+the two cannot drift again: **six live entries above, eight closed records, and no open entry.**
 
 **The letters are stable identifiers, not a sequence.** A closed entry keeps the letter it was
-recorded under, so the live ones read A (§10.2), E (§10.7), F (§10.11), G (§10.12) and H (§10.14) with B, C and D
-retired to §10.3, §10.4 and §10.5. Renumbering would break every citation in the Kotlin sources and in the review
+recorded under, so the live ones read A (§10.2), E (§10.7), F (§10.11), G (§10.12), H (§10.14) and
+J (§10.17), with B, C and D retired to §10.3, §10.4 and §10.5 and **I** retired to §10.16 the same
+way. Renumbering would break every citation in the Kotlin sources and in the review
 notes that point at them, which is the opposite of what a record is for. **§10.10 is deliberately
 unused** for the same reason: the number `10.11` was already cited by
 `BookmarkDifferentialResponseTest` — in five places, one of them a test display name — before the
 section was written, and a gap costs a reader one sentence where churning five citations costs a
-re-run of the evidence.
+re-run of the evidence. §10.15 carries no letter because it is closed and was never live, and no
+letter is issued after J: the next live deviation takes K rather than reusing I.
 
 Each is recorded here because AAP §0.2.4 freezes the wire format, so a divergence that is neither fixed nor written down is
 a silent redesign; and because the resolution the code review offered for the localization item was
@@ -1576,6 +1609,17 @@ legs do not agree on, and it is a *diagnostic clause*, not a status or an envelo
 | --- | --- | --- | --- |
 | `{"orderings":[{"type":"card","item_id":1e400}]}` | 400, `… received: ##Inf` | 400, `… received: "Infinity"` | status, both top-level keys, the whole `errors` map, `Content-Type` — everything except the `specific-errors` clause |
 | `{"orderings":[{"type":"card","item_id":-1e400}]}` | 400, `… received: ##-Inf` | 400, `… received: "-Infinity"` | as above |
+| `1e400` — the same value as the **whole body** (added 2026-08-28) | 400, `{"specific-errors":["invalid type, received: ##Inf"],"errors":{}}` | 400, `{"specific-errors":["invalid type, received: \"Infinity\""],"errors":{}}` | status, both top-level keys, the JSON **type** of both values — a top-level array and an empty object — the whole `errors` map, `Content-Type`; again everything except the clause |
+
+**The third row was added while QA Issue 1 was being closed, and it is this deviation rather than that
+finding.** §10.15's fix makes a top-level non-object body answer the root envelope on both legs, and
+the retained clause for this one is `##Inf` while the ported clause is `"Infinity"` — the identical
+substitution as the two rows above, one nesting level further out, arriving by the identical route and
+for the identical reason. Nothing in §10.15 could have changed it and nothing in the module can: by the
+time the module is handed the body it *is* the four-byte JSON string `"Infinity"`, indistinguishable
+from a client that sent that string. It is recorded here rather than as a residual of §10.15 so the
+reader who asks "what does the seam do to a non-finite number" finds one answer covering every
+position it can appear in.
 
 **Why it is not closable inside the module.** The host parses every request body before the route map
 (`src/metabase/server/middleware/json.clj:93-103`), so `1e400` has already become a `Double` infinity by
@@ -1590,9 +1634,291 @@ non-standard JSON between compat and the module plus `ALLOW_NON_NUMERIC_NUMBERS`
 which widens what the module accepts in every position to fix a clause no client can observe.
 
 **So both sides are pinned rather than left to drift.** `putOrderingDeviationsAreExactlyWhatParityRecords`
-asserts each leg's exact body for both bodies, so the day either side changes, the pin fails and this
-entry is what the failure points at. The seven accepted forms and the other four rejected forms of the
-same matrix are equal and are asserted by equality, not pinned.
+asserts each leg's exact body for all three bodies, so the day either side changes, the pin fails and
+this entry is what the failure points at. The seven accepted forms and the other four rejected forms of
+the same matrix are equal and are asserted by equality, not pinned.
+
+### 10.15 CLOSED 2026-08-28 — a top-level non-object `PUT /ordering` body reported an absent `orderings` key (QA Issue 1)
+
+The one **open** wire divergence this section carried without recording it, raised by QA as Issue 1
+(MEDIUM, blocking) and closed the same day. It is the only entry here whose closure changes the JSON
+**type** of a top-level value in a response body.
+
+**What was measured before.** Both legs, composed identically by §9.3's harness, on PostgreSQL, and
+independently against two running instances (`http://localhost:3151` with
+`-Dmb.bookmarks.impl=clojure`, `http://localhost:3150` for the port) over twenty-two `PUT /ordering`
+bodies. Eighteen diverged. One row stands for all eighteen:
+
+| | Retained | Ported, before |
+| --- | --- | --- |
+| Body | `[{"type":"card","item_id":1}]` | the same |
+| Status | 400 | 400 |
+| `specific-errors` | `["invalid type, received: [{:type \"card\", :item_id 1}]"]` — a top-level **array** of message strings | `{"orderings":["missing required key, received: nil"]}` — a **map** keyed by `orderings` |
+| `errors` | `{}` — an **empty object** | `{"orderings":"sequence of map where {…}"}` — the describe string |
+
+So the two legs disagreed about the JSON type of both top-level values, about the message, and about
+which key the failure belonged to — while agreeing on the status, which is why nothing that asserted
+only statuses had ever caught it. AAP §0.10.2 compares `message`, `errors` and `specific-errors`
+exactly and compares the JSON type of every value by direct equality, so this was a parity failure on
+three counts.
+
+**Why the retained leg answers that.** `defendpoint`'s body arm is `(let [params (or params {})] …)`
+followed by validation against `[:map [:orderings BookmarkOrderings]]`
+(`src/metabase/api/macros.clj:399-425`, `src/metabase/bookmarks/api.clj:84-85`). A body that decoded
+successfully and is not a map survives the `or`, so the map schema refuses the **whole value**: the
+failing path is empty, and at an empty path `me/humanize` with `{:wrap mu/humanize-include-value}`
+returns a top-level vector of message strings rather than a map keyed by anything, while
+`invalid-params-errors` reduces over that same empty path — `(get-in m ())` returns `m`, the guard
+passes, nothing is inserted — and leaves `errors` as the `{}` it started from
+(`src/metabase/api/macros.clj:379-398`). The clause is `mu/humanize-include-value`'s ordinary
+`", received: " <pr-str value>` (`src/metabase/util/malli.cljc:23-27`).
+
+**Why the ported leg answered the other thing.** A fall-through, not a wrong rule. Jackson raises its
+`MismatchedInputException` at the **root** for such a body, so the exception's reference chain is
+empty; `BookmarkValidationErrors.jacksonCauseOf` requires a non-empty path and answered `null`; and the
+`cause == null || segments == null` arm dropped into `missingOrderingsFailure()`, which is the correct
+answer for an absent body and the wrong one for a present body that is not a map.
+
+**What closed it.** `BookmarkValidationErrors.rootRefusalOf(JsonNode?)` in
+`web/BookmarkExceptionHandler.kt`, consulted **before** `jacksonCauseOf` rather than after it. The
+retained pipeline's decision reads the decoded body and nothing else, so the port's does too — which
+also means the fix does not rest on Jackson continuing to attribute this failure to an empty path. The
+`specific-errors` value acquired a type, `BookmarkSpecificErrors`, with exactly two implementations:
+`ByPath` carrying the existing map, `AtRoot` carrying the root-level list. `validationBody` serializes
+whichever the exception carries and chooses between them nowhere, `exceptionFor` remains the single
+funnel for the by-path shape, and both implementations copy defensively and expose an unmodifiable
+view as the two maps always did. The frozen key order — `specific-errors` then `errors` — is untouched,
+and no other arm of the handler changed: the bean-validation arm, the route-parameter arms, the
+404/403/duplicate/content paths and the 204 all behave exactly as they did.
+
+**The rule, stated once, because two of its inputs are a trap.** Which of three answers a body gets is
+decided by the body alone:
+
+| Decoded body | Retained answer | Why |
+| --- | --- | --- |
+| a JSON object | by-path envelope, unchanged | the schema descends into it |
+| JSON `null`, JSON `false` | the **absent-key** envelope, byte-identical to `{}` | both are **falsey in Clojure**, so `(or params {})` substitutes `{}` |
+| anything else that decoded — any array, any number **including `0`**, any string **including `""`**, `true` | the root envelope above | truthy in Clojure, so the value survives `or` and the map schema refuses it whole |
+
+**JSON `false` is the trap.** It looks like every other top-level scalar and behaves like `null`, while
+`0` and `""` look falsey to anyone reading Kotlin and are truthy in Clojure. Measured on both legs:
+`null` and `false` identical to `{}`; `0` and `""` root refusals on the retained leg. A fix that
+treated every non-object body as a root refusal would have satisfied every divergent row and broken the
+two that were already correct, so `null` and `false` are asserted as **controls**, in
+`BookmarkControllerTest.aFalseyOrObjectBodyKeepsTheMissingRequiredKeyEnvelope` and as differential
+rows, alongside the object row that holds the by-path projection in place for the whole endpoint.
+
+**What it is now.** Twenty shapes of this family were measured on both legs. **Fifteen** were closed by
+THIS entry and are asserted as full-response **equality** in
+`putOrderingAgreesOnEveryMeasuredIdenticalCase` — an array of one
+ordering object, an array of two, a nested array, an empty array, `[1,2]`, `[null]`, an array of an
+object whose key is not a readable keyword, `42`, `0`, `-3`, `1.5`, an integer beyond `Long`, `true`,
+`false` and `null` — so the comparison holds the status, the complete key set, the JSON type of every
+value, and both values themselves. Thirteen of the fifteen diverged before the fix; `false` and `null`
+are the two controls. **Four more joined them the same day**, from §10.16: the top-level JSON strings,
+whose cause was the seam rather than this module, so they are equality rows of the same factory and
+nineteen of the twenty shapes now compare whole. The retained renderings the ported leg now reproduces, each measured rather than
+derived: `[]` → `[]`; `[{"type":"card","item_id":1}]` → `[{:type "card", :item_id 1}]`; two elements →
+`[{:type "card", :item_id 1} {:type "dashboard", :item_id 2}]`, SPACE-separated with no comma between
+elements and `, ` between a map's entries; `[[…]]` → `[[…]]`; `[1,2]` → `[1 2]`; `[null]` → `[nil]`;
+`[{"a b":1,"z":[true,null,2.5]}]` → `[{:a b 1, :z [true nil 2.5]}]`; `42`, `0`, `-3`, `1.5` and
+`99999999999999999999` verbatim; `true` → `true`.
+
+**The twentieth is the top-level `1e400` of §10.14**, which is pinned rather than compared and is
+accepted there: the host's own encoder spells a non-finite `Double` as the JSON string `"Infinity"`, so
+the module cannot tell it from a client that sent that text. Until the seam fix of §10.16 the four
+top-level JSON strings — `"str"`, `""`, one carrying quotes, a backslash and a tab, and one carrying a
+BMP character and an astral surrogate pair — sat beside it as pins for a reason of the same kind but a
+different cause, which is why this entry was written with five outstanding rather than one. The module
+renders all five correctly, which
+`BookmarkControllerTest.aTopLevelNonObjectBodyIsRefusedAtTheRoot` asserts on the string forms, including
+that `pr-str` escapes `"`, `\` and a tab and emits non-ASCII as is — and for the four strings the seam
+now asks it, which is exactly what §10.16 changed.
+
+**Shown non-vacuous by perturbation in production code, not by inspection.**
+`refusedWholeByRetainedSchema`'s boolean arm was changed from `node.booleanValue()` to `true` — the
+plausible wrong rule, treating `false` as a root refusal because it is a non-object body — and both
+suites were re-run:
+
+- `:bookmarks:test`: **354 tests, 1 failed** —
+  `failure: a null, false or object body keeps the missing-required-key envelope`, reporting
+  `'specific-errors' must be a JSON object, found ArrayList ([invalid type, received: false])`.
+- the §9.3 harness: **183 tests, 1 failed** — `a top-level boolean false, which Clojure reads as
+  falsey`, naming both divergent fields: `body.errors: keys present only in the retained response:
+  [orderings]` and `body.specific-errors: retained is OBJECT …, ported is ARRAY ["invalid type,
+  received: false"]`.
+
+Exactly one case failed in each, the `null` and object rows and all fourteen other equality rows staying
+green — which is what shows the two controls are load-bearing individually rather than as a pair, and
+that the rest of the family does not depend on the boolean arm. Reverted to a byte-identical file,
+`sha256` `20b393a9…2958ab2` before and after.
+
+The first full differential run of the new rows failed exactly three cases and no others, which is the
+other half of the same evidence — though the three were not all discoveries, and the difference is
+worth stating:
+
+- **The two string rows were found by the run and by nothing else.** Nothing in this module, in
+  §10.14 or in the twenty-two measured bodies predicted them; they are §10.16, and the run is the only
+  reason that entry exists.
+- **The root `1e400` row was predicted before the run and confirmed by it.** §10.14 already recorded
+  that compat re-encodes a host-decoded non-finite double as the JSON string `"Infinity"`, so the row
+  was expected to fail as an equality case and was written as one deliberately, to see whether the
+  seam behaved at the root as it does one level in. It did, and the row moved to §10.14 rather than
+  becoming a new entry. Its first failure was additionally reported against the wrong JSON path — the
+  pin helper addresses a clause inside `specific-errors` by key, and at the root there is no key — so
+  that one run showed both the real divergence and a defect in the assertion written for it; the
+  pinning it now uses addresses the root value whole.
+
+A suite that could not fail would have reported none of the three.
+
+### 10.16 CLOSED 2026-08-28 — a top-level JSON string `PUT /ordering` body lost its quotes at the seam (QA Issue 1, residual)
+
+The residual half of QA Issue 1, and the only entry in this section whose fix is in
+`backend/clojure-compat` rather than in this module. It was recorded as **Deviation I — OPEN** for the
+few hours between §10.15's closure and this one, because the change it needed was outside the file set
+that closure was permitted to write; it is closed now, and the letter **I** is retired to this record
+the same way B, C and D were retired to §10.3 to §10.5.
+
+**What was measured before.** Both legs, on PostgreSQL: independently against two running instances
+(`http://localhost:3151` with `-Dmb.bookmarks.impl=clojure`, `http://localhost:3150` for the port)
+and inside §9.3's harness, which composes both stacks in one JVM over the shaded artifact. Both legs
+answered **400** throughout; the divergence was the envelope, and it was the same divergence for all
+four bodies.
+
+| Body | Retained | Ported, before |
+| --- | --- | --- |
+| `"str"` | `{"specific-errors":["invalid type, received: \"str\""],"errors":{}}` | `{"specific-errors":{"orderings":["missing required key, received: nil"]},"errors":{"orderings":"sequence of map where {…}"}}` |
+| `""` | `{"specific-errors":["invalid type, received: \"\""],"errors":{}}` | as above |
+| `"with \"quotes\" and \\ backslash and \ttab"` | root envelope, clause `invalid type, received: "with \"quotes\" and \\ backslash and \ttab"` | as above |
+| `"unicode: h\u00e9llo \ud83d\ude00"` | root envelope, clause `invalid type, received: "unicode: héllo 😀"` | as above |
+
+The retained answer is §10.15's root envelope, which the ported leg already produced for every other
+top-level non-object body — so the two legs disagreed about the JSON **type** of both top-level values
+for these four inputs and for no others.
+
+**Why the ported leg answered the other thing, and why no module change could have fixed it.**
+`wrap-json-body` decodes the request body before the route map
+(`src/metabase/server/middleware/json.clj:93-103`), so a top-level `"str"` is already a
+`java.lang.String` when compat sees it, and `metabase.compat.RingTypes.requestBody` forwarded a
+`String` `:body` as its **raw characters**:
+
+```kotlin
+is String -> ByteArrayInputStream(raw.toByteArray(Charsets.UTF_8))
+else      -> ByteArrayInputStream(reEncodedBody(raw))
+```
+
+Every other decoded type reached the `else` arm and was re-encoded as the JSON value it had become,
+which is exactly why §10.15's array, number and boolean rows were equal and these four were not. The
+module was handed `str` — three bytes, unparseable as JSON — so the binder refused it and no submitted
+document could be read for it; and `""` arrived as **zero bytes**, indistinguishable from a request
+with no entity at all, which must keep the absent-key answer (§10.11 depends on that). The client's
+value was destroyed before the module could see it, so nothing inside `backend/bookmarks` could have
+recovered it.
+
+**What closed it.** `requestBody` now DISCRIMINATES instead of assuming, and it discriminates the way
+the host itself does. `parse-json-or-exc` replaces `:body` with the decoded value only when a body is
+present *and* `(get headers "content-type")` matches `^application/(.+?\+)?json`, and otherwise leaves
+`:body` exactly as the container supplied it (`src/metabase/server/middleware/json.clj:93-103`, the
+condition at `:94-96`). So the seam applies the same test to the same value, in a new private
+`RingTypes.carriesJsonMediaType`:
+
+- **Under a media type the host decodes**, a `String` `:body` can only be a decoded document whose top
+  level is a JSON string, so it goes through the existing `reEncodedBody` path and the module receives
+  `"str"` and `""` as the JSON strings they are — two bytes for the empty one, not zero.
+- **Under any other media type, or none**, the raw characters are forwarded exactly as before. That arm
+  is unreachable on a real request — the container's `InputStream` survives when the middleware decodes
+  nothing — and it is the documented affordance for a request map composed by hand, which is what keeps
+  §10.6's refused-media-type rows and §10.11's form-encoded body behaving as they were measured.
+
+Deleting the `String` arm outright would have closed the same four bodies and also re-encoded a raw
+`String` entity under a non-JSON content type, which is a behaviour change nothing asked for; mirroring
+the middleware's discriminator keeps ONE rule in two places instead of two rules. Its case sensitivity
+is inherited rather than chosen: `re-find` is case-sensitive, so a media type the host declines is one
+the seam declines. Measured on the retained leg with the body `"str"`, which is why the seam does not
+"improve" on it — `application/json`, `application/json; charset=utf-8`, `application/vnd.api+json`,
+`Application/JSON` and `APPLICATION/JSON` are all decoded (the last two because the container
+canonicalises that well-known field value before Ring builds the header map, so what the middleware
+reads is already lower case), while `text/plain`, `application/x-www-form-urlencoded`,
+`Application/Vnd.Api+Json` and `APPLICATION/VND.API+JSON` are not. Nothing in the module changed:
+`BookmarkControllerTest.aTopLevelNonObjectBodyIsRefusedAtTheRoot` already dispatched the quoted forms
+through the production route and asserted the retained envelope for them, which is why this was a
+test relocation rather than new module work.
+
+**What it is now.** All four bodies are **equality** rows of
+`putOrderingAgreesOnEveryMeasuredIdenticalCase`, alongside the fifteen of §10.15 — so the comparison
+holds the status, the complete key set, the JSON type of every value and both values themselves on two
+composed stacks, and the pinning factory that asserted the difference is gone rather than left green
+next to the fix. Measured: 183 differential cases, 0 failures, the four rows reported under *"every
+measured validation body, compared by equality"*. The seam's own contract is asserted in
+`clojure-compat`'s `RingEntryPointTest`, which grew thirteen `String`-arm cases — four re-encoded forms
+(plain, empty, every character `pr-str` escapes, non-ASCII plus an astral pair, each built with the
+host's own decoder and round-tripped back through it), four media types the host decodes
+(`application/json`, the parameterised form and two `+json` suffixes), four it does not (including the
+two mixed-case spellings that are the case-sensitivity control) and the absent-header case — plus four
+that hold an `InputStream` and a `byte[]` unaffected by the media type. 141 tests there, 0 failures.
+
+**Shown non-vacuous by perturbation in production code, not by inspection.** The discriminator was
+inverted — `if (!carriesJsonMediaType(headers))`, the plausible wrong rule — and both suites re-run:
+
+- `:clojure-compat:test --tests '*RingEntryPointTest*'`: **141 tests, 13 failed** — exactly the
+  thirteen `String`-arm cases and nothing else, reporting `expected: <"str"> but was: <str>` on the
+  re-encoded rows and `expected: <str> but was: <"str">` on the raw ones. The four `InputStream` and
+  `byte[]` cases stayed green, which is what shows those arms do not depend on the media type.
+- the §9.3 harness: **183 tests, 4 failed** — exactly the four rows above, each reproducing QA Issue 1
+  verbatim: `body.specific-errors: retained is ARRAY ["invalid type, received: \"str\""], ported is
+  OBJECT {"orderings" ["missing required key, received: nil"]}` and `body.errors: keys present only in
+  the ported response: [orderings]`.
+
+Reverted to a byte-identical file, `sha256` `6df081ab…5ae5f528` before and after, and both suites re-run
+green.
+
+**One shape of this family is still not equal, and it is not this entry.** A top-level `1e400` is
+`##Inf` on the retained leg and `"Infinity"` on the ported side. That is §10.14 — Deviation H, one
+nesting level out — for the reason given there: the host's own encoder spells a non-finite `Double` as
+the JSON string `"Infinity"`, and by then the module cannot tell it from a client that literally sent
+that text. It is accepted rather than closed, and this fix neither helps nor harms it: a decoded
+`1e400` is a `Double`, so it takes the unchanged `else` arm. Its pin still passes.
+
+### 10.17 Deviation J — an ordering list of 16,384 or more distinct orderings succeeds where the retained leg fails
+
+QA Issue 2 (LOW, non-blocking), raised 2026-08-28 and accepted rather than changed. Like §10.12 this is
+a deliberate correction *away* from a retained failure, and the two are the only entries of that kind
+here.
+
+`BookmarkOrderingRepository` writes the replacement list in chunks of at most
+`ORDERING_INSERT_MAX_ROWS_PER_STATEMENT = 15_000` rows, four bound parameters each, so no single
+statement carries more than 60,000 parameters. The retained `save-ordering!` issues one `t2/insert!`
+(`src/metabase/bookmarks/models/bookmark.clj:180-187`), so at four parameters per row it crosses the
+PostgreSQL wire protocol's 65,535-parameter ceiling and the driver refuses the statement.
+
+Measured on PostgreSQL, both legs, same fixture and same user — the bracket rather than one point,
+because a limit stated without its boundary is a guess:
+
+| Distinct orderings | Retained | Ported |
+| --- | --- | --- |
+| 16,383 (65,532 parameters) | 204, 16,383 rows committed | 204, 16,383 rows committed — **identical** |
+| 16,384 | **500**, 0 rows committed, driver diagnostic `Given query has 133,332 parameters` | 204, 16,384 rows committed |
+
+The retained 500 is a sanitized 500 and it commits nothing on the insert side, so the caller's ordering
+is left in the delete-first end state §10.13 records.
+
+**Why it is accepted and not matched.** Matching it would mean capping the list, or removing the
+chunking, to reproduce a driver failure at a size the AAP never specifies — deliberately breaking a
+path that works, at an input no client in this product sends, to reproduce an error message. QA's own
+recommendation was to accept and document it and explicitly not to cap the list. Nothing about the
+frozen wire contract is at stake: every status, body and header this endpoint produces for a list the
+retained leg can write is unchanged, and the divergence exists only where the retained leg produces no
+body at all.
+
+**AAP §0.7.2's ordering contract is untouched.** The replacement is still **two separately committed
+transactions** — the delete commits, then the insert commits — so a failed insert still leaves the
+delete committed exactly as the retained implementation does. Every chunk executes inside the second
+transaction, so the chunking changes the number of statements and nothing about the number of commits,
+and `ordering` positions continue across chunk boundaries rather than restarting. `PUT /ordering` is
+still not atomic and this entry does not make it so.
+
+`BookmarkOrderingRepository` carries a comment pointing here, so a later reader who finds the chunk
+constant is not left to infer why it exists.
 
 ## 11. Porting and verification are different things
 

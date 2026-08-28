@@ -2625,6 +2625,206 @@ class BookmarkControllerTest {
         assertEquals(0, journal.countOf(EVENT_REPLACE_ORDERING), "No absent-key body may write.")
     }
 
+    /**
+     * A top-level NON-OBJECT body is refused at the ROOT — QA Issue 1.
+     *
+     * ## What diverged, and why the envelope changes JSON type
+     *
+     * The retained body arm is `(let [params (or params {})] …)` followed by validation against
+     * `[:map [:orderings BookmarkOrderings]]` (`src/metabase/api/macros.clj:399-425`,
+     * `src/metabase/bookmarks/api.clj:84-85`). A body that decoded successfully and is not a map
+     * survives the `or`, so the map schema refuses the WHOLE value: the failing path is empty, and at
+     * an empty path `me/humanize` with `{:wrap mu/humanize-include-value}` returns a top-level VECTOR
+     * of message strings rather than a map keyed by anything, while `invalid-params-errors` reduces
+     * over the same empty path and leaves `errors` as `{}`. So both top-level values change JSON type
+     * relative to every other validation body this endpoint produces — an array where the rest carry an
+     * object, and an empty object where the rest carry a describe string — and AAP §0.10.2 compares
+     * the JSON type of every value by direct equality.
+     *
+     * The ported side reported an absent `orderings` key instead. Jackson raises its
+     * `MismatchedInputException` at the root for such a body, so its reference chain is empty,
+     * `jacksonCauseOf` answered `null`, and the translation fell through to
+     * `missingOrderingsFailure()`. `backend/bookmarks/PARITY.md` §10.15 records the closure and the
+     * measured retained bodies; `web/BookmarkExceptionHandler.BookmarkValidationErrors.rootRefusalOf`
+     * is what decides it now, from the submitted document and before Jackson's diagnostics are
+     * consulted, because the retained answer is a property of the decoded body rather than of the
+     * binding failure.
+     *
+     * ## Every expectation here is a measured retained body
+     *
+     * Captured on a running retained instance (`-Dmb.bookmarks.impl=clojure`) rather than derived: the
+     * `, received: …` clause is `pr-str` over the decoded value, so a JSON array renders as a Clojure
+     * vector with SPACE-separated elements, an object as a map with KEYWORDIZED keys and `, `-separated
+     * entries, a string quoted, and `nil` for a JSON null element. The empty array is the row
+     * `web/dto/ReorderRequest`'s own table has documented all along.
+     *
+     * The non-finite form `1e400` is deliberately absent. In production compat re-encodes the
+     * host-decoded body with the host's own encoder, which writes a non-finite `Double` as the JSON
+     * STRING `"Infinity"`, so the module never sees a number there — a seam fact this class cannot
+     * reproduce, since it hands the dispatcher the literal bytes. It is measured and recorded where it
+     * is observable, `backend/bookmarks/PARITY.md` §10.14.
+     *
+     * The four STRING rows are present and are the converse case: this class proves the module answers
+     * them correctly, and in production it is never asked, because the seam forwards a host-decoded
+     * `String` as its raw characters — `str` without quotes, and nothing at all for `""`. So thirteen of
+     * these seventeen rows are also full-response equality rows in the differential harness and these
+     * four are not; `backend/bookmarks/PARITY.md` §10.16 records that divergence, its one-line fix in
+     * `clojure-compat`, and the four cases that pin both legs until it lands. They are asserted here
+     * rather than dropped because the rendering is the module's to get right either way, and it is
+     * already right.
+     */
+    @Test
+    @DisplayName("failure: a top-level non-object body is 400 refused at the root, with specific-errors as an array")
+    fun aTopLevelNonObjectBodyIsRefusedAtTheRoot() {
+        val cases: List<Triple<String, String, String>> = listOf(
+            // The five shapes QA named, in the order the finding names them.
+            Triple(
+                "an array of ordering objects",
+                """[{"type":"card","item_id":1}]""",
+                """[{:type "card", :item_id 1}]""",
+            ),
+            Triple("a string", "\"str\"", "\"str\""),
+            Triple("a number", "42", "42"),
+            Triple("the boolean true", "true", "true"),
+            Triple(
+                "a nested array",
+                """[[{"type":"card","item_id":1}]]""",
+                """[[{:type "card", :item_id 1}]]""",
+            ),
+            // The empty array `web/dto/ReorderRequest`'s measured-baseline table already carried, and
+            // which is the one shape a reader is most likely to expect to be a 204 — it is a 204 only
+            // as `{"orderings":[]}`, never as the whole body.
+            Triple("an empty array", "[]", "[]"),
+            // Renderer coverage at the root, each a measured retained rendering: an array of scalars,
+            // an array carrying a JSON null, an object inside an array whose key is not a readable
+            // keyword, a float, a negative integer, an integer beyond `Long`, and the two scalars a
+            // reader is most likely to assume are falsey and which Clojure reads as TRUTHY.
+            Triple("an array of scalars", "[1,2]", "[1 2]"),
+            Triple("an array carrying a JSON null", "[null]", "[nil]"),
+            Triple(
+                "an array of two ordering objects",
+                """[{"type":"card","item_id":1},{"type":"dashboard","item_id":2}]""",
+                """[{:type "card", :item_id 1} {:type "dashboard", :item_id 2}]""",
+            ),
+            Triple(
+                "an array of an object with an unreadable key",
+                """[{"a b":1,"z":[true,null,2.5]}]""",
+                "[{:a b 1, :z [true nil 2.5]}]",
+            ),
+            Triple("a float", "1.5", "1.5"),
+            Triple("a negative integer", "-3", "-3"),
+            Triple("an integer beyond Long", "99999999999999999999", "99999999999999999999"),
+            Triple("the number zero, which Clojure reads as truthy", "0", "0"),
+            Triple("the empty string, which Clojure reads as truthy", "\"\"", "\"\""),
+            // A string carrying every character `renderString` escapes. The JSON source and the
+            // `pr-str` rendering coincide here, which is not a coincidence worth relying on but is
+            // worth noting so a reader does not read the identical literals as a copy-paste slip:
+            // JSON and Clojure spell `"`, `\` and a tab the same way. Measured retained value.
+            Triple(
+                "a string carrying quotes, a backslash and a tab",
+                "\"with \\\"quotes\\\" and \\\\ backslash and \\ttab\"",
+                "\"with \\\"quotes\\\" and \\\\ backslash and \\ttab\"",
+            ),
+            // Non-ASCII is emitted AS IS rather than escaped, on both sides -- a BMP character and an
+            // astral one, the second being a surrogate pair. Sent as ASCII `\u` escapes so the request
+            // bytes are unambiguous; expected as the characters themselves.
+            Triple(
+                "a string carrying non-ASCII and an astral character",
+                "\"unicode: h\\u00e9llo \\ud83d\\ude00\"",
+                "\"unicode: h\u00E9llo \uD83D\uDE00\"",
+            ),
+        )
+
+        cases.forEach { (label, json, rendered) ->
+            val response = dispatch(METHOD_PUT, ORDERING_PATH, json)
+
+            assertEquals(STATUS_BAD_REQUEST, response.status, "$label must be a 400.")
+            val body = jsonObject(response)
+            assertEquals(
+                listOf(WIRE_KEY_SPECIFIC_ERRORS, WIRE_KEY_ERRORS),
+                body.keys.toList(),
+                "$label: the two frozen keys, in the frozen order, and no third key.",
+            )
+            assertEquals(
+                listOf(MESSAGE_INVALID_TYPE + RECEIVED_CLAUSE + rendered),
+                body[WIRE_KEY_SPECIFIC_ERRORS],
+                "$label: at the root the humanized projection is a top-level ARRAY of message " +
+                    "strings, not a map keyed by `orderings` — asserted by equality, so a map here " +
+                    "fails on the JSON type as well as on the message.",
+            )
+            assertEquals(
+                emptyMap<String, Any?>(),
+                body[WIRE_KEY_ERRORS],
+                "$label: `errors` is an EMPTY OBJECT at the root, because `invalid-params-errors` " +
+                    "reduces over an empty failing path and never inserts a describe string.",
+            )
+        }
+
+        assertEquals(
+            0,
+            journal.countOf(EVENT_REPLACE_ORDERING),
+            "Not one of these bodies bound, so none of them may have reached the repository.",
+        )
+        assertEquals(
+            emptyList(),
+            db.orderingOf(ACTING_USER_ID.toLong()),
+            "And no ordering row exists afterwards.",
+        )
+    }
+
+    /**
+     * JSON `null`, JSON `false` and a JSON object keep the missing-key envelope — the control for the
+     * case above, and the trap in QA Issue 1.
+     *
+     * `false` looks like every other top-level scalar and behaves like `null`, because the retained arm
+     * is `(or params {})` and **`false` is falsey in Clojure** — so a `false` body becomes `{}` and
+     * answers `missing required key, received: nil`, byte-identical to `{}` itself. `0` and `""` are
+     * truthy in Clojure and are root refusals; they are rows of
+     * [aTopLevelNonObjectBodyIsRefusedAtTheRoot] for exactly that contrast. Both legs were measured on
+     * all four.
+     *
+     * This is not a redundant control. A fix that treated every non-object body as a root refusal would
+     * satisfy every row of the case above and break these three, and nothing in that case could tell:
+     * `null` and `false` are the two inputs where the retained answer is decided by Clojure truthiness
+     * rather than by JSON type, and the object row is what holds the by-path projection in place for
+     * the whole endpoint.
+     */
+    @Test
+    @DisplayName("failure: a null, false or object body keeps the missing-required-key envelope")
+    fun aFalseyOrObjectBodyKeepsTheMissingRequiredKeyEnvelope() {
+        val absent: String = MESSAGE_MISSING_REQUIRED_KEY + RECEIVED_CLAUSE + "nil"
+        val cases: List<Pair<String, String>> = listOf(
+            "a JSON null body" to "null",
+            "a JSON false body, which Clojure reads as falsey" to "false",
+            "an empty JSON object body" to "{}",
+        )
+
+        cases.forEach { (label, json) ->
+            val response = dispatch(METHOD_PUT, ORDERING_PATH, json)
+
+            assertEquals(STATUS_BAD_REQUEST, response.status, "$label must be a 400.")
+            val body = jsonObject(response)
+            assertEquals(
+                listOf(WIRE_KEY_SPECIFIC_ERRORS, WIRE_KEY_ERRORS),
+                body.keys.toList(),
+                "$label: the two frozen keys, in the frozen order.",
+            )
+            assertEquals(
+                atOrderings(absent),
+                objectAt(body, WIRE_KEY_SPECIFIC_ERRORS),
+                "$label: `(or params {})` substitutes an empty map, so the schema reports an ABSENT " +
+                    "`orderings` key — a map keyed by `orderings`, never the root-level array.",
+            )
+            assertEquals(
+                mapOf("orderings" to DESCRIBE_ORDERINGS),
+                objectAt(body, WIRE_KEY_ERRORS),
+                "$label: and `errors` carries the `orderings` describe string, not an empty object.",
+            )
+        }
+
+        assertEquals(0, journal.countOf(EVENT_REPLACE_ORDERING), "No falsey or object body may write.")
+    }
+
     /** `specific-errors` shaped for a failure on the `orderings` container itself. */
     private fun atOrderings(message: String): Map<String, Any?> =
         mapOf("orderings" to listOf(message))

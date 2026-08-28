@@ -750,11 +750,40 @@ adding the coordinate to `deps.edn` does *not* add all four:
 | --- | --- | --- |
 | **added** | `metabase.backend:clojure-compat` | The facade itself. |
 | **added** | `org.jetbrains.kotlin:kotlin-reflect:2.3.20` | Nothing in the basis brought it before. |
-| **moved up** | `org.jetbrains.kotlin:kotlin-stdlib` `2.2.0` → `2.3.20` | The 2.2.0 arrives transitively through `opentelemetry-exporter-sender-okhttp` → `okhttp-jvm` → `okio-jvm`. One Kotlin runtime at the pinned 2.3.20 is what the design requires, so this is the intended outcome rather than a side effect. |
+| **moved up** | `org.jetbrains.kotlin:kotlin-stdlib` `2.2.0` → `2.3.20` | The 2.2.0 arrives transitively through `opentelemetry-exporter-sender-okhttp` → `okhttp-jvm:5.1.0`, which declares it; `okio-jvm:3.15.0` under it declares an older 2.1.21 again. One Kotlin runtime at the pinned 2.3.20 is what the design requires, so this is the intended outcome rather than a side effect. |
 | **unchanged** | `org.jetbrains:annotations` stays at `24.0.1` | The basis already resolves 24.0.1 through `com.vladsch.flexmark`, so compat's transitive 13.0 is superseded and never lands on the classpath. |
 
 Verify with `clojure -Stree` at the repository root, and against the same command with the
 `metabase.backend/clojure-compat` line removed from `deps.edn` for a baseline.
+
+**Figure (b) supersedes the AAP's own wording, and a reader holding the AAP should reconcile the two
+here.** AAP §0.6.2 states that *"tools.deps therefore adds two jars — `clojure-compat` and
+`kotlin-stdlib` — and no more"*, and §0.10.3 that the basis *"gains exactly two jars"*. The **net
+count of +2 is right by coincidence; the composition in those two sentences is not.** What resolution
+shows is one artifact the AAP does not mention — `kotlin-reflect` — and one it counts as an addition
+that was already on the classpath: Metabase's basis carries `kotlin-stdlib` of its own at 2.2.0, so
+the coordinate moves that artifact's version rather than introducing it. QA raised the discrepancy as
+Issue 5 on 2026-08-28, LOW and non-blocking, against the documentation rather than against the build;
+the table above is the accurate record, and nothing in the design changed to produce it.
+
+The difference is harmless in practice, for three reasons that are stated elsewhere in this document
+and collected here. `kotlin-reflect` is not optional — figure (a) gives the failure mode in full:
+with a parent Kotlin runtime that is missing it, `KotlinDetector` reports reflection present because
+`kotlin.reflect.full.KClasses` still resolves out of the shaded jar, and the module's Boot context
+cannot refresh. Parent-first `kotlin.**` delegation means the moved stdlib and the shaded one are the
+same 2.3.20, so there is one Kotlin runtime across both loaders rather than two. And the move itself
+was exercised rather than assumed: on a host resolving the moved 2.3.20, QA's FINAL gate on
+2026-08-28 ran the retained bookmarks suites on both legs of the rollback switch (78 assertions each)
+and the `modules-config` and `model-boundaries` contract gates — 4,309 assertions, 0 failures.
+
+**One artifact that looks like part of this delta and is not: `jakarta.servlet-api` 6.1.0.** It is on
+the parent classpath, and it was there before this pilot. `metabase/saml20-clj:4.2.1`'s own POM
+declares `jakarta.servlet:jakarta.servlet-api:6.1.0` as a direct dependency, and `clojure -Stree`
+shows it under that top-level entry rather than under `metabase.backend:clojure-compat`, whose closure
+is the four artifacts of figure (a) and nothing else. The module's own Servlet 6.1 lives inside its
+shaded jar and is reached child-first; the parent's Jetty stack keeps
+`jetty-jakarta-servlet-api:5.0.2`, which is unchanged. An audit that finds 6.1.0 on the parent should
+attribute it to `saml20-clj`, not to this tree.
 
 Nothing in either figure conflicts with anything Metabase ships, and the Kotlin pair is the same
 2.3.20 the module shades, which is why `kotlin.**` delegates parent-first: one Kotlin runtime, two
@@ -832,7 +861,7 @@ whose reports land under `<module>/build/reports/seam/`:
   `hibernate-validator` — renders them unchanged. `config/WebConfig.kt` therefore declares the
   `defaultValidator` bean itself with that interpolator, Boot's `ValidationAutoConfiguration` backs
   off, and **no EL artifact is substituted**: not Tomcat's, not Expressly, not even `jakarta.el-api`.
-  The validation-400 bodies are unchanged, which is asserted rather than asserted-to: the 163-case
+  The validation-400 bodies are unchanged, which is asserted rather than asserted-to: the 183-case
   differential suite compares them against the retained leg, and `verifyShadedModuleArtifact` now
   fails the build on any `org/apache/el/`, `jakarta/el/`, `org/apache/tomcat/`, `org/apache/catalina/`,
   `org/apache/coyote/`, `org/apache/jasper/`, `ch/qos/logback/` or `metabase/compat/` class entry in
@@ -1085,7 +1114,7 @@ strings are captured for human review; the assertion is on results.
 
 | Gate | Threshold as commissioned | What is actually measured |
 | --- | --- | --- |
-| **REST API parity** | 100% of `/api/bookmark` endpoints, identical schema | **Behaviour:** measured by `BookmarkDifferentialResponseTest` — **88 cases** over two identically composed host stacks; see the note below and [`bookmarks/PARITY.md`](bookmarks/PARITY.md) §9.3 for the instrument, §9.2 for the three comparison treatments. **Schema:** the three paths and four operationIds are preserved; the `"exploration"` addition ships as the C-10 correction and is **not** counted as a parity pass. **No behavioural divergence is open.** The one that was — an invalid `/{model}/{id}` answered 400 where the retained router declines and the host answers 404 — is closed in `BookmarksModule`, whose ownership test now holds `{model}` and `{id}` to the route regexes `defendpoint` infers from the same schema; PARITY.md §10.8 records the measurement on both legs, including the two ids the pattern deliberately admits. The last residual of the same defect — a token carrying restricted scopes refused for scope by compat's `ScopeGuard` where the retained router matches nothing and answers 404 — is closed too: the guard's grammar now carries the route-parameter patterns the module publishes, so both legs answer the host's 404. PARITY.md §10.9 records the before-and-after bodies and the two perturbations that show the assertions are not vacuous. Nothing in §10 is open. |
+| **REST API parity** | 100% of `/api/bookmark` endpoints, identical schema | **Behaviour:** measured by `BookmarkDifferentialResponseTest` — **183 cases** over two identically composed host stacks; see the note below and [`bookmarks/PARITY.md`](bookmarks/PARITY.md) §9.3 for the instrument, §9.2 for the three comparison treatments. **Schema:** the three paths and four operationIds are preserved; the `"exploration"` addition ships as the C-10 correction and is **not** counted as a parity pass. **No behavioural divergence is open.** The one that was — an invalid `/{model}/{id}` answered 400 where the retained router declines and the host answers 404 — is closed in `BookmarksModule`, whose ownership test now holds `{model}` and `{id}` to the route regexes `defendpoint` infers from the same schema; PARITY.md §10.8 records the measurement on both legs, including the two ids the pattern deliberately admits. The last residual of the same defect — a token carrying restricted scopes refused for scope by compat's `ScopeGuard` where the retained router matches nothing and answers 404 — is closed too: the guard's grammar now carries the route-parameter patterns the module publishes, so both legs answer the host's 404. PARITY.md §10.9 records the before-and-after bodies and the two perturbations that show the assertions are not vacuous. Two further divergences were found by QA on 2026-08-28 and are closed rather than accepted: a `PUT /ordering` body whose top level is not a JSON object answered a *missing-key* envelope where the retained schema refuses the document whole (`{"specific-errors":["invalid type, received: …"],"errors":{}}`), which `BookmarkExceptionHandler` now reproduces including Clojure's own reading of a `false` body as falsey — PARITY.md §10.15; and the four bodies of that family whose top level is a JSON *string*, whose cause was one layer further out, in compat's Ring conversion forwarding a decoded string's raw characters instead of re-encoding them — PARITY.md §10.16. **Nothing in §10 is open.** Six deviations remain and every one is measured and accepted: five on the wire — §10.2 four English strings where the retained stack localizes, §10.11 a form-encoded body, §10.12 the lost duplicate-create race, §10.14 a non-finite numeric value, §10.17 an ordering list beyond the driver's parameter ceiling, where the retained leg answers 500 and this implementation answers 204 — and one not on the wire, §10.7. |
 | **Interop Boundary fidelity** | Identical allow/deny to native Clojure calls, 0 discrepancies | **342 cases**, each asserting the exact three-valued result (`NotFound` / `Denied` / `Allowed`) or the exact `Rejected` text — 300 permission cases across five targets, five principals and six states, 30 API-key read cases, and 12 content-validation cases — plus `currentUserId()` on and off the bound thread. Zero tolerance. Principals are established by composing the real session middleware around the comparison, never reconstructed from a user id. |
 | **Test suite** | 100% of the module's assertions ported, CI green | All **36** assertions accounted for at assertion level in [`bookmarks/PARITY.md`](bookmarks/PARITY.md) — 31 in the controller test, 3 cross-endpoint, 2 model-level — every one executable rather than merely mapped. Both Gradle test tasks green on all three engines. Both Clojure test files pass unmodified in both legs of the differential run. The contract tests still pass: `modules-config-up-to-date-test`, `model-boundaries-test`, and the kondo ratchet with the budget still at **441**. |
 | **No collateral change** | 0 modifications outside `src/metabase/bookmarks/` and the new facade | Per C-3: `git diff --name-status` against the merge base lists only paths under `backend/` and the **ten** allow-listed files — `routes.clj`, `deps.edn`, `bb.edn`, `prepare-backend/action.yml`, `bin/build.sh`, `backend.yml`, `file-paths.yaml`, `openapi.json`, `.gitignore`, `.clj-kondo/config/modules/config.edn`. **An eleventh path is a failure.** Reported as a relaxation; the verbatim gate is not reported as passed. |
@@ -1104,9 +1133,62 @@ transparent probe inside `+auth` records whether the leaf answered, **declined**
 which is what the unauthenticated and fall-through cases assert. `wrap-json-body` is the reason the
 harness exists: in production it installs a decoded map as `:body`, and every earlier Kotlin test
 hand-composed a `ByteArrayInputStream` instead — a shape the host never produces — so `PUT /ordering`
-had never been exercised as it is actually called. Coverage is 6 `GET`, 31 `POST`, 21 `DELETE`, 17
-`PUT /ordering`, 8 fall-through and 5 scope cases; the comparison treatments and the per-case list are
-in PARITY.md §9.2 and §9.3.
+had never been exercised as it is actually called. The comparison treatments, the per-group case
+counts and the per-case list are in PARITY.md §9.2 and §9.3.
+
+### Coverage is not instrumented, and cases are counted instead
+
+**No coverage instrumentation is configured in this build, and that is deliberate.** No module applies
+JaCoCo or Kover, no task computes a coverage figure, and nothing in `check` asserts one — which is one
+command to confirm, over the only files that could configure it:
+
+```bash
+grep -rniE "jacoco|kover" --include='*.gradle.kts' --include='*.versions.toml' \
+  --include='gradle.properties' backend       # no match, exit status 1
+```
+
+The reason is not oversight. AAP §0.6.1 pins the dependency inventory for this pilot and names no
+coverage plugin in it, and the AAP sets no coverage threshold anywhere — so there is no number to
+measure against, and adding a plugin the pinned plan does not name would widen that inventory in order
+to close a documentation gap. QA raised the absence as Issue 4 on 2026-08-28, LOW and explicitly
+non-blocking for the same reason; this subsection is the record it asked for.
+
+What exists instead is a case count, which is a different measurement. The three modules' test tasks
+hold **13** test classes — five in `:bookmarks:test`, three in `:clojure-compat:test`, five in
+`:module-verification:test` — and each writes a JUnit report per class under
+`<module>/build/test-results/test/`. The sizes those reports name:
+
+| Task | Cases | Per class |
+| --- | --- | --- |
+| `:bookmarks:test` | 354 | `BookmarkControllerTest` 134, `BookmarkServiceTest` 106, `BookmarkResultNormalizerTest` 62, `DialectTest` 38, `db/BookmarkOrderingRepositoryTest` 14 |
+| `:clojure-compat:test` | 569 | `BoundaryFacadeParityTest` 348 — the 342-case facade matrix of the table above (`checkRead` 180, `checkWrite` 150, `checkAllowedContent` 12), plus `currentUserId()` on and off the bound thread, three audit-event cases and one case that checks the matrix's own arithmetic; `RingEntryPointTest` 141; `ModuleClassLoaderTest` 80 |
+| `:module-verification:test` | 269 | `BookmarkDifferentialResponseTest` 183, `ModulePackagingTest` 46, `BookmarksUnionQueryTest` 19, `BookmarkConcurrentCreateTest` 18, `BookmarkCrossEndpointTest` 3 |
+
+Those are the figures of one unfiltered `./gradlew check` on H2 measured on 2026-08-28 after the QA
+FINAL gate's findings were resolved: **1,192** cases across the 13 classes, 0 failures, 0 errors, 0
+skips. QA's own FINAL-gate run of the same three tasks counted **1,133** four times over — H2 twice,
+PostgreSQL and MySQL, each with 0 failures, errors or skips — and the 59-case difference is entirely
+new coverage added while closing that gate: 17 in `RingEntryPointTest` for the seam's media-type
+discrimination (PARITY.md §10.16), 20 in `ModuleClassLoaderTest` for the stale private-copy sweep, 20
+in the differential harness and 2 in `BookmarkControllerTest` for the root-refusal envelope
+(§10.15). A figure in this table is therefore a measurement with a date, not a property of the tree.
+
+Two of those figures say more than their size. Every assertion in `BookmarkControllerTest` reaches the
+controller through the production dispatch route — a real `HostRequest`, the production
+`HostServletRequest`, the real `DispatcherServlet` of a real Boot context, the production
+`HostServletResponse` — with no mock dispatch, no direct controller call and no hand-built exception
+resolver anywhere in the file, which is what AAP §0.4.4 requires and why all four error paths the
+module answers (the validation 400, the duplicate 400, the 403 and the 404) are exercised where a
+silently unregistered exception resolver would show. And the differential harness compares whole
+responses against the retained leg rather than against an expectation this tree wrote.
+
+**None of that is a branch-coverage figure, and it should not be read as one.** Branch coverage here is
+*unmeasured*, not measured and found adequate: nothing in this build can say which branches of
+`web/BookmarkExceptionHandler.kt`, `db/Dialect.kt` or `db/BookmarksUnionQuery.kt` a run reached, or
+name one it never did. A contributor who wants that figure should add **Kover**, the Kotlin-native
+choice, to `build.gradle.kts`'s shared conventions — and should treat it as what it is: a build change
+that extends the AAP's pinned dependency inventory, and needs the same approval as any other addition
+to it.
 
 ---
 
@@ -1213,6 +1295,19 @@ checkout — `build`, `check`, `build -x detekt`, the JDK-21-daemon form, `publi
 expected set, to see both the *unexpected artifact* and the *no longer resolves* failures fire — and
 `check` with the engine properties set. The output was confirmed to be JVM 25 bytecode (class-file
 major version 69) even when the daemon runs on JDK 21.
+
+The read-only measurements the classpath-delta and coverage subsections rest on were run here as well.
+`clojure -Stree` at the repository root is where every row of figure (b) in
+[§6](#what-the-parent-classpath-actually-gains) comes from, including the `saml20-clj` attribution of
+`jakarta.servlet-api` 6.1.0 — cross-checked against `metabase/saml20-clj:4.2.1`'s own POM in the local
+Maven repository, because an isolated `-Sdeps` resolution of that coordinate alone reaches for the
+OpenSAML artifacts that `deps.edn`'s `"opensaml"` repository serves and fails without network access.
+The coverage grep of
+[§12](#12-gates-and-thresholds) was run and exits 1 with no match. The per-class case counts in that
+same subsection were read from the JUnit reports each test task writes under
+`<module>/build/test-results/test/` rather than counted from source, and the run they came from was
+filtered to one class in `:module-verification`, which is why that row says so and why the four
+remaining figures there are attributed to QA's run instead.
 
 The custom-local-repository form of [§2](#publishing-somewhere-other-than-m2repository) was measured
 rather than reasoned, because an earlier revision of this section stated a mechanism that does not
