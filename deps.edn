@@ -91,6 +91,15 @@
   kixi/stats                                {:mvn/version "0.5.9"               ; Various statistic measures implemented as transducers
                                              :exclusions  [org.clojure/data.avl]}
   medley/medley                             {:mvn/version "1.4.0"}              ; lightweight lib of useful functions
+  ;; Kotlin/JVM interop facade for the ported bookmarks module. `bb backend-publish` publishes it to the
+  ;; local Maven repository and must run before any `clojure` command on a clean checkout; tools.deps then
+  ;; resolves it from there, so no :mvn/repos entry is needed for it. The version is a SHA-256 over the
+  ;; *contents* of the backend/ sources (0.0.0-<sha256-12>) and nothing else -- no tag, no branch -- so it
+  ;; is identical on every clone. tools.deps does not interpolate, so this literal is maintained by hand:
+  ;; when a backend/ source changes, commit what `cd backend && ./gradlew -q printBackendVersion` prints.
+  ;; CI fails when the two disagree (.github/workflows/backend.yml, "Verify the deps.edn backend coordinate
+  ;; is not stale").
+  metabase.backend/clojure-compat           {:mvn/version "0.0.0-ee9a61cbea62"}
   metabase/connection-pool                  {:mvn/version "1.2.0"}              ; simple wrapper around C3P0. JDBC connection pools
   metabase/saml20-clj                       {:mvn/version "4.2.1"
                                              :exclusions [; EE SAML integration TODO: bump version when we release the library
@@ -236,6 +245,11 @@
   "redshift" {:url "https://s3.amazonaws.com/redshift-maven-repository/release"}
   ;; for metabase/saml20-clj
   "opensaml" {:url "https://build.shibboleth.net/nexus/content/repositories/releases/"}}
+ ;; NOTE: the locally built backend/ publication (metabase.backend/clojure-compat above) needs no entry
+ ;; here. `./gradlew publishToMavenLocal` installs it into the local Maven repository -- ~/.m2/repository,
+ ;; or `maven.repo.local` when that system property is set -- which tools.deps always consults, and which
+ ;; is also where `metabase.compat.ModuleClassLoader` looks for the shaded bookmarks jar. A `file:` repo
+ ;; would have to point at a directory something actually publishes to, and nothing publishes to one.
 
  :aliases
  {;;; Local Dev & test profiles

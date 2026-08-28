@@ -16874,7 +16874,7 @@
                           "type" : "integer"
                         },
                         "type" : {
-                          "enum" : [ "card", "dashboard", "collection", "document" ],
+                          "enum" : [ "card", "dashboard", "collection", "document", "exploration" ],
                           "type" : "string"
                         }
                       },
@@ -16914,7 +16914,7 @@
           "name" : "model",
           "required" : true,
           "schema" : {
-            "enum" : [ "card", "dashboard", "collection", "document" ],
+            "enum" : [ "card", "dashboard", "collection", "document", "exploration" ],
             "type" : "string"
           }
         }, {
@@ -16949,7 +16949,7 @@
           "name" : "model",
           "required" : true,
           "schema" : {
-            "enum" : [ "card", "dashboard", "collection", "document" ],
+            "enum" : [ "card", "dashboard", "collection", "document", "exploration" ],
             "type" : "string"
           }
         }, {

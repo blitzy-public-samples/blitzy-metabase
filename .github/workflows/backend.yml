@@ -330,6 +330,486 @@ jobs:
       - name: Run cljfmt
         run: ./bin/mage cljfmt-all --force-check
 
+  # Verification for the Kotlin/Gradle `backend/` sub-tree. It is *reported*, i.e. genuinely
+  # blocking, through be-tests-result's `needs:` below -- without that entry a red Gradle build
+  # would leave the aggregate result green, and "CI green" would be unmeasurable for a commit that
+  # only touches backend/**. There is deliberately no `continue-on-error` and no quarantine-gate
+  # wiring here: unlike be-tests, whose outcome the quarantine logic decides, this is a hard gate,
+  # and the Kotlin suite has no quarantine history to justify a soft failure.
+  be-gradle-check:
+    if: ${{ !inputs.skip }}
+    runs-on: ${{ vars.DEFAULT_RUNNER_KEY }}
+    # Higher than the 10 the linters use because `check` runs three times over -- once per
+    # supported application database -- and :module-verification:test boots the whole Metabase
+    # test harness, Liquibase included, on every pass. 45 leaves room for a cold Gradle/m2 cache
+    # while still bounding a hung engine leg well short of the default six hours.
+    timeout-minutes: 45
+    name: Gradle Check (backend/)
+    services:
+      # Concrete image pins, never `:latest`. app-db.yml:149-157 had to disable its own
+      # `mysql:latest` leg because `latest` now resolves to MySQL 26.x, which fails by flooding the
+      # log until the runner cancels the job -- and a cancelled job cannot be rescued with
+      # continue-on-error. This job is a blocking gate, so it only ever talks to a pinned server.
+      # Both containers are declared on the one job: they listen on different ports and each is
+      # contacted only by the leg that names it. Authentication is trust / empty-password exactly
+      # as app-db.yml already does, so no secret and no credential is introduced here.
+      postgres: # cf. app-db.yml:334-341
+        image: postgres:14-alpine
+        ports:
+          - "5432:5432"
+        env:
+          POSTGRES_USER: mb_test
+          POSTGRES_DB: mb_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+      mysql: # cf. app-db.yml:179-189
+        image: mysql:8.0
+        # disposable CI database: a RAM-backed datadir makes the ~90k fsyncs of a full
+        # migration chain free (measured: setup-db! 59s -> 16s)
+        options: --tmpfs /var/lib/mysql:rw
+        ports:
+          - "3306:3306"
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: true
+          MYSQL_DATABASE: mb_test
+    steps:
+      - uses: actions/checkout@v6
+      # No `with:` on purpose, so this inherits the action's exact-patch java-version default
+      # (25.0.3, kept in sync with mise.toml). Passing a bare "25" would defeat that pin, and it
+      # has to be exact: backend/gradle.properties sets
+      # org.gradle.java.installations.auto-download=false while backend/build.gradle.kts asks for
+      # jvmToolchain(25), which matches on the major version only -- so Gradle must find precisely
+      # the JDK installed here. The action also already ran `./gradlew publishToMavenLocal`, which
+      # is why this job never repeats it.
+      - name: Prepare back-end environment
+        uses: ./.github/actions/prepare-backend
+
+      # tools.deps does not interpolate, so the backend publication version appears *literally* in
+      # deps.edn's top-level :deps map. A stale literal has to be a build failure rather than a
+      # silent version mismatch, so it is recomputed from the build itself: printBackendVersion
+      # exists in backend/build.gradle.kts for exactly this and prints one line under -q.
+      #
+      # The WHOLE string is compared, not a component of it. The version is
+      # `0.0.0-<sha256-12>` over the contents of the backend/ sources and nothing else -- no tag,
+      # no branch, no `git describe`, no property override -- so what this checkout publishes is
+      # what every other checkout publishes, shallow or full, tagged or not. That is what makes an
+      # exact comparison correct here: any tolerance would be tolerance for a coordinate that
+      # `clojure -M:run` on a developer's machine would fail to resolve.
+      - name: Verify the deps.edn backend coordinate is not stale
+        working-directory: backend
+        run: |
+          set -euo pipefail
+
+          committed=$(sed -nE 's@^[[:space:]]*metabase\.backend/clojure-compat[[:space:]]+\{:mvn/version[[:space:]]+"([^"]+)".*@\1@p' "$GITHUB_WORKSPACE/deps.edn")
+          if [ -z "$committed" ]; then
+            echo "::error file=deps.edn::deps.edn declares no metabase.backend/clojure-compat :mvn/version in its top-level :deps map. Run './bin/mage backend-publish' and commit the coordinate that 'cd backend && ./gradlew -q printBackendVersion' prints."
+            exit 1
+          fi
+
+          built_version=$(./gradlew --no-daemon -q printBackendVersion)
+
+          echo "deps.edn coordinate  : metabase.backend/clojure-compat $committed"
+          echo "this build publishes : metabase.backend/clojure-compat $built_version"
+
+          if [ "$committed" != "$built_version" ]; then
+            echo "::error file=deps.edn::Stale backend coordinate: deps.edn pins \"$committed\" but this build publishes \"$built_version\". Run './bin/mage backend-publish' and commit this line verbatim into the top-level :deps map of deps.edn:  metabase.backend/clojure-compat {:mvn/version \"$built_version\"}"
+            exit 1
+          fi
+
+      # Regression guard for a failure mode this job is the only place to catch, because every CI
+      # runner starts with the two generated extraction outputs absent: prepare-backend publishes,
+      # it does not extract. `check` was once unable to START in that state -- :module-verification
+      # read the root build's retained-Clojure classpath handle through a provider of its own, which
+      # dropped the handle's `builtBy`, so nothing scheduled :extractClojureClasspath and the build
+      # ended with "Could not determine the dependencies of task ':module-verification:test'" before
+      # a single task ran. The H2 leg below would have caught it too, but only after ~5 minutes of
+      # publishing and compilation, and a `check` that cannot start is worth reporting as its own
+      # step rather than as a confusing failure inside the main gate.
+      #
+      # Scope, stated so nobody reads more into a green tick than it earns: `--dry-run` computes the
+      # whole task graph and executes NOTHING. It proves the extraction tasks are scheduled and that
+      # no provider throws while dependencies are being computed. It runs no test, evaluates no gate
+      # and does not perform the extraction itself -- the three `check` legs below do all of that.
+      # The two files are deleted first because the step is meaningless if either already exists.
+      - name: Gradle cold-graph guard (no generated extraction outputs)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          rm -f build/clojure-classpath.txt build/clojure-jvm-opts.txt
+          ./gradlew --no-daemon --dry-run check
+
+      # The OpenAPI contract this change set owns is the three /api/bookmark paths, and it is the
+      # only part of resources/openapi/openapi.json this job may assert. The committed artifact is
+      # independently stale against master's own Clojure source -- regeneration in a clean checkout
+      # produces 586 path objects against the committed 516 (78 added, 8 removed, 149 modified, 235
+      # in all), and every one of those differences is in a NON-bookmark path, because
+      # .github/workflows/lint.yml generates and lints the spec but never diffs it, so upstream
+      # staleness accumulates without CI noticing. A whole-file gate here would therefore fail on
+      # 235 endpoints this change set does not own and must not rewrite (AAP §0.9.2: "no change to
+      # any endpoint outside /api/bookmark"; §0.10.2: the expected diff is `"exploration"` added to
+      # two enums). What IS gated is that the Kotlin module's own contract regenerates identically:
+      # the three path objects, byte for byte after key-sorting, and the four operationIds. That is
+      # the claim backend/README.md makes, and this is what keeps it true rather than asserted.
+      #
+      # The generator writes the artifact in place, so the committed copy is snapshotted first and
+      # restored afterwards -- the job must not leave a modified tracked file behind.
+      - name: Verify the /api/bookmark OpenAPI paths regenerate identically
+        run: |
+          set -euo pipefail
+
+          committed="$RUNNER_TEMP/openapi.committed.json"
+          regenerated="$RUNNER_TEMP/openapi.regenerated.json"
+          cp resources/openapi/openapi.json "$committed"
+
+          # Same command as `bun run generate-openapi` (package.json), invoked directly so the job
+          # needs no Node toolchain.
+          clojure -M:run:ee generate-openapi-spec
+          cp resources/openapi/openapi.json "$regenerated"
+          cp "$committed" resources/openapi/openapi.json
+
+          # python3 rather than jq: it is on every runner image, it compares the parsed objects
+          # (so JSON member order is not asserted while the key set is), and the same script runs
+          # locally for anyone reproducing this.
+          status=0
+          python3 - "$committed" "$regenerated" <<'PY' || status=$?
+          import json
+          import sys
+          from difflib import unified_diff
+
+          committed_file, regenerated_file = sys.argv[1], sys.argv[2]
+          with open(committed_file, encoding="utf-8") as handle:
+              committed = json.load(handle)
+          with open(regenerated_file, encoding="utf-8") as handle:
+              regenerated = json.load(handle)
+
+          BOOKMARK_PATHS = ("/api/bookmark", "/api/bookmark/ordering", "/api/bookmark/{model}/{id}")
+          EXPECTED_OPERATION_IDS = [
+              "delete-api-bookmark-model-id",
+              "get-api-bookmark",
+              "post-api-bookmark-model-id",
+              "put-api-bookmark-ordering",
+          ]
+
+          failures = 0
+          for path in BOOKMARK_PATHS:
+              generated_definition = regenerated["paths"].get(path)
+              if generated_definition is None:
+                  print(
+                      f'::error file=resources/openapi/openapi.json::Regeneration produced no "{path}" '
+                      "path object. The Kotlin module publishes its OpenAPI descriptors through "
+                      "metabase.compat.RingEntryPoint (handler-with-open-api-spec), so a missing path "
+                      "means the route is mounted without a spec and GET /api/docs/openapi.json would "
+                      "throw."
+                  )
+                  failures += 1
+                  continue
+              committed_text = json.dumps(committed["paths"].get(path), indent=2, sort_keys=True).splitlines()
+              generated_text = json.dumps(generated_definition, indent=2, sort_keys=True).splitlines()
+              if committed_text != generated_text:
+                  print("\n".join(unified_diff(committed_text, generated_text, "committed", "regenerated", lineterm="")))
+                  print(
+                      f'::error file=resources/openapi/openapi.json::The committed "{path}" definition '
+                      "does not match what this source tree generates. Run 'bun run generate-openapi', "
+                      "copy ONLY the /api/bookmark path objects into resources/openapi/openapi.json and "
+                      "commit that -- the rest of the regenerated document is pre-existing upstream drift "
+                      "this change set does not own."
+                  )
+                  failures += 1
+
+          generated_ids = sorted(
+              operation["operationId"]
+              for path, definition in regenerated["paths"].items()
+              if path in BOOKMARK_PATHS
+              for operation in definition.values()
+              if isinstance(operation, dict) and "operationId" in operation
+          )
+          print(f"operationIds generated: {' '.join(generated_ids)}")
+          if generated_ids != EXPECTED_OPERATION_IDS:
+              print(
+                  "::error file=resources/openapi/openapi.json::Expected the four operationIds "
+                  f"{EXPECTED_OPERATION_IDS} under /api/bookmark, generated {generated_ids}. The REST "
+                  "parity gate of AAP §0.10.2 names those four explicitly."
+              )
+              failures += 1
+
+          if failures:
+              sys.exit(1)
+          print(
+              "The three /api/bookmark path objects and the four operationIds regenerate identically; "
+              "drift in the rest of the document is upstream and deliberately not gated here."
+          )
+          PY
+
+          # Whatever happened above, the tracked artifact must be exactly as committed.
+          git diff --quiet -- resources/openapi/openapi.json || {
+            echo "::error file=resources/openapi/openapi.json::The regenerated artifact was not restored."
+            git checkout -- resources/openapi/openapi.json
+            status=1
+          }
+          exit "$status"
+
+      # `check` is the whole gate for backend/, and it is reached transitively -- do NOT add
+      # duplicate invocations of any of these. It runs :clojure-compat:test, :bookmarks:test and
+      # :module-verification:test (the last being the only place the entry point's real job of
+      # discovering and child-loading the shaded artifact is exercised, since the bookmarks main
+      # output is deliberately absent from its classpath), all three seam controls
+      # (:verifySeamDependencyScope, :verifySeamBytecode, :verifySeamStringLiterals), the Scope A
+      # conflict audit (:verifyResolvedClasspathPins), :verifyShadedModuleArtifact and the licence
+      # inventory (:generateLicenseInventory). Every Test task sets failOnNoDiscoveredTests = true,
+      # so a mis-wired classpath fails rather than passing while proving nothing.
+      #
+      # The Detekt tasks are in the `check` graph too, but state honestly what they do here: every
+      # one runs with ignoreFailures = true, and backend/build.gradle.kts disables them on a daemon
+      # newer than JDK 21 because Detekt 1.23.8's bundled intellij-core rejects "25.0.3". On this
+      # job's pinned JDK 25 they therefore no-op by design. That weakens nothing -- Detekt only
+      # duplicates the seam rule for in-editor feedback, and the enforcing controls are
+      # :verifySeamBytecode and :verifySeamStringLiterals. See backend/README.md.
+      #
+      # Always the committed wrapper (backend/gradlew plus gradle-wrapper.properties with its
+      # distributionSha256Sum), never a pre-installed or separately downloaded Gradle: no Gradle
+      # distribution is published to Maven Central, so the pinned wrapper is the only sanctioned
+      # way to obtain 9.5.1. `--no-daemon` matches prepare-backend and bin/build.sh -- a CI runner
+      # is single-use and a lingering daemon only reserves heap the test JVMs want.
+      - name: Gradle check (H2)
+        run: ./gradlew --no-daemon check
+        working-directory: backend
+
+      # Engine selection is by JVM PROPERTY, not by MB_DB_* environment variable. That is a
+      # deliberate divergence from app-db.yml, which uses env vars only because it routes through
+      # ./.github/actions/test-driver; here the Gradle Test tasks forward exactly these two
+      # properties, matching how deps.edn's own :db/<engine> aliases select an engine. Please do
+      # not "fix" this into MB_DB_*: the leg would silently run on H2 and still report green.
+      #
+      # These two properties are the ONLY thing this workflow contributes to the test JVM. The
+      # timezone, file encoding, locale, logging and mb.* settings are read out of deps.edn's :dev
+      # then :test aliases by the build itself, in that order. Restating any of them here would
+      # risk drifting from the authority that the timestamp and error-body parity comparison is
+      # measured against, so none of them appears in this file.
+      #
+      # The URI is quoted because it can contain `&`, which an unquoted shell reads as "run this in
+      # the background" -- the command then appears to succeed while testing nothing. The database
+      # is `mb_test` on the standard published port, which is what the service container above
+      # creates; it is NOT the host/port/database the local `./bin/mage start-db` aliases use.
+      # --no-parallel --max-workers=1 is load-bearing on every leg that is NOT H2, and only there.
+      # `backend/gradle.properties` sets org.gradle.parallel=true, so :clojure-compat:test,
+      # :bookmarks:test and :module-verification:test otherwise run as three concurrent test JVMs.
+      # On H2 that is safe -- the :test alias supplies -Dmb.db.in.memory=true, so each JVM gets a
+      # private in-memory application database. Against an external engine all three JVMs share ONE
+      # database and their fixtures collide: observed failures are `duplicate key value violates
+      # unique constraint "permissions_group_id_object_key" Detail: Key (group_id, object)=(1,
+      # /collection/root/) already exists`, a POST that should have been denied returning a created
+      # row, and GET /api/bookmark listing [] for a bookmark another JVM's fixture had just removed.
+      # The failing test names move between runs, which is the signature of the contention rather
+      # than of a defect. Verified on this tree: plain `check` fails on PostgreSQL 14, PostgreSQL 18
+      # and MySQL 8 with 3-8 such failures, and passes 900/900 on all three with these two flags.
+      - name: Gradle check (PostgreSQL)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --no-parallel --max-workers=1 check \
+            -Dmb.db.type=postgres \
+            -Dmb.db.connection.uri="jdbc:postgresql://localhost:5432/mb_test?user=mb_test"
+
+      # MariaDB needs no leg of its own: it is treated as MySQL throughout, which is also how
+      # app-db.yml drives its MariaDB jobs -- the same `mysql:` service key and MB_DB_TYPE: mysql.
+      # This leg is also where the golden-dataset comparison observes MySQL's NULLS-FIRST ordering
+      # under a plain ASC, as against NULLS LAST on PostgreSQL and H2; the expectation lives in the
+      # Kotlin tests, and what this job owes them is that all three engines genuinely execute and
+      # that a per-engine failure is visible and blocking rather than swallowed.
+      # --no-parallel --max-workers=1 for the same reason as the PostgreSQL leg above: one external
+      # application database cannot serve three concurrent test JVMs' fixtures.
+      - name: Gradle check (MySQL)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --no-parallel --max-workers=1 check \
+            -Dmb.db.type=mysql \
+            -Dmb.db.connection.uri="jdbc:mysql://localhost:3306/mb_test?user=root&password="
+
+      # Attribution only, never this job's verdict: fail-on-error stays false and the step runs
+      # only on failure. The three engine legs run in sequence and write to the same Gradle report
+      # directories, so a failing run stops at the leg that failed and these are that leg's results.
+      - name: Publish Test Report (JUnit)
+        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        if: failure()
+        with:
+          path: "backend/*/build/test-results/test/*.xml"
+          name: JUnit Test Report be-gradle-check
+          reporter: java-junit
+          list-suites: failed
+          list-tests: failed
+          fail-on-error: false
+
+  # The differential leg: the retained Clojure bookmarks suite, unmodified, run twice -- once
+  # against each implementation of /api/bookmark. Both legs live in one job per engine on purpose,
+  # so no principal and no database state is handed between CI jobs and the baseline is live inside
+  # a single run. Re-running the Clojure suite is verification rather than porting: it answers "do
+  # the two implementations agree?", which nothing in the Kotlin suite can answer, because nothing
+  # in the Kotlin suite runs the Clojure implementation. It doubles as the rollback verification,
+  # so the `-Dmb.bookmarks.impl=clojure` switch is exercised on every build instead of assumed.
+  #
+  # It runs on ALL THREE application databases, matching be-gradle-check's matrix rather than
+  # sitting one engine behind it. That is not coverage for its own sake: the engines differ where
+  # this comparison is sharpest -- `created_at` is `timestamp with time zone` on PostgreSQL and H2
+  # but a naive `timestamp(6)` on MySQL, and MySQL sorts NULLs FIRST under the plain ASC the
+  # ordering join emits there while PostgreSQL and H2 sort them last. A rendering or ordering
+  # divergence that only appears on one engine is exactly what an H2-only differential would miss,
+  # and exactly what a fidelity pilot must not ship.
+  #
+  # Blocking through be-tests-result's `needs:` below: a matrix job reports `failure` if any leg
+  # fails, so one red engine blocks the aggregate result.
+  be-bookmarks-differential:
+    if: ${{ !inputs.skip }}
+    runs-on: ${{ vars.DEFAULT_RUNNER_KEY }}
+    # Both legs boot the Metabase test harness, and on PostgreSQL and MySQL that means a full
+    # Liquibase migration chain per leg. Roughly 90s per leg on H2 and several minutes per leg on a
+    # server engine once the caches are warm; 45 covers two legs plus a cold ~/.m2 while still
+    # bounding a hung engine well short of the default six hours. Same figure as be-gradle-check,
+    # for the same reason.
+    timeout-minutes: 45
+    strategy:
+      # One leg per application database, and a failure on one engine must not cancel the others:
+      # which engine diverges is the diagnostic, so all three always report.
+      fail-fast: false
+      matrix:
+        engine:
+          # `db-uri` empty means "leave mb.db.connection.uri unset", which is what selects the
+          # in-memory H2 the :test alias configures (-Dmb.db.in.memory=true). The type is still
+          # passed explicitly so every leg states its engine rather than relying on a default.
+          - name: H2
+            db-type: h2
+            db-uri: ""
+          - name: PostgreSQL
+            db-type: postgres
+            db-uri: "jdbc:postgresql://localhost:5432/mb_test?user=mb_test"
+          # MariaDB needs no leg of its own: it is treated as MySQL throughout, exactly as
+          # app-db.yml drives its MariaDB jobs through the same `mysql:` service key.
+          - name: MySQL
+            db-type: mysql
+            db-uri: "jdbc:mysql://localhost:3306/mb_test?user=root&password="
+    name: Bookmarks Differential (${{ matrix.engine.name }})
+    # Both containers are declared on every matrix leg because `services:` cannot be made
+    # conditional on a matrix value. The H2 leg simply never contacts them; each server leg talks
+    # only to the one it names. Image pins, ports, tmpfs and trust/empty-password authentication are
+    # identical to be-gradle-check above -- deliberately, so a divergence between the Kotlin suite's
+    # engine legs and the differential engine legs can never be an artefact of two different server
+    # configurations. No secret and no credential is introduced here.
+    services:
+      postgres: # cf. app-db.yml:334-341
+        image: postgres:14-alpine
+        ports:
+          - "5432:5432"
+        env:
+          POSTGRES_USER: mb_test
+          POSTGRES_DB: mb_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+      mysql: # cf. app-db.yml:179-189
+        image: mysql:8.0
+        options: --tmpfs /var/lib/mysql:rw
+        ports:
+          - "3306:3306"
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: true
+          MYSQL_DATABASE: mb_test
+    env:
+      # Held in one place so both legs provably run the identical set -- that identity is the whole
+      # basis of a differential comparison. Quoted on use so the whole vector reaches `clojure -X`
+      # as a single argument, exactly as the granular-rerun block in be-tests does.
+      BOOKMARKS_TEST_NAMESPACES: "[metabase.bookmarks.api-test metabase.bookmarks.models.bookmark-test]"
+      # Engine selection is by JVM PROPERTY, matching deps.edn's own :db/<engine> aliases
+      # (deps.edn:999-1031) rather than the MB_DB_* environment variables app-db.yml uses -- those
+      # exist there only because it routes through ./.github/actions/test-driver. Do not "fix" this
+      # into MB_DB_*: the leg would silently run on H2 and still report green. These two are the
+      # ONLY thing this workflow contributes to the test JVM; timezone, encoding, locale, logging
+      # and every other mb.* setting come from deps.edn's :dev and :test aliases, which stay the
+      # single authority the parity comparison is measured against.
+      BOOKMARKS_DB_TYPE: ${{ matrix.engine.db-type }}
+      BOOKMARKS_DB_URI: ${{ matrix.engine.db-uri }}
+    steps:
+      - uses: actions/checkout@v6
+      # No `with:`, for the reasons given on be-gradle-check above.
+      - name: Prepare back-end environment
+        uses: ./.github/actions/prepare-backend
+
+      # Which implementation answers /api/bookmark is asserted rather than assumed, and by the same
+      # two facts backend/module-verification's own test uses: src/metabase/api_routes/routes.clj
+      # mounts the Kotlin entry point only when mb.bookmarks.impl is not exactly "clojure", and
+      # that entry point can serve nothing unless the shaded module artifact is resolvable
+      # (locateModuleArtifact throws when it is not). A green leg that silently ran the other
+      # implementation would be evidence of nothing, and the responses cannot tell them apart --
+      # REST parity requires those to be identical.
+      - name: Confirm the Kotlin implementation is mounted
+        run: |
+          set -euo pipefail
+          clojure -M -e '
+          (let [impl (System/getProperty "mb.bookmarks.impl")]
+            (when (= "clojure" impl)
+              (println "::error::mb.bookmarks.impl is clojure in the Kotlin leg, so routes.clj mounts the retained handlers and this leg would prove nothing.")
+              (System/exit 1))
+            (println "mb.bookmarks.impl      =" (pr-str impl) "-- not clojure, so routes.clj mounts the Kotlin entry point")
+            (println "shaded module artifact =" (str (metabase.compat.ModuleClassLoader/locateModuleArtifact "/bookmark"))))'
+
+      # All 34 `is` assertions in test/metabase/bookmarks/api_test.clj must pass UNMODIFIED in this
+      # leg and in the rollback leg below. 34 is the assertion denominator; it is a different
+      # figure from the 42 mt/user-http-request round trips those assertions make, and the two are
+      # deliberately not conflated. No tag exclusion and no narrowing beyond the two namespaces is
+      # passed: an argument that filtered or skipped an assertion would defeat the point of the leg.
+      #
+      # The engine properties are built as an ARRAY rather than interpolated into one string: the
+      # MySQL URI contains `&`, and a `-D...=...` value that reached the shell as an unquoted word
+      # would be split there, leaving the JVM with a truncated URI and the leg silently on H2. The
+      # array is never empty (the type is always passed), so it needs no `set -u` gymnastics.
+      - name: Bookmarks suite against the Kotlin implementation
+        run: |
+          set -euo pipefail
+          engine_properties=(-J-Dmb.db.type="$BOOKMARKS_DB_TYPE")
+          if [ -n "$BOOKMARKS_DB_URI" ]; then
+            engine_properties+=(-J-Dmb.db.connection.uri="$BOOKMARKS_DB_URI")
+          fi
+          echo "engine: $BOOKMARKS_DB_TYPE ${BOOKMARKS_DB_URI:-<in-memory>}"
+          clojure "${engine_properties[@]}" -X:dev:ci:test:ee:ee-dev :only "$BOOKMARKS_TEST_NAMESPACES"
+
+      # `!cancelled()` rather than the default, so the rollback baseline is verified on EVERY build
+      # -- including a build where the Kotlin leg above went red, which is exactly when knowing
+      # that the retained implementation still serves the route matters most. The job still fails
+      # if either leg fails; this only stops one failure from hiding the other result.
+      - name: Confirm the retained Clojure implementation is mounted
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          clojure -J-Dmb.bookmarks.impl=clojure -M:dev:ee:ee-dev -e '
+          (require (quote metabase.api.macros) (quote metabase.api.open-api) (quote metabase.bookmarks.api))
+          (let [impl (System/getProperty "mb.bookmarks.impl")
+                handler ((requiring-resolve (quote metabase.api.macros/ns-handler)) (quote metabase.bookmarks.api))
+                spec ((requiring-resolve (quote metabase.api.open-api/open-api-spec)) handler "/api/bookmark")
+                paths (vec (sort (keys (:paths spec))))
+                ids (vec (sort (keep :operationId (mapcat vals (vals (:paths spec))))))]
+            (when-not (= "clojure" impl)
+              (println "::error::mb.bookmarks.impl is" (pr-str impl) "-- not clojure -- so this leg is not the rollback baseline.")
+              (System/exit 1))
+            (println "mb.bookmarks.impl     =" (pr-str impl) "-- routes.clj mounts metabase.bookmarks.api")
+            (println "retained paths        =" (pr-str paths))
+            (println "retained operationIds =" (pr-str ids))
+            (when-not (= paths ["/api/bookmark" "/api/bookmark/ordering" "/api/bookmark/{model}/{id}"])
+              (println "::error::the retained namespace does not expose the three expected /api/bookmark paths.")
+              (System/exit 1))
+            (when-not (= ids ["delete-api-bookmark-model-id" "get-api-bookmark" "post-api-bookmark-model-id" "put-api-bookmark-ordering"])
+              (println "::error::the retained namespace does not expose the four expected operationIds.")
+              (System/exit 1)))'
+
+      # Same engine as the leg above, so the two legs of a comparison are never run against two
+      # different databases -- that identity is as load-bearing as the identical namespace set.
+      - name: Bookmarks suite against the retained Clojure implementation (rollback)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          engine_properties=(-J-Dmb.db.type="$BOOKMARKS_DB_TYPE")
+          if [ -n "$BOOKMARKS_DB_URI" ]; then
+            engine_properties+=(-J-Dmb.db.connection.uri="$BOOKMARKS_DB_URI")
+          fi
+          echo "engine: $BOOKMARKS_DB_TYPE ${BOOKMARKS_DB_URI:-<in-memory>}"
+          clojure -J-Dmb.bookmarks.impl=clojure "${engine_properties[@]}" \
+            -X:dev:ci:test:ee:ee-dev :only "$BOOKMARKS_TEST_NAMESPACES"
+
   be-tests-result:
     needs:
       - be-linter-eastwood
@@ -339,6 +819,12 @@ jobs:
       - be-cljfmt
       - be-check
       - be-tests
+      # Both new jobs carry `if: ${{ !inputs.skip }}`, so when the backend filter is false they
+      # resolve to `skipped` rather than `failure`, which the script below already tolerates.
+      # Listing them here is precisely what makes a red Gradle check or a red differential leg
+      # block the aggregate result instead of being reported and ignored.
+      - be-gradle-check
+      - be-bookmarks-differential
     if: always() && !cancelled()
     runs-on: ${{ vars.DEFAULT_RUNNER_KEY }}
     timeout-minutes: 5
